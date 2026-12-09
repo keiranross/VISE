@@ -155,7 +155,7 @@ Total discrepancies identified: **75**
 
 ## Disassembly-Verified `VEHICLE::` Native Catalog
 
-### Vehicle Customization, Paint, Mod Kits, Plates & Model Metadata (66)
+### Vehicle Customization, Paint, Mod Kits, Plates & Model Metadata (65)
 
 | Name | Hash | RVA | Verified Sig | Prev Confidence | Disassembly Evidence |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -433,7 +433,7 @@ Total discrepancies identified: **75**
 | `VEHICLE::_SHIELD_VEHICLE_PARTS` | `0x8FB505306D7A104C` | `0x04A95440` | `h,b->` | `rage.tools estimate low` | Embedded hash 0x8FB505306D7A104C at 0x144A9548B; unpacks [rax+0x0]:16B(h), [rax+0x10]:b -> impl 0x144A9B150 (CVehicle* resolve (0x140D35050)), void. |
 | `VEHICLE::_TRIGGER_ENGINE_FAILURE` | `0x868063AAEC38E430` | `0x04A96330` | `h->` | `rage.tools iter1-medium` | Embedded hash 0x868063AAEC38E430 at 0x144A96374; unpacks [rax+0x0]:16B(h) -> impl 0x144A997A0 (CVehicle* resolve (0x140D35050), CVehicleEngine/PowertrainComponent (0x1450572A0)), void. |
 
-### Additional Discrepancy, Train & Utility Natives (47)
+### Additional Discrepancy, Train & Utility Natives (48)
 
 | Name | Hash | RVA | Verified Sig | Prev Confidence | Disassembly Evidence |
 | :--- | :--- | :--- | :--- | :--- | :--- |
