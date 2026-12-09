@@ -32,7 +32,9 @@ Every hash and handler RVA in `profiles/natives.1.0.2.1.json` is binary-verified
 
 ## Name Compatibility with `rage.tools` & Legacy VISE Scripts
 
-VISE preserves 100% `NAMESPACE::NAME` compatibility with `rage.tools/#/gta6/natives` across 6,825 of 6,829 entries in `profiles/natives.1.0.2.1.json`, and keeps four legacy VISE runtime names pinned so existing CTests and example scripts remain backward-compatible without breaking existing modders:
+VISE preserves 100% `NAMESPACE::NAME` compatibility with `rage.tools/#/gta6/natives` across 6,822 of 6,829 entries in `profiles/natives.1.0.2.1.json`. It keeps four legacy VISE runtime names pinned so existing CTests and example scripts remain backward-compatible without breaking existing modders, and corrects three upstream names that the 1.0.2.1 executable contradicts.
+
+Legacy VISE names (`COMPAT_JSON_NAME_OVERRIDES`):
 
 | Hash | `profiles/natives.1.0.2.1.json` Name | Upstream `rage.tools` Name |
 | --- | --- | --- |
@@ -42,6 +44,16 @@ VISE preserves 100% `NAMESPACE::NAME` compatibility with `rage.tools/#/gta6/nati
 | `0x494358BE0455E1F9` | `WEAPON::_SET_PED_INFINITE_AMMO_CLIP` | `WEAPON::SET_PED_INFINITE_AMMO_CLIP` |
 
 In C++20 (`sdk/include/vise_natives.hpp`), **both** the upstream `rage.tools` constant and the legacy VISE alias are exported inside their respective namespaces.
+
+Executable-verified name corrections (`EXE_NAME_CORRECTIONS`) replace the upstream name everywhere, with no alias, because the upstream name belongs to a different handler. A corrected name always stays on its own hash. If a later upstream snapshot gives that name to another hash, that entry gets the usual hash suffix (for example `_3707`), and the sync prints a warning naming both hashes so the conflict can be checked against the executable.
+
+| Hash | `profiles/natives.1.0.2.1.json` Name | Upstream `rage.tools` Name |
+| --- | --- | --- |
+| `0x53852E42645E00E9` | `VEHICLE::IS_THIS_MODEL_A_CAR` | `VEHICLE::_IS_THIS_MODEL_A_BUS` |
+| `0x6241EB3F464A92E9` | `VEHICLE::IS_THIS_MODEL_A_HELI` | `VEHICLE::IS_THIS_MODEL_A_CAR` |
+| `0xB9874E62FB539C94` | `VEHICLE::IS_THIS_MODEL_A_JETSKI` | `VEHICLE::IS_THIS_MODEL_A_HELI` |
+
+The `IS_THIS_MODEL_A_*` handlers are laid out in name order and each compares the vehicle type at `CVehicleModelInfo + 0x1DC`: `0x04A89840` tests type 0 (car), `0x04A898A0` type 5 (helicopter), and `0x04A89900` boat types 9-11 plus a jetski flag. Upstream's extra `_IS_THIS_MODEL_A_BUS` shifted `CAR` and `HELI` one slot ([#80](https://github.com/letilav0/VISE/issues/80)).
 
 ## Using the Generated Developer Bindings
 

@@ -43,6 +43,21 @@ COMPAT_JSON_NAME_OVERRIDES: dict[int, tuple[str, str]] = {
     0x88C97E5E37D82C5F: ("PLAYER", "SET_PLAYER_WANTED_LEVEL"),
 }
 
+# Upstream ragetools/vi-natives names that the 1.0.2.1 executable contradicts.
+# Each correction replaces the upstream name everywhere (JSON, C++ and Luau).
+# Unlike COMPAT_JSON_NAME_OVERRIDES, the upstream name is not kept as an alias:
+# it belongs to a different handler.
+EXE_NAME_CORRECTIONS: dict[int, tuple[str, str]] = {
+    # The IS_THIS_MODEL_A_* handlers sit in name order (BICYCLE, BIKE, BOAT,
+    # CAR, HELI, JETSKI, PLANE, QUADBIKE, TRAIN) and compare the vehicle type
+    # at CVehicleModelInfo + 0x1DC. Upstream inserts _IS_THIS_MODEL_A_BUS after
+    # BOAT, which shifts CAR (type 0) and HELI (type 5) one slot and names the
+    # jetski check (boat types 9-11 plus a jetski flag) as HELI.
+    0x53852E42645E00E9: ("VEHICLE", "IS_THIS_MODEL_A_CAR"),
+    0x6241EB3F464A92E9: ("VEHICLE", "IS_THIS_MODEL_A_HELI"),
+    0xB9874E62FB539C94: ("VEHICLE", "IS_THIS_MODEL_A_JETSKI"),
+}
+
 # Names checked by hosts/test-host/native_registry_tests.cpp.
 REQUIRED_CTEST_NAMES: tuple[str, ...] = (
     "PLAYER::PLAYER_PED_ID",
@@ -234,6 +249,8 @@ def load_and_crossref(
         "rva_mismatches": 0,
         "disambiguated_names": 0,
         "compat_overrides": 0,
+        "exe_name_corrections": 0,
+        "correction_conflicts": 0,
     }
 
     # First pass: collect every entry that exists in handlers.tsv.
@@ -266,22 +283,44 @@ def load_and_crossref(
             if h in BINARY_VERIFIED_NAME_OVERRIDES:
                 ns, raw_name = BINARY_VERIFIED_NAME_OVERRIDES[h]
             confidence = str(info.get("confidence", "")).strip()
-            candidates.append((h, rva, ns, raw_name, confidence))
+            entry_ns = ns
+            if h in EXE_NAME_CORRECTIONS:
+                entry_ns, raw_name = EXE_NAME_CORRECTIONS[h]
+                stats["exe_name_corrections"] += 1
+            candidates.append((h, rva, entry_ns, raw_name, confidence))
 
     # Disambiguate any duplicate upstream NS::NAME deterministically.
+    # A name from EXE_NAME_CORRECTIONS is exe-verified: it always stays on its
+    # own hash, and any other upstream entry with that name gets the suffix.
     upstream_counts = collections.Counter((ns, name) for _, _, ns, name, _ in candidates)
+    corrected_name_owner = {name: h for h, name in EXE_NAME_CORRECTIONS.items()}
     used_upstream_names: set[tuple[str, str]] = set()
     used_json_names: set[tuple[str, str]] = set()
 
     synced: list[SyncedNative] = []
     for h, rva, ns, raw_name, confidence in candidates:
         up_name = raw_name
-        if upstream_counts[(ns, raw_name)] > 1 or (ns, up_name) in used_upstream_names:
+        owner = corrected_name_owner.get((ns, raw_name))
+        if owner == h:
+            pass
+        elif (
+            owner is not None
+            or upstream_counts[(ns, raw_name)] > 1
+            or (ns, up_name) in used_upstream_names
+        ):
             suffix = f"_{h & 0xFFFF:04X}"
             up_name = f"{raw_name}{suffix}"
             if (ns, up_name) in used_upstream_names:
                 up_name = f"{raw_name}_{h & 0xFFFFFFFF:08X}"
             stats["disambiguated_names"] += 1
+            if owner is not None:
+                stats["correction_conflicts"] += 1
+                print(
+                    f"WARNING: upstream names 0x{h:016X} {ns}::{raw_name}, which "
+                    f"EXE_NAME_CORRECTIONS gives to 0x{owner:016X}; emitted as {ns}::{up_name}. "
+                    "Check the handler and update EXE_NAME_CORRECTIONS.",
+                    file=sys.stderr,
+                )
         used_upstream_names.add((ns, up_name))
 
         if h in COMPAT_JSON_NAME_OVERRIDES:
@@ -1242,7 +1281,9 @@ def main(argv: list[str]) -> int:
         f"Synced {len(entries)} verified 1.0.2.1 natives across {cpp_ns_count} namespaces "
         f"(upstream={stats['upstream_total']}, skipped_not_in_handlers={stats['skipped_not_in_handlers']}, "
         f"rva_mismatches={stats['rva_mismatches']}, disambiguated={stats['disambiguated_names']}, "
-        f"compat_overrides={stats['compat_overrides']}, cpp_compat_aliases={compat_alias_count}, "
+        f"compat_overrides={stats['compat_overrides']}, "
+        f"exe_name_corrections={stats['exe_name_corrections']}, "
+        f"correction_conflicts={stats['correction_conflicts']}, cpp_compat_aliases={compat_alias_count}, "
         f"luau_autocomplete={luau_autocomplete_count})."
     )
     print(f"  JSON : {args.out_json} ({len(json_text.encode('utf-8')):,} bytes)")
