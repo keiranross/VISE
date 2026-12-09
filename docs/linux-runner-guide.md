@@ -114,12 +114,12 @@ To package a self-contained drop-in tarball from your Linux Release build direct
 ./scripts/package-linux-bundle.sh --build-dir build-linux --out-dir build-linux/dist
 ```
 
-This creates `build-linux/dist/VISE-Linux-Runner-Bundle-<version>-linux-x64.tar.gz` containing `libvise_core.so`, `plugins/libvise-luau.so`, `plugins/.disabled/hello.so` (the sample plugin, shipped disabled, if `hello-asi` was built with `-DVISE_BUILD_PLUGINS=ON`; enable it with `tools/vise-manage.sh plugins enable hello --target <runner-dir>`), `profiles/1.0.2.1.json`, `profiles/natives.1.0.2.1.json`, `scripts/lib/vise_helpers.luau`, `scripts/examples/*.luau`, a default `vise.ini`, this guide as `README.md`, `LICENSE`, and `SHA256SUMS.txt`.
+This creates `build-linux/dist/VISE-Linux-Runner-Bundle-<version>-linux-x64.tar.gz` containing `libvise_core.so`, `plugins/libvise-luau.so`, `plugins/hello.so` (if `hello-asi` was built with `-DVISE_BUILD_PLUGINS=ON`), `profiles/1.0.2.1.json`, `profiles/natives.1.0.2.1.json`, `scripts/lib/vise_helpers.luau`, `scripts/examples/*.luau`, a default `vise.ini`, this guide as `README.md`, `LICENSE`, and `SHA256SUMS.txt`.
 
 Optional flags:
 - `--version <ver>` — override the version embedded in the archive filename (defaults to `CMakeLists.txt`; a leading `v` is stripped).
 - `--no-luau` — omit `plugins/libvise-luau.so`.
-- `--no-hello` — omit the disabled sample `plugins/.disabled/hello.so` even if built.
+- `--no-hello` — omit optional `plugins/hello.so` even if built.
 
 The packager verifies ELF64 x86-64 shared-object headers via `readelf`/`file`, checks the extracted archive inventory, and validates `SHA256SUMS.txt` and the final archive SHA-256 before finishing. To verify an extracted bundle on a target machine:
 

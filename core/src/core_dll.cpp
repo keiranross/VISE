@@ -10,13 +10,12 @@
 #include <vise/vehicle_create.hpp>
 #include <vise/inline_hook.hpp>
 #include <vise/native_registry.hpp>
-#include <vise/native_skip_report.hpp>
 #include <vise/near_hook.hpp>
 #include <vise/offline_core.hpp>
+#include <vise/ped_spawn.hpp>
 #include <vise/process_scanner.hpp>
 #include <vise/profile.hpp>
 #include <vise/program_task_cache.hpp>
-#include <vise/script_tick_rate.hpp>
 #include <vise/script_tick_scheduler.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
@@ -124,9 +123,13 @@ struct LiveScriptBridge {
     // The check itself faulted: no more ticks, rather than ticks that may fault.
     std::atomic<bool> context_probe_faulted{false};
 
-    // Tick rate and context-check diagnostics; touched only while
-    // dispatch_lock is held.
-    vise::core::ScriptTickRateWatch tick_rate{};
+    // Diagnostics for the check; touched only while dispatch_lock is held.
+    uint64_t window_ticks = 0u;
+    uint64_t window_passed = 0u; // script contexts passed over while a tick was due
+    std::chrono::steady_clock::time_point window_start{};
+    uint32_t reports = 0u;
+    uint32_t low_rate_warnings = 0u;
+    uint32_t configured_tick_hz = 60u;
     bool waiting = false;
     bool warned_waiting = false;
     std::chrono::steady_clock::time_point waiting_since{};
@@ -873,6 +876,19 @@ void log_text_messages_fault(const char* step,
     }
 }
 
+// VISE::_CREATE_PED turns itself off after a fault; this says where.
+void log_ped_spawn_fault(const char* step,
+                         const void* target,
+                         const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string(vise::core::ped_spawn_native_name) + ": game " + step +
+                              " faulted; ped creation is off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
+
 // Resolves the addresses `hook` holds (found by its code patterns) into
 // `state` and registers VISE::_ADD_TEXT_MESSAGE. Returns why it is not
 // offered, or "" when it is. The functions it calls must lie in executable
@@ -919,6 +935,214 @@ std::string offer_text_messages(const vise::core::TextMessagesHook& hook,
         registry.register_native(vise::core::text_message_add_native_hash,
                                  &vise::core::text_message_add_native, &state,
                                  vise::core::text_message_add_native_name) != VISE_OK) {
+        state.game = {};
+        return "it could not be registered";
+    }
+    return {};
+}
+
+// --- Ped spawn task token -------------------------------------------------
+// An async spawn is bound to the current script program's task record.
+// PED::_CREATE_PED_OUTFIT_VARIANT takes that record's token in its last cell;
+// without it the dispatcher cannot bind the task and the next heap scan
+// crashes. The token is found the same way vise-menu finds it: the current
+// program comes from the script thread in TLS, then its type-range table is
+// scanned for the ped task type hash.
+constexpr uint64_t kPedTaskTypeHash = 0x50C400F33D4A0D55ull;
+
+uintptr_t read_tls_block(int32_t slot) noexcept
+{
+    if (slot < 0 || slot >= 128)
+        return 0u;
+#if defined(_MSC_VER) && defined(_M_X64)
+    const uintptr_t tls_array = static_cast<uintptr_t>(__readgsqword(0x58u));
+    if (tls_array < 0x10000u)
+        return 0u;
+    uintptr_t block = 0u;
+    if (!is_readable_addr(tls_array + static_cast<uintptr_t>(slot) * sizeof(uintptr_t),
+                          sizeof(block)))
+        return 0u;
+    std::memcpy(&block,
+                reinterpret_cast<const void*>(tls_array +
+                                              static_cast<uintptr_t>(slot) * sizeof(uintptr_t)),
+                sizeof(block));
+    return block >= 0x10000u ? block : 0u;
+#else
+    return 0u;
+#endif
+}
+
+struct ProgramGetterCall {
+    uintptr_t fn = 0u;
+    uintptr_t ctx = 0u;
+    uintptr_t program = 0u;
+};
+
+void program_getter_thunk(void* user)
+{
+    auto& call = *static_cast<ProgramGetterCall*>(user);
+    call.program = reinterpret_cast<uintptr_t (*)(uintptr_t)>(call.fn)(call.ctx);
+}
+
+uintptr_t program_via_tls_slot(int32_t slot) noexcept
+{
+    const uintptr_t block = read_tls_block(slot);
+    if (block == 0u || !is_readable_addr(block + 0x1478u, sizeof(uintptr_t)))
+        return 0u;
+    uintptr_t ctx = 0u;
+    std::memcpy(&ctx, reinterpret_cast<const void*>(block + 0x1478u), sizeof(ctx));
+    if (ctx < 0x10000u || !is_readable_addr(ctx + 0x40u, 2u * sizeof(uintptr_t)))
+        return 0u;
+    uintptr_t frame_base = 0u;
+    uintptr_t cur_frame = 0u;
+    std::memcpy(&frame_base, reinterpret_cast<const void*>(ctx + 0x40u), sizeof(frame_base));
+    std::memcpy(&cur_frame, reinterpret_cast<const void*>(ctx + 0x48u), sizeof(cur_frame));
+    if (frame_base < 0x10000u || cur_frame < frame_base)
+        return 0u;
+    uintptr_t vtbl = 0u;
+    std::memcpy(&vtbl, reinterpret_cast<const void*>(ctx), sizeof(vtbl));
+    const uintptr_t image_base = g_script_bridge.image_base;
+    const uintptr_t image_size = g_script_bridge.image_size;
+    if (image_base == 0u || image_size == 0u || vtbl < image_base ||
+        vtbl >= image_base + image_size ||
+        !is_readable_addr(vtbl + 0x20u, sizeof(uintptr_t)))
+        return 0u;
+    uintptr_t get_program = 0u;
+    std::memcpy(&get_program, reinterpret_cast<const void*>(vtbl + 0x20u),
+                sizeof(get_program));
+    if (!is_exec_in_image_bounds(get_program, g_script_bridge.image_base,
+                                 g_script_bridge.image_size))
+        return 0u;
+    ProgramGetterCall call{get_program, ctx, 0u};
+    const auto report = vise::core::invoke_guarded(program_getter_thunk, &call);
+    return report.faulted ? 0u : call.program;
+}
+
+uintptr_t current_script_program() noexcept
+{
+    for (int32_t slot = 0; slot < 128; ++slot) {
+        if (const uintptr_t program = program_via_tls_slot(slot); program != 0u)
+            return program;
+    }
+    return 0u;
+}
+
+uint32_t find_ped_task_token_impl() noexcept
+{
+    static uintptr_t cached_program = 0u;
+    static uint32_t cached_token = 0u;
+    const uintptr_t program = current_script_program();
+    if (program == 0u)
+        return 0u;
+    if (program == cached_program)
+        return cached_token;
+
+    uint32_t range_count = 0u;
+    uintptr_t table = 0u;
+    if (!is_readable_addr(program + 0x144u, 12u))
+        return 0u;
+    std::memcpy(&range_count, reinterpret_cast<const void*>(program + 0x144u),
+                sizeof(range_count));
+    std::memcpy(&table, reinterpret_cast<const void*>(program + 0x148u), sizeof(table));
+    if (range_count == 0u || range_count > 64u ||
+        !is_readable_addr(table, static_cast<std::size_t>(range_count) * 24u))
+        return 0u;
+
+    struct TypeRangeEntry {
+        uintptr_t mod;
+        uint64_t reserved;
+        uint32_t base_token;
+        uint32_t end_token;
+    };
+    static_assert(sizeof(TypeRangeEntry) == 24u);
+    constexpr uint32_t kRecordStride = 136u;
+    constexpr uint32_t kBatch = 64u;
+    // One spawn scans a bounded number of blocks; a missing token refuses the
+    // spawn instead of stalling the script thread.
+    constexpr uint32_t kMaxBlocks = 8192u;
+    uint32_t blocks = 0u;
+
+    for (uint32_t i = 0u; i < range_count; ++i) {
+        if (blocks >= kMaxBlocks)
+            break;
+        TypeRangeEntry entry{};
+        std::memcpy(&entry,
+                    reinterpret_cast<const void*>(table +
+                                                  static_cast<uintptr_t>(i) * sizeof(entry)),
+                    sizeof(entry));
+        if (entry.mod < 0x10000u || entry.end_token <= entry.base_token ||
+            (entry.end_token - entry.base_token) > 200000u ||
+            !is_readable_addr(entry.mod + 0x30u, sizeof(uintptr_t)))
+            continue;
+        uintptr_t records = 0u;
+        std::memcpy(&records, reinterpret_cast<const void*>(entry.mod + 0x30u),
+                    sizeof(records));
+        if (records < 0x10000u)
+            continue;
+        for (uint32_t first = entry.base_token; first < entry.end_token; first += kBatch) {
+            if (blocks >= kMaxBlocks)
+                break;
+            ++blocks;
+            const uint32_t n = std::min<uint32_t>(kBatch, entry.end_token - first);
+            const uintptr_t block =
+                records + static_cast<uintptr_t>(first - entry.base_token) * kRecordStride;
+            const std::size_t bytes = static_cast<std::size_t>(n) * kRecordStride;
+            if (!is_readable_addr(block, bytes))
+                break;
+            for (uint32_t t = 0u; t < n; ++t) {
+                uint64_t hash = 0u;
+                std::memcpy(&hash,
+                            reinterpret_cast<const void*>(block +
+                                                          static_cast<uintptr_t>(t) *
+                                                              kRecordStride + 0x10u),
+                            sizeof(hash));
+                if (hash == kPedTaskTypeHash) {
+                    cached_program = program;
+                    cached_token = first + t;
+                    return cached_token;
+                }
+            }
+        }
+    }
+    cached_program = program;
+    cached_token = 0u;
+    return 0u;
+}
+
+// Registers VISE::_CREATE_PED when this profile's build has the two game
+// functions it calls at their verified addresses. Returns why the native is
+// not offered, or "" when it is.
+std::string offer_ped_spawn(uint64_t image_base,
+                            uint32_t image_size,
+                            vise::core::PedSpawnNative& state,
+                            vise::core::NativeRegistry& registry)
+{
+    // Both addresses are verified for 1.0.2.1 only; another build gets no
+    // native rather than a call into whatever now sits at these RVAs.
+    constexpr uint32_t create_ped_rva = 0x04BC8DC0u;   // PED::_CREATE_PED_OUTFIT
+    constexpr uint32_t request_model_rva = 0x04461060u; // STREAMING::REQUEST_MODEL
+    constexpr uint32_t pin_task_rva = 0x0381A110u;      // strong-handle pin helper
+    const uint64_t create_ped = image_base + create_ped_rva;
+    const uint64_t request_model = image_base + request_model_rva;
+    const uint64_t pin_task = image_base + pin_task_rva;
+    if (!is_exec_in_image_bounds(create_ped, image_base, image_size))
+        return "PED::_CREATE_PED_OUTFIT is not executable game code";
+    if (!is_exec_in_image_bounds(request_model, image_base, image_size))
+        return "STREAMING::REQUEST_MODEL is not executable game code";
+    if (!is_exec_in_image_bounds(pin_task, image_base, image_size))
+        return "the task pin helper is not executable game code";
+
+    state.game.create_ped = reinterpret_cast<void*>(create_ped);
+    state.game.request_model = reinterpret_cast<void*>(request_model);
+    state.pin_task = reinterpret_cast<void (*)(void*, void*)>(pin_task);
+    state.natives = &registry;
+    state.find_ped_task_token = &find_ped_task_token_impl;
+    state.thread_ready = &has_valid_title_thread_tls;
+    state.on_fault = &log_ped_spawn_fault;
+    if (registry.contains(vise::core::ped_spawn_native_hash) ||
+        registry.register_native(vise::core::ped_spawn_native_hash,
+                                 &vise::core::ped_spawn_native, &state,
+                                 vise::core::ped_spawn_native_name) != VISE_OK) {
         state.game = {};
         return "it could not be registered";
     }
@@ -1296,7 +1520,7 @@ bool script_context_ready(std::chrono::steady_clock::time_point now) noexcept
         return true;
     }
 
-    g_script_bridge.tick_rate.note_passed();
+    ++g_script_bridge.window_passed;
     if (!g_script_bridge.waiting) {
         g_script_bridge.waiting = true;
         g_script_bridge.waiting_since = now;
@@ -1309,16 +1533,46 @@ bool script_context_ready(std::chrono::steady_clock::time_point now) noexcept
     return false;
 }
 
-// Every 10 s: whether ticks run at under half of tick_hz. With the context
-// check on, the first minute also gets a line per window with how many ticks
-// ran and how many script contexts were passed over (see ScriptTickRateWatch).
-void report_script_tick_window(std::chrono::steady_clock::time_point now) noexcept
+// For the first minute with the check on: how many ticks ran and how many
+// script contexts were passed over, every 10 s.
+void report_script_context_window(std::chrono::steady_clock::time_point now) noexcept
 {
-    try {
-        if (auto line = g_script_bridge.tick_rate.on_tick(now))
-            log_runtime_message(line->level, line->text);
-    } catch (...) {
+    if (!g_script_bridge.context_probe.load(std::memory_order_acquire))
+        return;
+    ++g_script_bridge.window_ticks;
+    if (g_script_bridge.window_start == std::chrono::steady_clock::time_point{}) {
+        g_script_bridge.window_start = now;
+        return;
     }
+    if (now - g_script_bridge.window_start < std::chrono::seconds(10))
+        return;
+    const uint32_t target_hz = g_script_bridge.configured_tick_hz;
+    const bool low_rate =
+        target_hz >= 10u &&
+        (g_script_bridge.window_ticks * 2u < static_cast<uint64_t>(target_hz) * 10u);
+    if (g_script_bridge.reports < 6u || (low_rate && g_script_bridge.low_rate_warnings < 3u)) {
+        if (g_script_bridge.reports < 6u)
+            ++g_script_bridge.reports;
+        if (low_rate)
+            ++g_script_bridge.low_rate_warnings;
+        try {
+            char rate_buf[48]{};
+            const double actual_hz = static_cast<double>(g_script_bridge.window_ticks) / 10.0;
+            std::snprintf(rate_buf, sizeof(rate_buf), "%.1f Hz / target %u Hz", actual_hz,
+                          target_hz);
+            log_runtime_message(
+                low_rate ? VISE_LOG_WARN : VISE_LOG_INFO,
+                std::string(low_rate ? "script ticks below configured tick_hz: "
+                                     : "script ticks: ") +
+                    std::to_string(g_script_bridge.window_ticks) + " in the last 10 s (" +
+                    rate_buf + "); " + std::to_string(g_script_bridge.window_passed) +
+                    " game script contexts passed over (no resource container)");
+        } catch (...) {
+        }
+    }
+    g_script_bridge.window_start = now;
+    g_script_bridge.window_ticks = 0u;
+    g_script_bridge.window_passed = 0u;
 }
 
 void script_tick_detour(void* script_thread)
@@ -1431,7 +1685,7 @@ void script_tick_detour(void* script_thread)
                             const uint64_t ticks =
                                 g_script_bridge.total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u;
                             g_tick_count.store(ticks, std::memory_order_relaxed);
-                            report_script_tick_window(now);
+                            report_script_context_window(now);
                         }
                     }
                 }
@@ -2475,7 +2729,7 @@ private:
 
             // Declared before the registry so they outlive it: VISE::_SHOW_HINT's,
             // VISE::_SET_INTERACTION_PROMPT_TEXT's, VISE::_SET_TEXT_LABEL's and
-            // VISE::_ADD_TEXT_MESSAGE's, VISE::_LOAD_OUTFIT_COLLECTION's and
+            // VISE::_ADD_TEXT_MESSAGE's, VISE::_LOAD_OUTFIT_COLLECTION's, and
             // VISE::_CREATE_VEHICLE's registrations point here.
             vise::core::HudHintNative hud_hint_state{};
             vise::core::InteractionTextNative interaction_text_state{};
@@ -2483,11 +2737,26 @@ private:
             vise::core::TextMessagesNative text_messages_state{};
             vise::core::OutfitCollectionsNative outfit_collections_state{};
             vise::core::VehicleCreateNative vehicle_create_state{};
+            vise::core::PedSpawnNative ped_spawn_state{};
             bool text_labels_offered = false;
             vise::core::NativeRegistry native_registry{};
             std::unordered_map<uint64_t, std::string_view> known_native_names;
             std::size_t named_natives = 0u;
-            std::vector<vise::core::SkippedNative> skipped_natives;
+            std::size_t unverified_natives = 0u;
+            std::vector<std::string> skipped_samples;
+            constexpr std::size_t kMaxSkippedInfoSamples = 16u;
+            auto note_skipped_native = [&](const vise::core::NativeMapEntry& entry,
+                                           const char* reason) {
+                ++unverified_natives;
+                const std::string label =
+                    (entry.name.empty() ? format_hex_u64(entry.hash)
+                                        : (entry.name + " (" + format_hex_u64(entry.hash) + ")")) +
+                    " [" + reason + "]";
+                log(VISE_LOG_DEBUG, "native handler skipped: " + label);
+                if (skipped_samples.size() < kMaxSkippedInfoSamples) {
+                    skipped_samples.push_back(label);
+                }
+            };
             for (const auto& map : native_maps) {
                 if (!map.build.empty() && map.build != matched_profile->build)
                     continue;
@@ -2499,8 +2768,7 @@ private:
                     if (!entry.rva.has_value())
                         continue;
                     if (*entry.rva >= match->identity.image_size) {
-                        skipped_natives.push_back({entry.hash, std::string_view(entry.name),
-                                                   vise::core::NativeSkipReason::outside_image});
+                        note_skipped_native(entry, "rva out of image");
                         continue;
                     }
                     void* handler_addr =
@@ -2509,8 +2777,7 @@ private:
                                                     matched_base,
                                                     match->identity.image_size,
                                                     entry.hash)) {
-                        skipped_natives.push_back({entry.hash, std::string_view(entry.name),
-                                                   vise::core::NativeSkipReason::hash_mismatch});
+                        note_skipped_native(entry, "stub hash mismatch");
                         continue;
                     }
                     if (native_registry.register_native(
@@ -2521,12 +2788,25 @@ private:
                     }
                 }
             }
-            // Natives skipped above may still be registered: by another map
-            // entry for the same hash, or by the .pdata scan below.
-            const std::size_t verified_natives = named_natives;
-            for (auto& skipped : skipped_natives) {
-                if (native_registry.contains(skipped.hash))
-                    skipped.outcome = vise::core::NativeSkipOutcome::other_entry;
+            if (named_natives > 0u || unverified_natives > 0u) {
+                log(VISE_LOG_INFO,
+                    "live native handler verification: verified=" +
+                        std::to_string(named_natives) +
+                        ", skipped=" + std::to_string(unverified_natives));
+                if (!skipped_samples.empty()) {
+                    std::string detail_line = "skipped native handlers (";
+                    detail_line += std::to_string(skipped_samples.size());
+                    if (unverified_natives > skipped_samples.size()) {
+                        detail_line += " of " + std::to_string(unverified_natives);
+                    }
+                    detail_line += "): ";
+                    for (std::size_t i = 0u; i < skipped_samples.size(); ++i) {
+                        if (i > 0u)
+                            detail_line += ", ";
+                        detail_line += skipped_samples[i];
+                    }
+                    log(VISE_LOG_INFO, detail_line);
+                }
             }
 
             const auto pdata_discovered =
@@ -2544,33 +2824,6 @@ private:
                         canonical_name) == VISE_OK) {
                     if (!canonical_name.empty())
                         ++named_natives;
-                }
-            }
-
-            if (verified_natives > 0u || !skipped_natives.empty()) {
-                for (auto& skipped : skipped_natives) {
-                    if (skipped.outcome == vise::core::NativeSkipOutcome::not_registered &&
-                        native_registry.contains(skipped.hash)) {
-                        skipped.outcome = vise::core::NativeSkipOutcome::pdata_scan;
-                    }
-                }
-                log(VISE_LOG_INFO,
-                    vise::core::format_native_verification(verified_natives, skipped_natives));
-                if (const auto unregistered =
-                        vise::core::format_unregistered_natives(skipped_natives)) {
-                    log(VISE_LOG_INFO, *unregistered);
-                }
-                if (min_log_level_.load(std::memory_order_relaxed) <=
-                    static_cast<int32_t>(VISE_LOG_DEBUG)) {
-                    const std::size_t listed =
-                        std::min(skipped_natives.size(), vise::core::kNativeReportDetailLines);
-                    for (std::size_t i = 0u; i < listed; ++i)
-                        log(VISE_LOG_DEBUG, vise::core::format_skipped_native(skipped_natives[i]));
-                    if (skipped_natives.size() > listed) {
-                        log(VISE_LOG_DEBUG,
-                            "skipped natives: " + std::to_string(skipped_natives.size() - listed) +
-                                " more not listed");
-                    }
                 }
             }
 
@@ -2914,6 +3167,25 @@ private:
                 }
             }
 
+            // VISE::_CREATE_PED, one ped at a position, through the same
+            // PED::_CREATE_PED_OUTFIT path vise-menu uses. Offered on the
+            // build those two addresses were verified against.
+            if (matched_profile->build == "1.0.2.1") {
+                const std::string refused =
+                    offer_ped_spawn(matched_base, match->identity.image_size, ped_spawn_state,
+                                    native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO, std::string(vise::core::ped_spawn_native_name) +
+                                           " ready (PED::_CREATE_PED_OUTFIT)");
+                } else {
+                    log(VISE_LOG_WARN, std::string(vise::core::ped_spawn_native_name) +
+                                           " not offered: " + refused);
+                }
+            } else {
+                log(VISE_LOG_INFO, std::string(vise::core::ped_spawn_native_name) +
+                                       " not offered: only verified for build 1.0.2.1");
+            }
+
             log(VISE_LOG_INFO,
                 "live native discovery complete: named=" + std::to_string(named_natives) +
                     ", pdata_total=" + std::to_string(pdata_discovered.size()) +
@@ -2930,20 +3202,27 @@ private:
                 game_ui_hud_missing);
 
             // Game UI detours: every entry pattern below is a complete, non-RIP-relative
-            // x86-64 prologue verified for 1.0.2.1. Picture asset override remains gated
-            // off (`enable_picture_path = false`) until its hooks are run-verified.
+            // x86-64 prologue verified for 1.0.2.1.
             vise::core::InlineHook text_lookup_hook{};
             vise::core::InlineHook button_event_hook{};
             vise::core::InlineHook radio_parser_hook{};
+            vise::core::InlineHook asset_override_hook{};
             vise::core::InlineHook pause_parse_hook{};
             vise::core::InlineHook pause_attach_hook{};
             vise::core::InlineHook pause_send_hook{};
             vise::core::InlineHook pause_route_hook{};
             vise::core::InlineHook settings_count_hook{};
             vise::core::InlineHook settings_change_hook{};
+            vise::core::NearHook phone_register_hook{};
+            vise::core::NearHook phone_unregister_hook{};
+            vise::core::NearHook phone_field_hook{};
+            vise::core::NearHook phone_cleared_hook{};
+            vise::core::NearHook phone_text_hook{};
             bool text_hook_ok = false;
             bool button_hook_ok = false;
+            bool override_ok = false;
             bool radio_ok = false;
+            bool phone_ok = false;
             if (g_game_ui.page_symbols_ok) {
                 constexpr std::array<uint8_t, 16> text_prologue = {
                     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
@@ -3091,8 +3370,36 @@ private:
             log(VISE_LOG_INFO, std::string("game ui settings rows: ") +
                                    (g_game_ui.settings_ready ? "ready" : "unavailable"));
 
-            vise::core::game_ui_set_override_ready(g_game_ui, false);
-            log(VISE_LOG_INFO, "game ui picture override: unavailable");
+            if (g_game_ui.picture_ready && g_game_ui.picture_override_symbols_ok) {
+                constexpr std::array<uint8_t, 16> asset_prologue = {
+                    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
+                    0x58, 0x48, 0x89, 0xCF, 0x4C, 0x89, 0xC1, 0x4D,
+                };
+                std::string hook_error;
+                std::atomic<void*> asset_trampoline{nullptr};
+                const bool asset_ok = asset_override_hook.install(
+                    reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(matched_base + 0x4037A10u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_asset_override),
+                    asset_prologue, asset_prologue.size(), &hook_error, &asset_trampoline);
+                if (asset_ok) {
+                    // Asset lookup only. The ready/natural-size gate hooks are
+                    // needed for picture-sized elements; the wallpaper is
+                    // screen-sized, and those hooks faulted at boot.
+                    vise::core::game_ui_override_hook_install(asset_trampoline.load(), nullptr,
+                                                              nullptr);
+                    override_ok = true;
+                    log(VISE_LOG_INFO,
+                        "game ui: picture asset override installed (gate off)");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "game ui: picture asset override not installed: " + hook_error);
+                }
+            }
+            vise::core::game_ui_set_override_ready(g_game_ui, override_ok);
+            log(VISE_LOG_INFO,
+                std::string("game ui picture override: ") +
+                    (g_game_ui.picture_override ? "ready" : "unavailable"));
 
             if (g_game_ui.radio_symbols_ok) {
                 constexpr std::array<uint8_t, 18> radio_prologue = {
@@ -3119,11 +3426,105 @@ private:
             log(VISE_LOG_INFO,
                 std::string("game ui radio: ") +
                     (g_game_ui.radio_ready ? "ready" : "unavailable"));
+
+            // Phone: the home grid and wallpaper live in the phone script's
+            // heap. Watch the binding commands that name the home object and
+            // the script's own wallpaper notification; the writer runs only
+            // inside the grid fill window (M1) under the fault guard.
+            // The hook prologues must end on whole instructions. The symbol
+            // checks use shorter prefixes (they end inside the final `js`), so
+            // the hook lengths below include the full `js rel8`/`js rel32`.
+            constexpr bool enable_phone_hooks = true;
+            if (enable_phone_hooks && g_game_ui.phone_symbols_ok) {
+                constexpr std::array<uint8_t, 18> register_prologue = {
+                    0x56, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48,
+                    0x89, 0xCE, 0x0F, 0x88, 0x89, 0x00, 0x00, 0x00,
+                };
+                constexpr std::array<uint8_t, 14> unregister_prologue = {
+                    0x56, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10,
+                    0x00, 0x48, 0x89, 0xCE, 0x78, 0x7F,
+                };
+                constexpr std::array<uint8_t, 15> field_prologue = {
+                    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79,
+                    0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x28,
+                };
+                constexpr std::array<uint8_t, 15> cleared_prologue = {
+                    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79,
+                    0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x28,
+                };
+                constexpr std::array<uint8_t, 16> phone_text_prologue = {
+                    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x83,
+                    0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x44,
+                };
+                std::string hook_error;
+                std::atomic<void*> register_trampoline{nullptr};
+                std::atomic<void*> unregister_trampoline{nullptr};
+                std::atomic<void*> field_trampoline{nullptr};
+                std::atomic<void*> cleared_trampoline{nullptr};
+                std::atomic<void*> text_trampoline{nullptr};
+                const bool register_ok = phone_register_hook.install(
+                    reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(matched_base + 0x44CCEE0u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_phone_register_object),
+                    nullptr, register_prologue, 5u, &hook_error, &register_trampoline);
+                hook_error.clear();
+                const bool unregister_ok = register_ok && phone_unregister_hook.install(
+                    reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(matched_base + 0x44CE460u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_phone_unregister_object),
+                    nullptr, unregister_prologue, 5u, &hook_error, &unregister_trampoline);
+                hook_error.clear();
+                const bool field_ok = unregister_ok && phone_field_hook.install(
+                    reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(matched_base + 0x44CC9A0u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_phone_field_changed),
+                    nullptr, field_prologue, 6u, &hook_error, &field_trampoline);
+                hook_error.clear();
+                const bool cleared_ok = field_ok && phone_cleared_hook.install(
+                    reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(matched_base + 0x44CC860u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_phone_array_cleared),
+                    nullptr, cleared_prologue, 6u, &hook_error, &cleared_trampoline);
+                hook_error.clear();
+                const bool text_ok = cleared_ok && phone_text_hook.install(
+                    reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(matched_base + 0x37589B0u)),
+                    reinterpret_cast<void*>(&vise::core::game_ui_phone_text_created),
+                    nullptr, phone_text_prologue, 7u, &hook_error, &text_trampoline);
+                if (register_ok && unregister_ok && field_ok && cleared_ok && text_ok) {
+                    vise::core::game_ui_phone_hook_install(
+                        register_trampoline.load(), unregister_trampoline.load(),
+                        field_trampoline.load(), cleared_trampoline.load(),
+                        text_trampoline.load());
+                    phone_ok = true;
+                    log(VISE_LOG_INFO, "game ui: phone home and grid hooks installed");
+                } else {
+                    // A partial set would leave global UI commands hooked with a
+                    // broken trampoline, so take down whatever did install.
+                    phone_text_hook.uninstall();
+                    phone_cleared_hook.uninstall();
+                    phone_field_hook.uninstall();
+                    phone_unregister_hook.uninstall();
+                    phone_register_hook.uninstall();
+                    log(VISE_LOG_WARN,
+                        "game ui: phone hooks not installed: register=" +
+                            std::to_string(register_ok ? 1 : 0) + " unregister=" +
+                            std::to_string(unregister_ok ? 1 : 0) + " field=" +
+                            std::to_string(field_ok ? 1 : 0) + " cleared=" +
+                            std::to_string(cleared_ok ? 1 : 0) + " text=" +
+                            std::to_string(text_ok ? 1 : 0) + " error=" + hook_error);
+                }
+            }
+            vise::core::game_ui_set_phone_ready(g_game_ui, phone_ok);
+            log(VISE_LOG_INFO,
+                std::string("game ui phone: ") +
+                    (g_game_ui.phone_ready ? "ready" : "unavailable"));
+
             log(VISE_LOG_INFO,
                 "game ui address table: hud verified=" + std::to_string(game_ui_hud_verified) +
                     " missing=" + std::to_string(game_ui_hud_missing) + "; pause verified=" +
                     std::to_string(g_game_ui.status_pause_verified) + " of " +
-                    std::to_string(6u) + "; settings verified=" +
+                    std::to_string(7u) + "; settings verified=" +
                     std::to_string(g_game_ui.status_settings_verified) + " of " +
                     std::to_string(7u) +
                     " (no game call is made until every required byte matches); ready=" +
@@ -3334,7 +3735,12 @@ private:
 
                 g_script_bridge.context_probe.store(nullptr, std::memory_order_relaxed);
                 g_script_bridge.context_probe_faulted.store(false, std::memory_order_relaxed);
-                g_script_bridge.tick_rate.reset(safe_tick_hz, false);
+                g_script_bridge.window_ticks = 0u;
+                g_script_bridge.window_passed = 0u;
+                g_script_bridge.window_start = {};
+                g_script_bridge.reports = 0u;
+                g_script_bridge.low_rate_warnings = 0u;
+                g_script_bridge.configured_tick_hz = config.tick_hz;
                 g_script_bridge.waiting = false;
                 g_script_bridge.warned_waiting = false;
                 if (script_context_cfg.has_value()) {
@@ -3350,7 +3756,6 @@ private:
                     const bool located = !probe_cfg.locate.empty();
                     if (probe_addr && (located || code_bytes_match(probe_addr, probe_cfg.prologue))) {
                         g_script_bridge.context_probe.store(probe_addr, std::memory_order_relaxed);
-                        g_script_bridge.tick_rate.reset(safe_tick_hz, true);
                         log(VISE_LOG_INFO,
                             "script ticks wait for a game script with a resource container (check at " +
                                 format_hex_u64(matched_base + probe_cfg.rva) +
@@ -3665,3 +4070,4 @@ VISE_CORE_API int VISE_CALL vise_core_get_status(vise_core_status_info_t* out_st
 }
 
 } // extern "C"
+

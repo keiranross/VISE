@@ -46,15 +46,6 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.config COMMAND vise_core_config_tests)
     set_tests_properties(vise.offline.core.config PROPERTIES TIMEOUT 15)
 
-    add_executable(vise_log_report_tests log_report_tests.cpp)
-    target_link_libraries(vise_log_report_tests PRIVATE vise::offline_core)
-    vise_offline_warnings(vise_log_report_tests)
-    foreach(scenario IN ITEMS tick_rate skipped_natives)
-        add_test(NAME vise.offline.core.${scenario}
-                 COMMAND vise_log_report_tests ${scenario})
-        set_tests_properties(vise.offline.core.${scenario} PROPERTIES TIMEOUT 15)
-    endforeach()
-
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/native_map_fixture_config.hpp"
         CONTENT "#pragma once\nconstexpr auto natives_1021_path = u8R\"vise(${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json)vise\";\n")
 

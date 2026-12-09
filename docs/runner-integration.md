@@ -218,9 +218,7 @@ To produce a self-contained drop-in runner bundle archive (separate from the 19-
     -IncludeLuau
 ```
 
-This creates `build/luau-x64/dist/VISE-Runner-Bundle-0.1.0-windows-x64.zip` containing `xinput1_4.dll`, `vise_core.dll`, `profiles/1.0.2.1.json`, `profiles/examples/natives.example.json`, `plugins/.disabled/hello.asi`, optional `plugins/vise-luau.asi` + `scripts/examples/reminder.luau`, default `vise.ini`, `README.md`, `licenses/`, and `SHA256SUMS.txt` after verifying x64 PE32+ headers on every packaged binary.
-
-The bundle keeps demo content out of the folders VISE loads from, so a player install never logs `hello-asi tick` or `Desk check` lines. VISE reads only the top level of `plugins/`, `scripts/`, and `profiles/`, so the sample plugin, the reminder script, and the example native map stay inactive. To try the sample plugin, run `tools\vise-manage.ps1 plugins enable hello --target <runner-dir>`; to try the reminder, copy `scripts/examples/reminder.luau` into `scripts/`. The staging script above still stages `plugins/hello.asi` and `scripts/reminder.luau` live on purpose, for the boot check in 6.3.
+This creates `build/luau-x64/dist/VISE-Runner-Bundle-0.1.0-windows-x64.zip` containing `xinput1_4.dll`, `vise_core.dll`, `profiles/1.0.2.1.json`, `profiles/natives.example.json`, `plugins/hello.asi`, optional `plugins/vise-luau.asi` + `scripts/reminder.luau`, default `vise.ini`, `README.md`, `licenses/`, and `SHA256SUMS.txt` after verifying x64 PE32+ headers on every packaged binary.
 
 ---
 

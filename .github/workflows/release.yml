@@ -59,8 +59,6 @@ jobs:
               'plugins/.disabled/hello.asi'
               'profiles/1.0.2.1.json'
               'profiles/natives.1.0.2.1.json'
-              'profiles/examples/natives.example.json'
-              'scripts/examples/reminder.luau'
               'tools/vise-manage.py'
               'tools/vise-manage.ps1'
               'tools/vise-manage.sh'
@@ -69,12 +67,6 @@ jobs:
             foreach ($rel in $requiredRunnerEntries) {
               if ($null -eq $runnerZip.GetEntry($prefix + $rel)) {
                 throw "Missing required runner bundle entry '$prefix$rel'"
-              }
-            }
-            # Demo content must stay out of the folders VISE loads from.
-            foreach ($rel in @('plugins/hello.asi', 'scripts/reminder.luau', 'profiles/natives.example.json')) {
-              if ($null -ne $runnerZip.GetEntry($prefix + $rel)) {
-                throw "Runner bundle ships demo content in a live folder: '$prefix$rel'"
               }
             }
           } finally {
@@ -93,30 +85,9 @@ jobs:
           Set-Content -LiteralPath (Join-Path $fakeRunner 'xinput1_4.dll') -Value 'orig-xinput' -NoNewline
           & $installerCmd /install (Join-Path $e2eRoot 'CNF-Larp (CI)')
           if ($LASTEXITCODE -ne 0) { throw "Install-VISE.cmd /install failed with exit code $LASTEXITCODE" }
-          foreach ($chk in @('xinput1_4.dll', 'xinput1_4.dll.pre-vise.bak', 'vise_core.dll', 'vise.ini', 'plugins\vise-menu.asi', 'plugins\vise-vfs.asi', 'plugins\vise-mnk.asi', 'plugins\vise-luau.asi', 'plugins\.disabled\hello.asi', 'scripts\examples\reminder.luau', 'profiles\examples\natives.example.json')) {
+          foreach ($chk in @('xinput1_4.dll', 'xinput1_4.dll.pre-vise.bak', 'vise_core.dll', 'vise.ini', 'plugins\vise-menu.asi', 'plugins\vise-vfs.asi', 'plugins\vise-mnk.asi', 'plugins\vise-luau.asi')) {
             if (-not (Test-Path -LiteralPath (Join-Path $fakeRunner $chk) -PathType Leaf)) {
               throw "Install-VISE.cmd CI E2E missing expected file '$chk'"
-            }
-          }
-          foreach ($chk in @('plugins\hello.asi', 'scripts\reminder.luau', 'profiles\natives.example.json')) {
-            if (Test-Path -LiteralPath (Join-Path $fakeRunner $chk)) {
-              throw "Install-VISE.cmd CI E2E installed demo content into a live folder: '$chk'"
-            }
-          }
-
-          # Upgrade from a bundle that put the demos into live folders: the installer takes them back out.
-          $manifestFile = Join-Path $fakeRunner '.vise-install-manifest.json'
-          $oldManifest = Get-Content -LiteralPath $manifestFile -Raw | ConvertFrom-Json
-          $oldManifest.installed_files = @($oldManifest.installed_files) + @('plugins/hello.asi', 'scripts/reminder.luau', 'profiles/natives.example.json')
-          ($oldManifest | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $manifestFile -Encoding ascii
-          Copy-Item -LiteralPath (Join-Path $fakeRunner 'plugins\.disabled\hello.asi') -Destination (Join-Path $fakeRunner 'plugins\hello.asi')
-          Copy-Item -LiteralPath (Join-Path $fakeRunner 'scripts\examples\reminder.luau') -Destination (Join-Path $fakeRunner 'scripts\reminder.luau')
-          Copy-Item -LiteralPath (Join-Path $fakeRunner 'profiles\examples\natives.example.json') -Destination (Join-Path $fakeRunner 'profiles\natives.example.json')
-          & $installerCmd /install (Join-Path $e2eRoot 'CNF-Larp (CI)')
-          if ($LASTEXITCODE -ne 0) { throw "Install-VISE.cmd upgrade /install failed with exit code $LASTEXITCODE" }
-          foreach ($chk in @('plugins\hello.asi', 'scripts\reminder.luau', 'profiles\natives.example.json')) {
-            if (Test-Path -LiteralPath (Join-Path $fakeRunner $chk)) {
-              throw "Install-VISE.cmd CI E2E upgrade left demo content in a live folder: '$chk'"
             }
           }
           & $installerCmd /uninstall (Join-Path $e2eRoot 'CNF-Larp (CI)')
@@ -189,7 +160,6 @@ jobs:
           test -f "$bundle_root/vise-bundle.json"
           test -f "$bundle_root/plugins/libvise-luau.so"
           test -f "$bundle_root/plugins/.disabled/hello.so"
-          test ! -e "$bundle_root/plugins/hello.so"
           test -f "$bundle_root/profiles/1.0.2.1.json"
           test -f "$bundle_root/profiles/natives.1.0.2.1.json"
           test -f "$bundle_root/tools/vise-manage.py"

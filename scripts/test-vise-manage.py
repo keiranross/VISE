@@ -1226,7 +1226,12 @@ class ViseManageTests(unittest.TestCase):
             )
             report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
             messages = [c["message"] for c in report["checks"] if c["id"] == "config.vise_ini"]
-            self.assertTrue(any("invalid boolean for stop_game_watchdog: 'maybe'" in m for m in messages))
+            self.assertTrue(
+                any(
+                    "stop_game_watchdog" in m and "must be true, false, 1, or 0" in m
+                    for m in messages
+                )
+            )
 
             (target / "vise.ini").write_text("[vise]\nstop_game_watchdog = 0\n", encoding="utf-8")
             report = json.loads(run_cli("doctor", "--target", str(target), "--json").stdout)
@@ -2124,6 +2129,9 @@ class ViseManageTests(unittest.TestCase):
             # Case-insensitive colliding .asi basenames (same extension -> error)
             (plugins_dir / "MyMod.asi").write_bytes(valid_pe)
             (plugins_dir / "mymod.asi").write_bytes(valid_pe)
+            case_sensitive_fs = (
+                sum(1 for p in plugins_dir.iterdir() if p.name.lower() == "mymod.asi") == 2
+            )
 
             # Cross-extension basename collision (.asi + .so -> warn)
             (plugins_dir / "crossmod.asi").write_bytes(valid_pe)
@@ -2137,8 +2145,12 @@ class ViseManageTests(unittest.TestCase):
             (disabled_dir / "empty_disabled.asi").write_bytes(b"")
 
             # Broken symlinks in plugins/ (error) and plugins/.disabled/ (warn)
-            os.symlink(str(root / "nonexistent_plugin.asi"), plugins_dir / "dead_link.asi")
-            os.symlink(str(root / "nonexistent_disabled.asi"), disabled_dir / "dead_disabled.asi")
+            symlinks_supported = True
+            try:
+                os.symlink(str(root / "nonexistent_plugin.asi"), plugins_dir / "dead_link.asi")
+                os.symlink(str(root / "nonexistent_disabled.asi"), disabled_dir / "dead_disabled.asi")
+            except OSError:
+                symlinks_supported = False
 
             res = run_cli("doctor", "--target", str(target), "--json")
             self.assertEqual(res.returncode, 1)
@@ -2146,11 +2158,12 @@ class ViseManageTests(unittest.TestCase):
             checks = {c["id"]: c for c in report["checks"]}
 
             # Case-insensitive same-extension collision
-            self.assertEqual(checks["plugins.conflict.basename.mymod"]["severity"], "error")
-            self.assertEqual(checks["plugins.conflict.basename.mymod"]["path"], str(plugins_dir))
-            self.assertIn("MyMod.asi", checks["plugins.conflict.basename.mymod"]["message"])
-            self.assertIn("mymod.asi", checks["plugins.conflict.basename.mymod"]["message"])
-            self.assertTrue(checks["plugins.conflict.basename.mymod"]["fix"])
+            if case_sensitive_fs:
+                self.assertEqual(checks["plugins.conflict.basename.mymod"]["severity"], "error")
+                self.assertEqual(checks["plugins.conflict.basename.mymod"]["path"], str(plugins_dir))
+                self.assertIn("MyMod.asi", checks["plugins.conflict.basename.mymod"]["message"])
+                self.assertIn("mymod.asi", checks["plugins.conflict.basename.mymod"]["message"])
+                self.assertTrue(checks["plugins.conflict.basename.mymod"]["fix"])
 
             # Cross-extension basename collision
             self.assertEqual(checks["plugins.conflict.basename.crossmod"]["severity"], "warn")
@@ -2176,19 +2189,21 @@ class ViseManageTests(unittest.TestCase):
             )
 
             # Broken symlinks
-            self.assertEqual(checks["plugins.broken_symlink.dead_link.asi"]["severity"], "error")
-            self.assertEqual(
-                checks["plugins.broken_symlink.dead_link.asi"]["path"],
-                str(plugins_dir / "dead_link.asi"),
-            )
-            self.assertTrue(checks["plugins.broken_symlink.dead_link.asi"]["fix"])
-            self.assertEqual(checks["plugins.broken_symlink.disabled.dead_disabled.asi"]["severity"], "warn")
+            if symlinks_supported:
+                self.assertEqual(checks["plugins.broken_symlink.dead_link.asi"]["severity"], "error")
+                self.assertEqual(
+                    checks["plugins.broken_symlink.dead_link.asi"]["path"],
+                    str(plugins_dir / "dead_link.asi"),
+                )
+                self.assertTrue(checks["plugins.broken_symlink.dead_link.asi"]["fix"])
+                self.assertEqual(checks["plugins.broken_symlink.disabled.dead_disabled.asi"]["severity"], "warn")
 
             # Structured plugins_layout summary
             layout = report["plugins_layout"]
-            self.assertEqual(len(layout["broken_symlinks"]), 2)
+            if symlinks_supported:
+                self.assertEqual(len(layout["broken_symlinks"]), 2)
             self.assertEqual(len(layout["zero_byte_plugins"]), 2)
-            self.assertEqual(len(layout["basename_conflicts"]), 2)
+            self.assertEqual(len(layout["basename_conflicts"]), 2 if case_sensitive_fs else 1)
             self.assertEqual(len(layout["enabled_disabled_conflicts"]), 1)
 
     def test_doctor_luau_script_health_oversized_broken_require_and_symlinks(self) -> None:
@@ -2232,8 +2247,12 @@ class ViseManageTests(unittest.TestCase):
             # Valid symlinked script (DirectoryWatch skips symlinks -> warn) and broken symlink (-> error).
             external_script = root / "external_mod.luau"
             external_script.write_text("vise.log('ext')\n", encoding="utf-8")
-            os.symlink(str(external_script), scripts_dir / "linked_mod.luau")
-            os.symlink(str(root / "missing_script.luau"), scripts_dir / "dead_link.luau")
+            symlinks_supported = True
+            try:
+                os.symlink(str(external_script), scripts_dir / "linked_mod.luau")
+                os.symlink(str(root / "missing_script.luau"), scripts_dir / "dead_link.luau")
+            except OSError:
+                symlinks_supported = False
 
             res = run_cli("doctor", "--target", str(target), "--json")
             self.assertEqual(res.returncode, 1)
@@ -2260,30 +2279,31 @@ class ViseManageTests(unittest.TestCase):
             broken_script_rec = next(s for s in report["scripts"] if s["name"] == "broken_req.luau")
             self.assertEqual(len(broken_script_rec["broken_requires"]), 2)
 
-            # Symlinked scripts flagged accurately.
-            sym_chk = checks["script.linked_mod.luau.symlink"]
-            self.assertEqual(sym_chk["severity"], "warn")
-            self.assertEqual(sym_chk["path"], str(scripts_dir / "linked_mod.luau"))
-            self.assertIn("DirectoryWatch", sym_chk["message"])
-            self.assertTrue(sym_chk["fix"])
+            if symlinks_supported:
+                # Symlinked scripts flagged accurately.
+                sym_chk = checks["script.linked_mod.luau.symlink"]
+                self.assertEqual(sym_chk["severity"], "warn")
+                self.assertEqual(sym_chk["path"], str(scripts_dir / "linked_mod.luau"))
+                self.assertIn("DirectoryWatch", sym_chk["message"])
+                self.assertTrue(sym_chk["fix"])
 
-            dead_sym_chk = checks["script.dead_link.luau.symlink"]
-            self.assertEqual(dead_sym_chk["severity"], "error")
-            self.assertEqual(dead_sym_chk["path"], str(scripts_dir / "dead_link.luau"))
-            self.assertTrue(dead_sym_chk["fix"])
+                dead_sym_chk = checks["script.dead_link.luau.symlink"]
+                self.assertEqual(dead_sym_chk["severity"], "error")
+                self.assertEqual(dead_sym_chk["path"], str(scripts_dir / "dead_link.luau"))
+                self.assertTrue(dead_sym_chk["fix"])
 
-            # Symlinked scripts/ directory itself flagged as error.
-            real_scripts = root / "real_scripts_dir"
-            real_scripts.mkdir()
-            shutil.rmtree(scripts_dir)
-            os.symlink(str(real_scripts), scripts_dir)
-            res_dir_sym = run_cli("doctor", "--target", str(target), "--json")
-            self.assertEqual(res_dir_sym.returncode, 1)
-            rep_dir_sym = json.loads(res_dir_sym.stdout)
-            dir_sym_checks = {c["id"]: c for c in rep_dir_sym["checks"]}
-            self.assertEqual(dir_sym_checks["scripts.dir_symlink"]["severity"], "error")
-            self.assertEqual(dir_sym_checks["scripts.dir_symlink"]["path"], str(scripts_dir))
-            self.assertTrue(dir_sym_checks["scripts.dir_symlink"]["fix"])
+                # Symlinked scripts/ directory itself flagged as error.
+                real_scripts = root / "real_scripts_dir"
+                real_scripts.mkdir()
+                shutil.rmtree(scripts_dir)
+                os.symlink(str(real_scripts), scripts_dir)
+                res_dir_sym = run_cli("doctor", "--target", str(target), "--json")
+                self.assertEqual(res_dir_sym.returncode, 1)
+                rep_dir_sym = json.loads(res_dir_sym.stdout)
+                dir_sym_checks = {c["id"]: c for c in rep_dir_sym["checks"]}
+                self.assertEqual(dir_sym_checks["scripts.dir_symlink"]["severity"], "error")
+                self.assertEqual(dir_sym_checks["scripts.dir_symlink"]["path"], str(scripts_dir))
+                self.assertTrue(dir_sym_checks["scripts.dir_symlink"]["fix"])
 
     def test_doctor_json_checks_always_include_severity_and_actionable_fixes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
