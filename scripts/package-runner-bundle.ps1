@@ -6,9 +6,14 @@ Packages a self-contained Windows x64 VISE drop-in runner bundle ZIP.
 Builds <OutDir>\VISE-Runner-Bundle-<Version>-windows-x64.zip containing the
 1-click Windows installer (Install-VISE.cmd), xinput1_4.dll proxy adapter,
 vise_core.dll, build profile and native map catalog, built-in plugins
-(vise-menu.asi, vise-vfs.asi, vise-mnk.asi, vise-luau.asi, hello.asi),
-starter scripts, default vise.ini, vise-bundle.json manifest, runner integration
-README, licenses, and SHA256SUMS.txt.
+(vise-menu.asi, vise-vfs.asi, vise-mnk.asi, vise-luau.asi), starter scripts,
+default vise.ini, vise-bundle.json manifest, runner integration README,
+licenses, and SHA256SUMS.txt.
+Demo content ships where the runtime never loads it: the sample plugin as
+plugins/.disabled/hello.asi, the reminder script as
+scripts/examples/reminder.luau, and the example native map as
+profiles/examples/natives.example.json. VISE scans only the top level of
+plugins/, scripts/ and profiles/.
 Verifies PE32+ x64 headers on all packaged binaries and validates the archive
 inventory and SHA-256 digests before finishing.
 #>
@@ -182,14 +187,15 @@ $items.Add([PSCustomObject]@{
     Bytes      = $null
     IsPeX64    = $false
 })
+# Demo content stays out of the live folders so player installs never load it.
 $items.Add([PSCustomObject]@{
-    RelPath    = 'profiles/natives.example.json'
+    RelPath    = 'profiles/examples/natives.example.json'
     SourcePath = Join-Path $RepoRoot 'profiles/natives.example.json'
     Bytes      = $null
     IsPeX64    = $false
 })
 $items.Add([PSCustomObject]@{
-    RelPath    = 'plugins/hello.asi'
+    RelPath    = 'plugins/.disabled/hello.asi'
     SourcePath = Join-Path $BuildRoot "plugins/hello-asi/$Config/hello.asi"
     Bytes      = $null
     IsPeX64    = $true
@@ -202,7 +208,7 @@ if ($includeLuauBool) {
         IsPeX64    = $true
     })
     $items.Add([PSCustomObject]@{
-        RelPath    = 'scripts/reminder.luau'
+        RelPath    = 'scripts/examples/reminder.luau'
         SourcePath = Join-Path $RepoRoot 'hosts/offline-demo/reminder.luau'
         Bytes      = $null
         IsPeX64    = $false
@@ -391,9 +397,10 @@ if ($includeLuauBool) {
     }
 }
 
+# Only plugins the bundle installs enabled; plugins/.disabled/ is not listed.
 $bundledPlugins = @(
     $items |
-        Where-Object { $_.RelPath -like 'plugins/*.asi' } |
+        Where-Object { $_.RelPath -like 'plugins/*.asi' -and $_.RelPath -notlike 'plugins/*/*' } |
         ForEach-Object { $_.RelPath } |
         Sort-Object
 )

@@ -1152,7 +1152,6 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
                     ("plugins/vise-vfs.asi", Path("plugins/vise-vfs") / cfg / "vise-vfs.asi"),
                     ("plugins/vise-mnk.asi", Path("plugins/vise-mnk") / cfg / "vise-mnk.asi"),
                     ("plugins/vise-luau.asi", Path("plugins/luau") / cfg / "vise-luau.asi"),
-                    ("plugins/hello.asi", Path("plugins/hello-asi") / cfg / "hello.asi"),
                 ):
                     p = bdir / sub
                     if p.is_file():
@@ -1169,14 +1168,10 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
             luau_so = bdir / "plugins" / "luau" / "libvise-luau.so"
             if luau_so.is_file():
                 entries["plugins/libvise-luau.so"] = luau_so.read_bytes()
-            for cand in (
-                bdir / "plugins" / "hello-asi" / "hello.so",
-                bdir / "plugins" / "hello-asi" / "libhello.so",
-            ):
-                if cand.is_file():
-                    entries["plugins/hello.so"] = cand.read_bytes()
-                    break
             break
+    # The hello-asi sample plugin is left out: an enabled copy keeps writing
+    # "hello-asi tick" to vise.log, and runner bundles ship it disabled under
+    # plugins/.disabled/.
 
     # Always pull profiles from repo if present
     profiles_dir = repo_root / "profiles"
