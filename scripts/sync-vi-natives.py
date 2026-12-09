@@ -241,6 +241,7 @@ def load_and_crossref(
         "disambiguated_names": 0,
         "compat_overrides": 0,
         "exe_name_corrections": 0,
+        "correction_conflicts": 0,
     }
 
     # First pass: collect every entry that exists in handlers.tsv.
@@ -278,19 +279,37 @@ def load_and_crossref(
             candidates.append((h, rva, entry_ns, raw_name, confidence))
 
     # Disambiguate any duplicate upstream NS::NAME deterministically.
+    # A name from EXE_NAME_CORRECTIONS is exe-verified: it always stays on its
+    # own hash, and any other upstream entry with that name gets the suffix.
     upstream_counts = collections.Counter((ns, name) for _, _, ns, name, _ in candidates)
+    corrected_name_owner = {name: h for h, name in EXE_NAME_CORRECTIONS.items()}
     used_upstream_names: set[tuple[str, str]] = set()
     used_json_names: set[tuple[str, str]] = set()
 
     synced: list[SyncedNative] = []
     for h, rva, ns, raw_name, confidence in candidates:
         up_name = raw_name
-        if upstream_counts[(ns, raw_name)] > 1 or (ns, up_name) in used_upstream_names:
+        owner = corrected_name_owner.get((ns, raw_name))
+        if owner == h:
+            pass
+        elif (
+            owner is not None
+            or upstream_counts[(ns, raw_name)] > 1
+            or (ns, up_name) in used_upstream_names
+        ):
             suffix = f"_{h & 0xFFFF:04X}"
             up_name = f"{raw_name}{suffix}"
             if (ns, up_name) in used_upstream_names:
                 up_name = f"{raw_name}_{h & 0xFFFFFFFF:08X}"
             stats["disambiguated_names"] += 1
+            if owner is not None:
+                stats["correction_conflicts"] += 1
+                print(
+                    f"WARNING: upstream names 0x{h:016X} {ns}::{raw_name}, which "
+                    f"EXE_NAME_CORRECTIONS gives to 0x{owner:016X}; emitted as {ns}::{up_name}. "
+                    "Check the handler and update EXE_NAME_CORRECTIONS.",
+                    file=sys.stderr,
+                )
         used_upstream_names.add((ns, up_name))
 
         if h in COMPAT_JSON_NAME_OVERRIDES:
@@ -1246,7 +1265,8 @@ def main(argv: list[str]) -> int:
         f"(upstream={stats['upstream_total']}, skipped_not_in_handlers={stats['skipped_not_in_handlers']}, "
         f"rva_mismatches={stats['rva_mismatches']}, disambiguated={stats['disambiguated_names']}, "
         f"compat_overrides={stats['compat_overrides']}, "
-        f"exe_name_corrections={stats['exe_name_corrections']}, cpp_compat_aliases={compat_alias_count}, "
+        f"exe_name_corrections={stats['exe_name_corrections']}, "
+        f"correction_conflicts={stats['correction_conflicts']}, cpp_compat_aliases={compat_alias_count}, "
         f"luau_autocomplete={luau_autocomplete_count})."
     )
     print(f"  JSON : {args.out_json} ({len(json_text.encode('utf-8')):,} bytes)")
