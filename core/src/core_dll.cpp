@@ -7,11 +7,13 @@
 #include <vise/interaction_text.hpp>
 #include <vise/inline_hook.hpp>
 #include <vise/native_registry.hpp>
+#include <vise/native_skip_report.hpp>
 #include <vise/near_hook.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/process_scanner.hpp>
 #include <vise/profile.hpp>
 #include <vise/program_task_cache.hpp>
+#include <vise/script_tick_rate.hpp>
 #include <vise/script_tick_scheduler.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
@@ -119,11 +121,9 @@ struct LiveScriptBridge {
     // The check itself faulted: no more ticks, rather than ticks that may fault.
     std::atomic<bool> context_probe_faulted{false};
 
-    // Diagnostics for the check; touched only while dispatch_lock is held.
-    uint64_t window_ticks = 0u;
-    uint64_t window_passed = 0u; // script contexts passed over while a tick was due
-    std::chrono::steady_clock::time_point window_start{};
-    uint32_t reports = 0u;
+    // Tick rate and context-check diagnostics; touched only while
+    // dispatch_lock is held.
+    vise::core::ScriptTickRateWatch tick_rate{};
     bool waiting = false;
     bool warned_waiting = false;
     std::chrono::steady_clock::time_point waiting_since{};
@@ -1181,7 +1181,7 @@ bool script_context_ready(std::chrono::steady_clock::time_point now) noexcept
         return true;
     }
 
-    ++g_script_bridge.window_passed;
+    g_script_bridge.tick_rate.note_passed();
     if (!g_script_bridge.waiting) {
         g_script_bridge.waiting = true;
         g_script_bridge.waiting_since = now;
@@ -1194,32 +1194,16 @@ bool script_context_ready(std::chrono::steady_clock::time_point now) noexcept
     return false;
 }
 
-// For the first minute with the check on: how many ticks ran and how many
-// script contexts were passed over, every 10 s.
-void report_script_context_window(std::chrono::steady_clock::time_point now) noexcept
+// Every 10 s: whether ticks run at under half of tick_hz. With the context
+// check on, the first minute also gets a line per window with how many ticks
+// ran and how many script contexts were passed over (see ScriptTickRateWatch).
+void report_script_tick_window(std::chrono::steady_clock::time_point now) noexcept
 {
-    if (!g_script_bridge.context_probe.load(std::memory_order_acquire))
-        return;
-    ++g_script_bridge.window_ticks;
-    if (g_script_bridge.window_start == std::chrono::steady_clock::time_point{}) {
-        g_script_bridge.window_start = now;
-        return;
+    try {
+        if (auto line = g_script_bridge.tick_rate.on_tick(now))
+            log_runtime_message(line->level, line->text);
+    } catch (...) {
     }
-    if (now - g_script_bridge.window_start < std::chrono::seconds(10))
-        return;
-    if (g_script_bridge.reports < 6u) {
-        ++g_script_bridge.reports;
-        try {
-            log_runtime_message(VISE_LOG_INFO,
-                                "script ticks: " + std::to_string(g_script_bridge.window_ticks) +
-                                    " in the last 10 s; " + std::to_string(g_script_bridge.window_passed) +
-                                    " game script contexts passed over (no resource container)");
-        } catch (...) {
-        }
-    }
-    g_script_bridge.window_start = now;
-    g_script_bridge.window_ticks = 0u;
-    g_script_bridge.window_passed = 0u;
 }
 
 void script_tick_detour(void* script_thread)
@@ -1332,7 +1316,7 @@ void script_tick_detour(void* script_thread)
                             const uint64_t ticks =
                                 g_script_bridge.total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u;
                             g_tick_count.store(ticks, std::memory_order_relaxed);
-                            report_script_context_window(now);
+                            report_script_tick_window(now);
                         }
                     }
                 }
@@ -2384,7 +2368,7 @@ private:
             vise::core::NativeRegistry native_registry{};
             std::unordered_map<uint64_t, std::string_view> known_native_names;
             std::size_t named_natives = 0u;
-            std::size_t unverified_natives = 0u;
+            std::vector<vise::core::SkippedNative> skipped_natives;
             for (const auto& map : native_maps) {
                 if (!map.build.empty() && map.build != matched_profile->build)
                     continue;
@@ -2396,7 +2380,8 @@ private:
                     if (!entry.rva.has_value())
                         continue;
                     if (*entry.rva >= match->identity.image_size) {
-                        ++unverified_natives;
+                        skipped_natives.push_back({entry.hash, std::string_view(entry.name),
+                                                   vise::core::NativeSkipReason::outside_image});
                         continue;
                     }
                     void* handler_addr =
@@ -2405,7 +2390,8 @@ private:
                                                     matched_base,
                                                     match->identity.image_size,
                                                     entry.hash)) {
-                        ++unverified_natives;
+                        skipped_natives.push_back({entry.hash, std::string_view(entry.name),
+                                                   vise::core::NativeSkipReason::hash_mismatch});
                         continue;
                     }
                     if (native_registry.register_native(
@@ -2416,11 +2402,12 @@ private:
                     }
                 }
             }
-            if (named_natives > 0u || unverified_natives > 0u) {
-                log(VISE_LOG_INFO,
-                    "live native handler verification: verified=" +
-                        std::to_string(named_natives) +
-                        ", skipped=" + std::to_string(unverified_natives));
+            // Natives skipped above may still be registered: by another map
+            // entry for the same hash, or by the .pdata scan below.
+            const std::size_t verified_natives = named_natives;
+            for (auto& skipped : skipped_natives) {
+                if (native_registry.contains(skipped.hash))
+                    skipped.outcome = vise::core::NativeSkipOutcome::other_entry;
             }
 
             const auto pdata_discovered =
@@ -2438,6 +2425,33 @@ private:
                         canonical_name) == VISE_OK) {
                     if (!canonical_name.empty())
                         ++named_natives;
+                }
+            }
+
+            if (verified_natives > 0u || !skipped_natives.empty()) {
+                for (auto& skipped : skipped_natives) {
+                    if (skipped.outcome == vise::core::NativeSkipOutcome::not_registered &&
+                        native_registry.contains(skipped.hash)) {
+                        skipped.outcome = vise::core::NativeSkipOutcome::pdata_scan;
+                    }
+                }
+                log(VISE_LOG_INFO,
+                    vise::core::format_native_verification(verified_natives, skipped_natives));
+                if (const auto unregistered =
+                        vise::core::format_unregistered_natives(skipped_natives)) {
+                    log(VISE_LOG_INFO, *unregistered);
+                }
+                if (min_log_level_.load(std::memory_order_relaxed) <=
+                    static_cast<int32_t>(VISE_LOG_DEBUG)) {
+                    const std::size_t listed =
+                        std::min(skipped_natives.size(), vise::core::kNativeReportDetailLines);
+                    for (std::size_t i = 0u; i < listed; ++i)
+                        log(VISE_LOG_DEBUG, vise::core::format_skipped_native(skipped_natives[i]));
+                    if (skipped_natives.size() > listed) {
+                        log(VISE_LOG_DEBUG,
+                            "skipped natives: " + std::to_string(skipped_natives.size() - listed) +
+                                " more not listed");
+                    }
                 }
             }
 
@@ -3085,10 +3099,7 @@ private:
 
                 g_script_bridge.context_probe.store(nullptr, std::memory_order_relaxed);
                 g_script_bridge.context_probe_faulted.store(false, std::memory_order_relaxed);
-                g_script_bridge.window_ticks = 0u;
-                g_script_bridge.window_passed = 0u;
-                g_script_bridge.window_start = {};
-                g_script_bridge.reports = 0u;
+                g_script_bridge.tick_rate.reset(safe_tick_hz, false);
                 g_script_bridge.waiting = false;
                 g_script_bridge.warned_waiting = false;
                 if (script_context_cfg.has_value()) {
@@ -3104,6 +3115,7 @@ private:
                     const bool located = !probe_cfg.locate.empty();
                     if (probe_addr && (located || code_bytes_match(probe_addr, probe_cfg.prologue))) {
                         g_script_bridge.context_probe.store(probe_addr, std::memory_order_relaxed);
+                        g_script_bridge.tick_rate.reset(safe_tick_hz, true);
                         log(VISE_LOG_INFO,
                             "script ticks wait for a game script with a resource container (check at " +
                                 format_hex_u64(matched_base + probe_cfg.rva) +
