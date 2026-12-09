@@ -911,11 +911,14 @@ function Get-PreviousInstalledFiles {
 
 # Removes a demo file that an earlier install put into a live folder. Only files the previous install
 # manifest lists are touched, and a text demo only when it still matches the copy this bundle ships,
-# so a script the user copied there or edited stays where it is.
+# so a script the user copied there or edited stays where it is. A file that cannot be deleted (for
+# example while something holds it open) is added to TrackedFiles, so the new install manifest still
+# lists it and the next install tries again.
 function Remove-RetiredDemoFiles {
     param(
         [Parameter(Mandatory = $true)][string]$TargetDir,
-        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.HashSet[string]]$PreviousFiles
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.HashSet[string]]$PreviousFiles,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$TrackedFiles
     )
     foreach ($oldRel in @($RETIRED_DEMO_FILES.Keys)) {
         if (-not $PreviousFiles.Contains($oldRel)) {
@@ -940,7 +943,8 @@ function Remove-RetiredDemoFiles {
             [System.IO.File]::Delete($oldFull)
             Write-Ok "Moved demo $oldRel out of the live folder (now $newRel)"
         } catch {
-            Write-Warn "Could not remove old demo ${oldRel}: $($_.Exception.Message)"
+            $TrackedFiles.Add($oldRel)
+            Write-Warn "Could not remove old demo ${oldRel}: $($_.Exception.Message) It stays in the install manifest, so the next install tries again."
         }
     }
 }
@@ -1052,7 +1056,7 @@ function Invoke-InstallCore {
         }
 
         # 4b. Upgrade: take demo files that an earlier bundle put into live folders back out.
-        Remove-RetiredDemoFiles -TargetDir $TargetDir -PreviousFiles $previousFiles
+        Remove-RetiredDemoFiles -TargetDir $TargetDir -PreviousFiles $previousFiles -TrackedFiles $trackedFiles
 
         # 5. Prepare mods/ and mods/stream/ (preserving any user mods!).
         $modsDir   = Join-Path $TargetDir 'mods'
