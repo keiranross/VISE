@@ -32,7 +32,7 @@ Every release bundle includes `SHA256SUMS.txt` at the bundle root in standard GN
 ```text
 <sha256>  Install-VISE.cmd
 <sha256>  README.md
-<sha256>  plugins/hello.asi
+<sha256>  plugins/.disabled/hello.asi
 <sha256>  plugins/vise-luau.asi
 <sha256>  plugins/vise-menu.asi
 <sha256>  plugins/vise-mnk.asi
@@ -61,7 +61,6 @@ Every Windows and Linux bundle ships a UTF-8 (no BOM) `vise-bundle.json` at the 
   "entry_proxy": "xinput1_4.dll",
   "core_library": "vise_core.dll",
   "bundled_plugins": [
-    "plugins/hello.asi",
     "plugins/vise-luau.asi",
     "plugins/vise-menu.asi",
     "plugins/vise-mnk.asi",
@@ -84,7 +83,7 @@ Every Windows and Linux bundle ships a UTF-8 (no BOM) `vise-bundle.json` at the 
 | `abi` | `string` | VISE C ABI version (`"1.1"`) |
 | `entry_proxy` | `string` | Entry binary (`"xinput1_4.dll"` on Windows, `"libvise_core.so"` on Linux) |
 | `core_library` | `string` | Core runtime binary (`"vise_core.dll"` on Windows, `"libvise_core.so"` on Linux) |
-| `bundled_plugins` | `string[]` | Exact relative paths of plugins packaged in this archive |
+| `bundled_plugins` | `string[]` | Exact relative paths of the plugins this archive installs enabled (the disabled sample plugin under `plugins/.disabled/` is not listed) |
 | `preserved_user_files` | `string[]` | User configuration files that launchers/installers must never overwrite on upgrade |
 
 Launchers should copy `vise-bundle.json` into the target runner directory on install and read it back to detect the currently installed VISE version, ABI, and bundled plugin set without parsing filenames or DLL version resources.
@@ -108,19 +107,21 @@ VISE attaches on Windows through the runner directory's `xinput1_4.dll` proxy. A
 ├── vise.log                        # Runtime log written by vise_core.dll
 ├── profiles/
 │   ├── 1.0.2.1.json                # PE identity + script_tick hook descriptor
-│   └── natives.1.0.2.1.json        # Verified 1.0.2.1 native hash/name/RVA catalog
+│   ├── natives.1.0.2.1.json        # Verified 1.0.2.1 native hash/name/RVA catalog
+│   └── examples/
+│       └── natives.example.json    # Example native map catalog (not loaded: VISE reads only the top of profiles/)
 ├── plugins/
-│   ├── hello.asi                   # Sample ABI 1.1 plugin
 │   ├── vise-luau.asi               # Hot-reloadable Luau runtime
 │   ├── vise-menu.asi               # F4 in-game trainer menu
 │   ├── vise-mnk.asi                # PC Mouse & Keyboard plugin
 │   ├── vise-vfs.asi                # Runtime VFS & mods/stream/ loader
 │   ├── vise-menu-settings.json     # User menu config (preserved on upgrade & uninstall)
 │   ├── vise-mnk.ini                # User MnK keybinds/sensitivity (preserved on upgrade & uninstall)
-│   └── .disabled/                  # Optional disabled plugins (ignored by VISE loader)
+│   └── .disabled/                  # Disabled plugins (ignored by VISE loader)
+│       └── hello.asi               # Sample ABI 1.1 plugin, shipped disabled
 ├── scripts/
 │   ├── lib/*.luau                  # Shared Luau helper modules
-│   ├── examples/*.luau             # Example Luau scripts
+│   ├── examples/*.luau             # Example Luau scripts, including reminder.luau (not loaded)
 │   ├── *.luau                      # Active user & starter Luau scripts
 │   └── .disabled/                  # Optional disabled Luau scripts
 └── mods/
@@ -147,6 +148,7 @@ When upgrading an existing VISE installation in `<runner-bin-dir>`:
    - `scripts/` (never delete user `.luau` scripts; preserve `scripts/.disabled/`)
    - Third-party plugins in `plugins/` (never delete non-bundled `.asi` files or `plugins/.disabled/`)
 5. **Never touch runner or save files:** runner `.exe`, `SDL3.dll`, `*.toml`, `data/`, `saves/`.
+6. **Take old demo files out of the live folders:** earlier bundles installed `plugins/hello.asi`, `scripts/reminder.luau`, and `profiles/natives.example.json` where VISE loads them on every start. Bundles now ship them as `plugins/.disabled/hello.asi`, `scripts/examples/reminder.luau`, and `profiles/examples/natives.example.json`. If your launcher installed the old paths, delete them on upgrade. `Install-VISE.cmd` does this for files its install manifest lists, and keeps a text demo whose contents no longer match the shipped copy, since the user may have edited it.
 
 ### Clean Enable / Disable Toggle (`xinput1_4.dll` <-> `xinput1_4.dll.off`)
 
@@ -200,6 +202,7 @@ If a launcher passes a top-level runner or launcher folder instead of the exact 
 - Copies `xinput1_4.dll`, `vise_core.dll`, `vise-bundle.json`, `profiles/`, `plugins/`, `scripts/`, `tools/`, and prepares `mods/` + `mods/stream/`.
 - Backs up a pre-existing non-VISE `xinput1_4.dll` once to `xinput1_4.dll.pre-vise.bak` (never overwrites an existing backup) and restores it on `/uninstall`.
 - Preserves `vise.ini`, `plugins/vise-menu-settings.json`, `plugins/vise-mnk.ini`, custom mods, and custom scripts.
+- On upgrade, removes the old live demo files listed in the previous install manifest (see Safe Upgrade Rules, step 6).
 - Writes `.vise-install-manifest.json` (`schema: "vise.installer_manifest.v1"`) so `/uninstall` removes only VISE-owned files (including `vise-bundle.json`) and prunes VISE subdirectories only when completely empty.
 
 For read-only health checks, plugin/script inventories, and log diagnostics in JSON, launchers can also invoke `tools/vise-manage.py doctor --target "<dir>" --json` (see [`docs/installer-cli.md`](installer-cli.md)).

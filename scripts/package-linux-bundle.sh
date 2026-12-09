@@ -4,7 +4,7 @@
 # Builds <out_dir>/VISE-Linux-Runner-Bundle-<version>-linux-x64.tar.gz containing:
 #   - libvise_core.so
 #   - plugins/libvise-luau.so (unless --no-luau)
-#   - plugins/hello.so (if built and unless --no-hello)
+#   - plugins/.disabled/hello.so (sample plugin, shipped disabled; if built and unless --no-hello)
 #   - profiles/1.0.2.1.json
 #   - profiles/natives.1.0.2.1.json
 #   - scripts/lib/*.luau (vise_helpers.luau, math_helpers.luau)
@@ -32,7 +32,7 @@ Options:
   --out-dir <dir>      Output directory for the .tar.gz archive (default: <build-dir>/dist)
   --version <ver>      Bundle version (default: parsed from CMakeLists.txt; leading 'v' stripped)
   --no-luau            Omit plugins/libvise-luau.so from the bundle
-  --no-hello           Omit optional plugins/hello.so even if built
+  --no-hello           Omit the disabled sample plugins/.disabled/hello.so even if built
   -h, --help           Show this help message
 USAGE
 }
@@ -254,7 +254,7 @@ if [ "$INCLUDE_HELLO" -eq 1 ]; then
         fi
     done
     if [ -z "$HELLO_SO" ]; then
-        warn "hello-asi plugin not found under '${BUILD_ROOT}/plugins/hello-asi'; omitting plugins/hello.so."
+        warn "hello-asi plugin not found under '${BUILD_ROOT}/plugins/hello-asi'; omitting plugins/.disabled/hello.so."
     fi
 fi
 
@@ -352,6 +352,7 @@ copy_elf() {
     local src="$1"
     local rel="$2"
     verify_elf64_x86_64 "$src" "Source binary '${rel}'"
+    mkdir -p "$(dirname "${BUNDLE_ROOT}/${rel}")"
     cp "$src" "${BUNDLE_ROOT}/${rel}"
     chmod 0755 "${BUNDLE_ROOT}/${rel}"
     ELF_BINARIES+=("$rel")
@@ -372,6 +373,9 @@ if [ "$INCLUDE_LUAU" -eq 1 ]; then
     copy_elf "$LUAU_SO" "plugins/libvise-luau.so"
     BUNDLED_PLUGINS+=("plugins/libvise-luau.so")
 fi
+# The sample plugin ships disabled: VISE loads only the top level of plugins/,
+# and 'vise-manage plugins enable hello' moves it there. It is not listed in
+# bundled_plugins, which names the plugins the bundle installs enabled.
 if [ -n "$HELLO_SO" ]; then
     copy_elf "$HELLO_SO" "plugins/.disabled/hello.so"
 fi

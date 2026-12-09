@@ -81,6 +81,14 @@ $PRESERVED_PLUGIN_FILES = @(
     'plugins/vise-mnk.ini'
 )
 
+# Demo files that earlier bundles installed into live folders (so VISE loaded them every session),
+# mapped to where bundles ship them now. VISE loads only the top level of plugins/, scripts/ and profiles/.
+$RETIRED_DEMO_FILES = [ordered]@{
+    'plugins/hello.asi'             = 'plugins/.disabled/hello.asi'
+    'scripts/reminder.luau'         = 'scripts/examples/reminder.luau'
+    'profiles/natives.example.json' = 'profiles/examples/natives.example.json'
+}
+
 $DEFAULT_VISE_INI = @(
     '[vise]'
     'tick_hz = 60'
@@ -880,6 +888,67 @@ function Copy-DirectoryRecursiveTracked {
     return $count
 }
 
+function Get-PreviousInstalledFiles {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $previous = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $manifestPath = Join-Path $TargetDir $MANIFEST_NAME
+    if ([System.IO.File]::Exists($manifestPath)) {
+        try {
+            $mData = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+            if ($null -ne $mData.installed_files) {
+                foreach ($rf in @($mData.installed_files)) {
+                    if (-not [string]::IsNullOrWhiteSpace($rf)) {
+                        [void]$previous.Add(($rf -replace '\\', '/'))
+                    }
+                }
+            }
+        } catch {
+            Write-Warn "Could not read the previous $MANIFEST_NAME; old demo files will be left in place."
+        }
+    }
+    return ,$previous
+}
+
+# Removes a demo file that an earlier install put into a live folder. Only files the previous install
+# manifest lists are touched, and a text demo only when it still matches the copy this bundle ships,
+# so a script the user copied there or edited stays where it is. A file that cannot be deleted (for
+# example while something holds it open) is added to TrackedFiles, so the new install manifest still
+# lists it and the next install tries again.
+function Remove-RetiredDemoFiles {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.HashSet[string]]$PreviousFiles,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$TrackedFiles
+    )
+    foreach ($oldRel in @($RETIRED_DEMO_FILES.Keys)) {
+        if (-not $PreviousFiles.Contains($oldRel)) {
+            continue
+        }
+        $oldFull = Join-Path $TargetDir ($oldRel -replace '/', '\')
+        if (-not [System.IO.File]::Exists($oldFull)) {
+            continue
+        }
+        $newRel = $RETIRED_DEMO_FILES[$oldRel]
+        $shippedFull = Join-Path $BundleDir ($newRel -replace '/', '\')
+        $isBinary = $oldRel -like '*.asi'
+        $matchesShipped = $false
+        if (-not $isBinary -and [System.IO.File]::Exists($shippedFull)) {
+            $matchesShipped = (Get-FileSha256Lower -LiteralPath $oldFull) -ceq (Get-FileSha256Lower -LiteralPath $shippedFull)
+        }
+        if (-not ($isBinary -or $matchesShipped)) {
+            Write-Warn "Kept $oldRel because it differs from the demo this bundle ships ($newRel). VISE still loads it; move it out of that folder if you do not want it."
+            continue
+        }
+        try {
+            [System.IO.File]::Delete($oldFull)
+            Write-Ok "Moved demo $oldRel out of the live folder (now $newRel)"
+        } catch {
+            $TrackedFiles.Add($oldRel)
+            Write-Warn "Could not remove old demo ${oldRel}: $($_.Exception.Message) It stays in the install manifest, so the next install tries again."
+        }
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Core Install / Upgrade Implementation (returns integer exit code)
 # ---------------------------------------------------------------------------
@@ -910,6 +979,7 @@ function Invoke-InstallCore {
 
     $trackedFiles = [System.Collections.Generic.List[string]]::new()
     $iniStatus = 'created'
+    $previousFiles = Get-PreviousInstalledFiles -TargetDir $TargetDir
 
     try {
         # 1. Backup a pre-existing non-VISE xinput1_4.dll ONCE (NEVER overwrite existing backup!).
@@ -984,6 +1054,9 @@ function Invoke-InstallCore {
             $toolsCount = Copy-DirectoryRecursiveTracked -SourceDir $bundleToolsDir -DestRoot $TargetDir -RelRoot 'tools' -TrackedFiles $trackedFiles -SameFolder $sameFolder
             Write-Ok "Installed tools/ ($toolsCount file(s))"
         }
+
+        # 4b. Upgrade: take demo files that an earlier bundle put into live folders back out.
+        Remove-RetiredDemoFiles -TargetDir $TargetDir -PreviousFiles $previousFiles -TrackedFiles $trackedFiles
 
         # 5. Prepare mods/ and mods/stream/ (preserving any user mods!).
         $modsDir   = Join-Path $TargetDir 'mods'
@@ -1114,6 +1187,7 @@ function Invoke-UninstallCore {
         'profiles/1.0.2.1.json',
         'profiles/natives.1.0.2.1.json',
         'profiles/natives.example.json',
+        'profiles/examples/natives.example.json',
         'profiles/schema.json',
         'plugins/hello.asi',
         'plugins/.disabled/hello.asi',
@@ -1122,6 +1196,7 @@ function Invoke-UninstallCore {
         'plugins/vise-vfs.asi',
         'plugins/vise-mnk.asi',
         'scripts/reminder.luau',
+        'scripts/examples/reminder.luau',
         'scripts/vise_trainer.luau',
         'mods/README.txt',
         'mods/stream/README.txt',
@@ -1223,7 +1298,9 @@ function Invoke-UninstallCore {
             'scripts\lib',
             'scripts\examples',
             'scripts',
+            'plugins\.disabled',
             'plugins',
+            'profiles\examples',
             'profiles',
             'tools'
         )
