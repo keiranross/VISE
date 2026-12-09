@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **`IS_THIS_MODEL_A_HELI` Returned False for Helicopters (`profiles/natives.1.0.2.1.json`, issue #80 — `@keiranross`):** Three `IS_THIS_MODEL_A_*` names inherited from `ragetools/vi-natives` sat one handler off. `VEHICLE::IS_THIS_MODEL_A_HELI` now maps to `0x6241EB3F464A92E9` (vehicle type 5), `VEHICLE::IS_THIS_MODEL_A_CAR` to `0x53852E42645E00E9` (type 0, was `_IS_THIS_MODEL_A_BUS`), and the old HELI hash `0xB9874E62FB539C94` is `VEHICLE::IS_THIS_MODEL_A_JETSKI`. `scripts/sync-vi-natives.py` keeps the corrections (`EXE_NAME_CORRECTIONS`) on future syncs; the C++ and Luau bindings, docs site index and vehicle RE shard are updated to match.
+
 ---
 
 ## [0.3.2] - 2026-12-09
