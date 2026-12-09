@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Core Diagnostics for Low Tick Rate & Skipped Natives (`core_dll.cpp`, Issue #81):** Added `VISE_LOG_WARN` reporting with actual vs configured `tick_hz` when the 10-second script tick rate drops below half of `tick_hz`, and logged skipped native handler names/hashes/reasons during live native verification.
 - **`buf` arguments are 16-byte aligned:** game code reads and writes vector arguments (positions, out-vectors) with aligned 16-byte moves, which fault on the 8-byte alignment of a Luau buffer's bytes. A `buf` / `buffer` argument whose bytes are not 16-byte aligned now reaches the native as an aligned copy, and what the native wrote goes back into the buffer after the call, for `vise.native.call` and `vise.native.interface_call`. Covered by the `vise.offline.luau_ecosystem_diagnostics` test.
 
+### Changed
+- **Script tick rate and skipped-native log lines (#81, PR #91 — `@keiranross`):**
+  - Script ticks are checked in 10 s windows against `tick_hz`. A window that ran at under half of `tick_hz` logs a warning, and a later line says when the rate is back (at most 5 such warnings a session). With the script-context check on, the first-minute `script ticks: N in the last 10 s` lines now give the rate and are warnings when it is under half. Gaps of 1 s or more without ticks, such as loading screens, are left out of the rate.
+  - `live native handler verification: verified=V, skipped=S` now says what became of the skipped natives (found by the `.pdata` scan, or not registered). A second line names the ones left unregistered, as many as fit in 200 characters plus a count of the rest, and `log_level=debug` logs one line per skipped native with its hash and reason. New `vise.offline.core.tick_rate` and `vise.offline.core.skipped_natives` CTest suites.
+
 ---
 
 ## [0.3.2] - 2026-12-09

@@ -11,10 +11,12 @@ add_library(vise_offline_core STATIC
     src/inline_hook.cpp
     src/near_hook.cpp
     src/native_registry.cpp
+    src/native_skip_report.cpp
     src/offline_core.cpp
     src/pattern_scanner.cpp
     src/process_scanner.cpp
     src/profile.cpp
+    src/script_tick_rate.cpp
     src/text_labels.cpp
     src/text_messages.cpp
 )
