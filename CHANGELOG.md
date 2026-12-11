@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [0.4.0] - 2026-12-11
+
+Full release notes: [`docs/releases/v0.4.0.md`](docs/releases/v0.4.0.md).
+
 ### Added
 - **Timecycle variable overrides (`VISE::_SET_TIMECYCLE_VAR_OVERRIDE`, `VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE`, `VISE::_GET_TIMECYCLE_VAR`):** hold one of the timecycle's per-frame values (the vignette, the weather's colour grade, bloom, fog and the rest) at a mod's own value (`"u32,f32->b"`: the `vise.joaat` hash of the variable's name, the value), give it back (`"u32->b"`), and read the value the game gave it in the last frame (`"u32->f32"`, NaN for an unknown name). A `NearHook` on the game's timecycle update writes the overrides into the frame's array of variables after the game's modifiers, so an override holds over every modifier; the name is looked up in the game's own name table. Up to 64 overrides at once. Found through `hooks.timecycle_vars` in `profiles/1.0.2.1.json`, with the `vise.offline.core.timecycle_vars` tests and a section in `docs/luau-cookbook.md`.
 - **UI kit: your own menus and pages in the game's own look (`scripts/lib/ui_kit.luau`):** a Luau library for mod screens that look like the game's: pause-menu pages, the purple Settings and Help pages, the map section's pages, the full-screen alert and questions, a quick-pick wheel, text entry and HUD pieces, plus one **Mods** page that every script using the kit shares (**F10** or **LB + RB**). The text and controller buttons are the game's own: while the game runs, VISE reads its menu fonts and button icons from the player's install in memory and draws them into one atlas picture (`vise.gameui.game_atlas`), and the kit asks the game for its own menu textures (`vise.gameui.texture_set`, `texture_set_release`). Nothing from the game is shipped, written to disk or extracted with a tool; until the game's look is ready, and wherever VISE can't reach it, the kit draws with its own Roboto atlas and says why in `vise.log`. VISE now checks 64 bytes of a native's handler at load instead of 32, so 14 more of the profile's natives load, the four script sprite draws among them. Nine examples (`scripts/examples/ui_kit_*.luau`). How to use it: [`docs/ui/kit.md`](docs/ui/kit.md) (start at *Try it*), every piece with a picture in [`docs/ui/gallery.md`](docs/ui/gallery.md), the bridge calls in [`docs/ui/pictures.md`](docs/ui/pictures.md). GTA VI 1.0.2.1.
