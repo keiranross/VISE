@@ -2306,9 +2306,9 @@ uint64_t native_watch_detour(Gta6NativeCallCtx* ctx, NativeWatchState* w)
     return rax;
 }
 
-// Keeps vise_core loaded until the game exits. Taken before the first watch
-// goes live: a game thread can be inside a hook's stub or detour at any time,
-// even outside the in-flight count, so the module must never unload after.
+// Keeps vise_core loaded until the game exits. Taken before the worker installs
+// any hook: a game thread can be inside a hook's stub or detour at any time,
+// shutdown included, so the module must never unload after.
 bool pin_vise_core() noexcept
 {
     HMODULE self = nullptr;
@@ -2435,11 +2435,6 @@ std::string offer_timecycle_vars(const vise::core::TimecycleVarsHook& hook,
         registry.contains(vise::core::timecycle_var_get_native_hash)) {
         state.native.game = {};
         return "they are already registered";
-    }
-    if (!pin_vise_core()) {
-        state.native.game = {};
-        return "vise_core could not keep itself loaded until the game exits, which a live hook "
-               "needs";
     }
     state.native.thread_ready = &has_valid_title_thread_tls;
     state.native.on_fault = &log_timecycle_vars_fault;
@@ -2926,6 +2921,14 @@ private:
                     "' base=" + format_hex_u64(matched_base) +
                     " image_size=" + std::to_string(match->identity.image_size) +
                     " coff_timestamp=" + format_hex_u32(match->identity.coff_timestamp));
+
+            if (!pin_vise_core()) {
+                log(VISE_LOG_ERROR,
+                    "vise_core could not keep itself loaded until the game exits, which its game "
+                    "hooks need; stopping");
+                g_state.store(VISE_CORE_FAILED, std::memory_order_release);
+                return;
+            }
 
             // The game opens some archives (its font archive among them) only
             // while it starts, and closes them again: its two archive
@@ -4022,6 +4025,14 @@ private:
                     luau_ui_bridge.pop_font = imgui_bridge.pop_font;
                     luau_ui_bridge.measure_text = imgui_bridge.measure_text;
                     luau_ui_bridge.draw_text_ex = imgui_bridge.draw_text_ex;
+                    luau_ui_bridge.create_canvas = imgui_bridge.create_canvas;
+                    luau_ui_bridge.update_canvas = imgui_bridge.update_canvas;
+                    luau_ui_bridge.draw_canvas = imgui_bridge.draw_canvas;
+                    luau_ui_bridge.destroy_canvas = imgui_bridge.destroy_canvas;
+                    luau_ui_bridge.get_viewport_size = imgui_bridge.get_viewport_size;
+                    luau_ui_bridge.push_clip_rect = imgui_bridge.push_clip_rect;
+                    luau_ui_bridge.pop_clip_rect = imgui_bridge.pop_clip_rect;
+                    luau_ui_bridge.draw_rect_outline = imgui_bridge.draw_rect_outline;
                     if (luau_set_ui_bridge(&luau_ui_bridge) == VISE_OK) {
                         luau_ui_bound = true;
                         overlay.set_hud_fn([&overlay, luau_dispatch_ui]() {
@@ -4146,7 +4157,6 @@ private:
             // guard removes them if the worker leaves by an exception.
             native_watches.reserve(matched_profile->native_watch.size());
             NativeWatchRemoval native_watch_removal{native_watches};
-            bool vise_core_pinned = false;
             for (const auto& entry : matched_profile->native_watch) {
                 const std::string where = entry.name + " (rva=" + format_hex_u32(entry.rva) + ")";
                 if (entry.rva >= match->identity.image_size ||
@@ -4161,15 +4171,6 @@ private:
                     log(VISE_LOG_WARN, "native watch skipped: the code of " + where +
                                            " does not match the profile");
                     continue;
-                }
-                if (!vise_core_pinned) {
-                    vise_core_pinned = pin_vise_core();
-                    if (!vise_core_pinned) {
-                        log(VISE_LOG_WARN,
-                            "native watches skipped: vise_core could not keep itself loaded "
-                            "until the game exits, which a live hook needs");
-                        break;
-                    }
                 }
                 auto* state = new NativeWatchState();
                 state->name = entry.name;
@@ -4216,7 +4217,7 @@ private:
                     g_script_bridge.core = nullptr;
                     g_script_bridge.text_labels = nullptr;
                 }
-                g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
+                // original_interp stays: a thread already in the detour still calls it.
                 total_ticks = g_script_bridge.total_ticks.load(std::memory_order_relaxed);
                 log(VISE_LOG_INFO, "script-thread inline hook uninstalled");
             }
@@ -4276,7 +4277,6 @@ private:
                 g_script_bridge.core = nullptr;
                 g_script_bridge.text_labels = nullptr;
             }
-            g_script_bridge.original_interp.store(nullptr, std::memory_order_release);
             log(VISE_LOG_ERROR, "unexpected exception in vise_core worker thread");
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
             g_state.store(VISE_CORE_FAILED, std::memory_order_release);
@@ -4415,6 +4415,24 @@ VISE_CORE_API uint32_t VISE_CALL vise_core_get_reloadable_plugin_count(void)
 {
     return g_state.load(std::memory_order_acquire) == VISE_CORE_ACTIVE
         ? g_reloadable_plugins.load(std::memory_order_relaxed) : 0u;
+}
+
+VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t bridge_size)
+{
+    if (out_bridge == nullptr || bridge_size < sizeof(uint32_t))
+        return 0;
+#ifdef _WIN32
+    auto bridge = vise::core::make_imgui_ui_draw_bridge();
+    const uint32_t copy_size =
+        bridge_size < sizeof(bridge) ? bridge_size : static_cast<uint32_t>(sizeof(bridge));
+    bridge.size = copy_size;
+    std::memcpy(out_bridge, &bridge, copy_size);
+    return 1;
+#else
+    (void)out_bridge;
+    (void)bridge_size;
+    return 0;
+#endif
 }
 
 } // extern "C"
