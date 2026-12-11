@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **`Install-VISE.cmd` keeps your changes:** upgrading overwrote scripts you had edited and turned disabled plugins and scripts back on, and uninstalling deleted edited scripts. Edited scripts are now kept by both, disabled items stay disabled, and an `xinput1_4.dll` VISE did not install is backed up on upgrade and left in place on uninstall.
+
 ---
 
 ## [0.4.0] - 2026-12-11
@@ -49,6 +52,7 @@ Full release notes: [`docs/releases/v0.4.0.md`](docs/releases/v0.4.0.md).
 ### Fixed
 - **Game UI notices past the 32nd can be cancelled and polled (`vise.gameui.cancel`, `hud_poll`):** the bridge remembers the notices it posts in 32 entries, and an entry was only freed by a cancel. The title ends most notices by itself, so once 32 of those had been posted every later notice went unremembered: `notice_cancel` answered `VISE_ERR_NOT_FOUND` and took nothing down, and a choice lost its answer prompts the moment it was posted. A full table now gives up its oldest entry that holds no answer prompts, so a new notice can be cancelled and a new choice keeps its answers. A choice that still waits for its answer never gives way; only when all 32 entries are such choices is a new notice left out, as before. Covered by `vise.offline.core.game_ui`.
 - **`list_menu_helpers` no longer misses quick taps:** the module read the list's buttons with `PAD::IS_CONTROL_JUST_PRESSED`, which is true only on the game frame a button went down. A script tick doesn't come every frame, so a quick tap the list itself saw could be missed: the game moved its highlight and the module didn't, and A then picked a row other than the one on screen (seen live in a mod using the same reads). It now reads `PAD::IS_CONTROL_PRESSED` every tick and counts a press when a button is down on this tick and was up on the last. A button already down when the list opens (such as the A that opened it from a prompt) is no longer read as a pick on the first tick; it counts once it is let go and pressed again. The `vise.offline.luau_ecosystem_list_menu_helpers` CTest covers a late tap, an A held through the open, and a held d-pad press.
+- **`vise-manage install` keeps your changes:** upgrading overwrote scripts you had edited, turned disabled plugins and scripts back on, and could replace another tool's `xinput1_4.dll` without saving it when an older backup existed. Edited scripts are now kept, disabled items are updated where they are, and every replaced foreign file gets its own `.pre-vise.bak`. Files are written through a temporary file, so a failed write leaves the old one whole.
 - **Menu toggle ignores `Alt+F4` (`plugins/vise-menu`):** Both the D3D11 and DX12 menu overlays now ignore the toggle key while `Alt` (`VK_MENU`) is held, so pressing `Alt+F4` to exit the game no longer flashes the trainer menu open on the final frame.
 - **Stale starter cleanup on Windows upgrade (`scripts/Install-VISE.cmd`):** Upgrading over an older VISE install automatically removes retired active copies of `plugins/hello.asi`, `scripts/vise_trainer.luau`, and `scripts/reminder.luau` now that those ship in `plugins/.disabled/` and `scripts/examples/`.
 - **Unloading `xinput1_4.dll` while VISE was still starting could freeze or crash the game:** the proxy could unmap itself under its own boot thread, or call `vise_core_shutdown()` under the loader lock while the core was booting, which never returns. The boot thread now holds a reference to the proxy until the boot is done.
