@@ -4095,11 +4095,15 @@ std::optional<std::vector<std::uint8_t>> read_sound_file(const std::filesystem::
     const std::uintmax_t size = std::filesystem::file_size(file, ec);
     if (ec || size == 0u || size > limit)
         return std::nullopt;
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-    std::ifstream in(file, std::ios::binary);
-    if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
-        return std::nullopt;
-    return bytes;
+    try {
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+        std::ifstream in(file, std::ios::binary);
+        if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+            return std::nullopt;
+        return bytes;
+    } catch (const std::bad_alloc&) {
+        return std::nullopt; // play_at gives nil, as for any file it cannot play
+    }
 }
 
 // x, y and z of a place in the world, from three finite numbers at `first`.
@@ -4581,7 +4585,8 @@ int Script::audio_play_at(lua_State* vm)
             luaL_errorL(vm, "audio.play_at needs 0 < near < far");
     }
     std::optional<std::vector<std::uint8_t>> wav;
-    if (target) {
+    // No file is read or decoded while every place is taken.
+    if (target && vise::luau::spatial_has_room()) {
         if (lowercase_extension(*target) == ".opus") {
             const auto file = read_sound_file(*target, vise::luau::max_opus_file_bytes);
             if (file)
@@ -6451,6 +6456,9 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     }
     vise::luau::shutdown_input_backend();
     vise::luau::shutdown_pad_backend();
+    // After every script let go of its sounds: XAudio2 and its callbacks into
+    // this module go before the module can be unloaded.
+    vise::luau::spatial_shutdown();
 }
 
 VISE_LUAU_QUEUE_SOURCE(vise_str_view_t source)

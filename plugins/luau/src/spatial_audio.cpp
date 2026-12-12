@@ -406,6 +406,13 @@ bool spatial_audio_available() noexcept
     return open_players(locked.p);
 }
 
+bool spatial_has_room() noexcept
+{
+    Locked locked;
+    reap(locked.p);
+    return locked.p.sounds.size() < max_spatial_sounds;
+}
+
 std::uint32_t spatial_play(const void* owner, std::vector<std::uint8_t> wav, double x, double y, double z,
                            const Reach& reach) noexcept
 {
@@ -533,12 +540,28 @@ void spatial_stop_all(const void* owner) noexcept
     std::erase_if(p.ears, [owner](const auto& entry) { return entry.first == owner; });
 }
 
+void spatial_shutdown() noexcept
+{
+    Locked locked;
+    Players& p = locked.p;
+    close_players(p); // destroys the voices, unregisters the callbacks, releases the engine
+    p.ears.clear();
+    p.retry_after = 0;
+}
+
 #else
 
 bool spatial_audio_available() noexcept
 {
     return false;
 }
+
+bool spatial_has_room() noexcept
+{
+    return false;
+}
+
+void spatial_shutdown() noexcept {}
 
 std::uint32_t spatial_play(const void*, std::vector<std::uint8_t>, double, double, double, const Reach&) noexcept
 {

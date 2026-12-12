@@ -641,8 +641,14 @@ vise.on_tick(function()
     end
 end)
 
--- later, when they speak:
-voice = vise.audio.play_at("my_mod/voices/hello.opus", x, y, z, { near = 2, far = 30 })
+-- later, when they speak: start it at the speaker's mouth
+local function say(file: string)
+    local ok_p, px, py, pz = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", speaker, false)
+    if ok_p then
+        voice = vise.audio.play_at(file, px, py, pz + 0.6, { near = 2, far = 30 })
+    end
+end
+say("my_mod/voices/hello.opus")
 ```
 
 The heading is in radians, as the game gives it (the camera rotation's z,

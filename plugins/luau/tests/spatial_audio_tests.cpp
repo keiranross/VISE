@@ -286,6 +286,38 @@ void test_wav_reader()
     CHECK(!parse_wav(long_fmt));
 }
 
+// Room for one more sound, and the plugin's shutdown: it lets go of every
+// sound and of XAudio2 (its callbacks live in this module), and the next sound
+// opens XAudio2 again.
+void test_room_and_shutdown()
+{
+    using namespace vise::luau;
+#if defined(_WIN32)
+    CHECK(spatial_has_room()); // nothing plays yet
+#else
+    CHECK(!spatial_has_room()); // no sounds off Windows
+#endif
+    spatial_shutdown(); // nothing open yet: harmless
+    if (!spatial_audio_available())
+        return; // no sound device here (CI): the rest needs one
+    int owner = 0;
+    WavSpec second;
+    second.data = 96000u; // a second of 48 kHz mono, played at volume 0
+    const std::vector<std::uint8_t> one = wav(second);
+    const Reach silent{2.0, 40.0, 0.0};
+    const std::uint32_t id = spatial_play(&owner, one, 0.0, 0.0, 0.0, silent);
+    CHECK(id != 0u);
+    CHECK(spatial_playing(&owner, id));
+    spatial_shutdown();
+    CHECK(!spatial_playing(&owner, id));
+    CHECK(spatial_has_room());
+    const std::uint32_t again = spatial_play(&owner, one, 0.0, 0.0, 0.0, silent);
+    CHECK(again != 0u);
+    CHECK(spatial_playing(&owner, again));
+    spatial_stop_all(&owner);
+    CHECK(!spatial_playing(&owner, again));
+}
+
 } // namespace
 
 int main()
@@ -296,6 +328,7 @@ int main()
     test_bad_input();
     test_filter_frequency();
     test_wav_reader();
+    test_room_and_shutdown();
     if (g_failures != 0) {
         std::fprintf(stderr, "spatial_audio_tests: %d check(s) failed\n", g_failures);
         return 1;

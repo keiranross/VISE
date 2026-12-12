@@ -77,6 +77,12 @@ struct SpatialMix {
 // True where sounds can play: XAudio2 loads and a sound device opens.
 [[nodiscard]] bool spatial_audio_available() noexcept;
 
+// True while fewer than max_spatial_sounds play (sounds that ended do not
+// count), so a caller can skip reading a file that could not play. Always
+// false where there are no sounds. spatial_play still decides: another script
+// can take the last place in between.
+[[nodiscard]] bool spatial_has_room() noexcept;
+
 // Starts a WAV image (a .wav file, or an .opus file decoded to one) at
 // (x, y, z). Its id, never 0; 0 when it cannot play: not a WAV parse_wav
 // takes, no XAudio2 or sound device, or max_spatial_sounds already playing.
@@ -97,5 +103,10 @@ void spatial_set_ears(const void* owner, const Ears& ears) noexcept;
 
 // Stops every sound of the owner and forgets its ears (the script unloads).
 void spatial_stop_all(const void* owner) noexcept;
+
+// Stops every sound and lets go of XAudio2, its callbacks included, before the
+// plugin's module is unloaded: XAudio2 must not call into it afterwards. The
+// next spatial_play opens XAudio2 again. Not from an XAudio2 callback.
+void spatial_shutdown() noexcept;
 
 } // namespace vise::luau
