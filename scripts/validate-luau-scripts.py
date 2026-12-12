@@ -3152,6 +3152,7 @@ def check_memory_calls(
 LOAD_FONT_RE = re.compile(r"(?:\bpcall\s*\(\s*)?\bvise\.ui\.load_font\b")
 DRAW_IMAGE_RE = re.compile(r"(?:\bpcall\s*\(\s*)?\bvise\.ui\.draw_image\b")
 AUDIO_PLAY_RE = re.compile(r"(?:\bpcall\s*\(\s*)?\bvise\.audio\.play\b")
+AUDIO_PLAY_AT_RE = re.compile(r"(?:\bpcall\s*\(\s*)?\bvise\.audio\.play_at\b")
 
 FONT_EXTS: frozenset[str] = frozenset({".ttf", ".otf"})
 IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".gif"})
@@ -3182,11 +3183,12 @@ def check_asset_api_calls(
     directives: dict[int, set[str]],
     diagnostics: list[Diagnostic],
 ) -> None:
-    """Validate relative paths, extensions, and size_px for load_font, draw_image, and audio.play."""
+    """Validate relative paths, extensions, and size_px for load_font, draw_image, audio.play and audio.play_at."""
     for pattern, api_name, exts, rule in (
         (LOAD_FONT_RE, "vise.ui.load_font", FONT_EXTS, "invalid-font-arg"),
         (DRAW_IMAGE_RE, "vise.ui.draw_image", IMAGE_EXTS, "invalid-image-arg"),
         (AUDIO_PLAY_RE, "vise.audio.play", AUDIO_EXTS, "invalid-audio-arg"),
+        (AUDIO_PLAY_AT_RE, "vise.audio.play_at", AUDIO_EXTS, "invalid-audio-arg"),
     ):
         for m in pattern.finditer(masked_code):
             line, col = offset_to_line_col(code, m.start())

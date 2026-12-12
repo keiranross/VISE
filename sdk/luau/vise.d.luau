@@ -7268,14 +7268,13 @@ type ViseInputApi = {
 }
 
 type ViseEventsApi = {
-    -- Subscribes to a named event from other Luau scripts or native C/C++ plugins (ABI 1.3).
-    -- Returns a unique subscription token; cleaned up automatically when the script reloads or unloads.
+    -- Subscribes to a named cross-script event. Returns a unique subscription token.
+    -- Subscriptions are automatically cleaned up when the owning script hot-reloads or unloads.
     on: (name: string, callback: (payload: any) -> ()) -> number,
     -- Unsubscribes a previously registered listener token owned by this script.
     off: (token: number) -> boolean,
     -- Broadcasts a JSON-serializable payload (nil, boolean, finite number, string, or table)
-    -- to active Luau subscribers and native C/C++ plugin listeners over the ABI 1.3 host event bus.
-    -- Returns the number of Luau listeners invoked.
+    -- to all active subscribers across loaded scripts. Returns the number of listeners invoked.
     emit: (name: string, payload: any?) -> number,
 }
 
@@ -7327,6 +7326,24 @@ type ViseAudioApi = {
     -- is no decoder. Playback is asynchronous and a new call replaces the sound
     -- already playing.
     play: (path: string) -> boolean,
+    -- Plays a .wav or .opus file (as play takes them) at a place in the world,
+    -- heard from where listener() put this script's ears: panned left or right,
+    -- quieter and duller with distance and behind. Full volume within opts.near
+    -- metres (2), silent from opts.far (40), times opts.volume (1, at most 4).
+    -- Many sounds play at once (32 over every script) and play does not stop
+    -- them. Returns the sound's id, or nil when it cannot play: a bad file, no
+    -- XAudio2 or sound device (Linux: always nil), or 32 already playing.
+    play_at: (path: string, x: number, y: number, z: number, opts: { volume: number?, near: number?, far: number? }?) -> number?,
+    -- Moves a playing sound (follow a speaker each tick). False once it has ended.
+    move: (id: number, x: number, y: number, z: number) -> boolean,
+    -- Stops a sound. True when it was still playing.
+    stop: (id: number) -> boolean,
+    -- True while the sound plays.
+    playing: (id: number) -> boolean,
+    -- Where this script hears from, usually the camera each tick: heading in
+    -- radians as the game gives it (0 faces +Y, pi/2 faces -X). Until it is set,
+    -- play_at sounds play centred at their volume.
+    listener: (x: number, y: number, z: number, heading: number) -> (),
 }
 
 type ViseUiApi = {

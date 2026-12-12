@@ -611,6 +611,56 @@ at most 4 MiB and three minutes. Decoding takes a millisecond or two per
 second of sound on the calling thread; for a long sound from a tick, a WAV
 avoids that.
 
+### Sounds at a place in the world
+
+`vise.audio.play` sounds the same wherever the player is. For a voice or a
+noise that should come from someone, play it with `vise.audio.play_at`: it is
+panned left or right from where the script's ears are, gets quieter and
+duller with distance, and a little duller behind them. Several sounds play at
+once (32 over every script), and `vise.audio.play` does not stop them.
+
+Tell VISE where the ears are each tick, usually the camera, then start the
+sound where the speaker is and move it with them:
+
+```luau
+local voice: number? = nil
+local speaker = 0 -- a ped handle
+
+vise.on_tick(function()
+    local ok, x, y, z = pcall(vise.native.call, "CAMERA::GET_FINAL_RENDERED_CAM_COORD", "->v3")
+    -- rotation order 2; the third number is the heading, in radians
+    local ok_r, _, _, heading = pcall(vise.native.call, "CAMERA::GET_FINAL_RENDERED_CAM_ROT", "i32->v3", 2)
+    if ok and ok_r then
+        vise.audio.listener(x, y, z, heading)
+    end
+    if voice ~= nil and vise.audio.playing(voice) then
+        local ok_p, px, py, pz = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", speaker, false)
+        if ok_p then
+            vise.audio.move(voice, px, py, pz + 0.6)
+        end
+    end
+end)
+
+-- later, when they speak:
+voice = vise.audio.play_at("my_mod/voices/hello.opus", x, y, z, { near = 2, far = 30 })
+```
+
+The heading is in radians, as the game gives it (the camera rotation's z,
+`ENTITY::GET_ENTITY_HEADING`): 0 faces +Y and pi/2 faces -X. Until a script has
+called `listener`, its sounds play centred at their volume. Options: `near`
+(metres at full volume, default 2), `far` (silent from here, default 40,
+more than `near`) and `volume` (0 to 4, default 1). `play_at` returns the
+sound's id, or `nil` when it cannot play: a missing or bad file, no sound
+device, 32 sounds already playing, or Linux. `move`, `stop` and `playing`
+take that id and work only on the script's own sounds; a script's sounds stop
+when it unloads.
+
+Playback is Windows' XAudio2 (`xaudio2_9.dll`, part of Windows 10 and 11),
+loaded by name from System32 when the first sound starts; the sound goes to
+the default output device. Files are read and, for `.opus`, decoded when
+`play_at` is called, like `play`; a `.wav` may be up to 32 MiB (8- or 16-bit
+or 32-bit float PCM, mono or stereo; stereo is heard as one voice).
+
 | File | `play` returns `false` when |
 |------|-----------------------------|
 | `.wav` | Windows cannot play its format |

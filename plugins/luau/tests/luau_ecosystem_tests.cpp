@@ -6950,6 +6950,97 @@ bool audio_opus_tests()
     return true;
 }
 
+// vise.audio.play_at and its friends from a script: bad arguments are errors,
+// a sound that cannot be read is nil, ids nobody was given are false, and a
+// good sound, where there is a sound device, plays, moves and stops.
+bool audio_spatial_tests()
+{
+    TempDir dir("audio-spatial");
+    CHECK(!dir.path.empty());
+    // One second of 48 kHz 16-bit mono silence.
+    std::string wav = "RIFF";
+    const auto put32 = [&wav](std::uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            wav.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+    };
+    const auto put16 = [&wav](std::uint16_t v) {
+        wav.push_back(static_cast<char>(v & 0xFFu));
+        wav.push_back(static_cast<char>(v >> 8));
+    };
+    put32(36u + 96000u);
+    wav += "WAVEfmt ";
+    put32(16u);
+    put16(1u);
+    put16(1u);
+    put32(48000u);
+    put32(96000u);
+    put16(2u);
+    put16(16u);
+    wav += "data";
+    put32(96000u);
+    wav.append(96000u, '\0');
+    CHECK(dir.write("quiet.wav", wav));
+    CHECK(dir.write("bad.wav", "RIFF but not a wave"));
+    CHECK(dir.write("bad.opus", "not an Ogg Opus file"));
+    CHECK(dir.write("a.luau", R"(
+        local function fails(f, ...)
+            local ok = pcall(f, ...)
+            return not ok
+        end
+        assert(fails(vise.audio.play_at, "quiet.wav", 0 / 0, 0, 0))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2))
+        assert(fails(vise.audio.play_at, "", 1, 2, 3))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, { near = 0 }))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, { near = 5, far = 5 }))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, { volume = -1 }))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, { volume = 5 }))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, { volume = "loud" }))
+        assert(fails(vise.audio.play_at, "quiet.wav", 1, 2, 3, 7))
+        assert(fails(vise.audio.listener, 1, 2, 3))
+        assert(fails(vise.audio.listener, 1, 2, 3, math.huge))
+        assert(fails(vise.audio.move, "a", 1, 2, 3))
+        assert(fails(vise.audio.move, 1, 1, 2, math.huge))
+        assert(fails(vise.audio.stop))
+
+        assert(vise.audio.play_at("missing.wav", 1, 2, 3) == nil)
+        assert(vise.audio.play_at("bad.wav", 1, 2, 3) == nil)
+        assert(vise.audio.play_at("bad.opus", 1, 2, 3) == nil)
+        assert(vise.audio.play_at("a.luau", 1, 2, 3) == nil)
+        assert(vise.audio.play_at("../quiet.wav", 1, 2, 3) == nil)
+        assert(vise.audio.move(12345, 1, 2, 3) == false)
+        assert(vise.audio.stop(0) == false)
+        assert(vise.audio.playing(1.5) == false)
+        vise.audio.listener(0, 0, 0, math.pi / 2)
+
+        local id = vise.audio.play_at("quiet.wav", 3, 4, 0, { near = 1, far = 30, volume = 0.5 })
+        vise.log("quiet.wav id: " .. (if id == nil then "none" else "a number"))
+        if id ~= nil then
+            assert(type(id) == "number" and id >= 1 and id % 1 == 0)
+            assert(vise.audio.playing(id))
+            assert(vise.audio.move(id, 5, 5, 0))
+            vise.audio.listener(1, 1, 0, 0)
+            assert(vise.audio.stop(id))
+            assert(not vise.audio.playing(id))
+            assert(vise.audio.stop(id) == false)
+            assert(vise.audio.move(id, 1, 1, 1) == false)
+            local other = vise.audio.play_at("quiet.wav", 0, 0, 0)
+            assert(other ~= nil and other ~= id)
+        end
+    )"));
+
+    Host host;
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    CHECK(host.core.dispatch(0.0) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+    CHECK(host.logs.infos.size() == 1u);
+#if !defined(_WIN32)
+    CHECK(has_info(host.logs, "quiet.wav id: none"));
+#endif
+    return true;
+}
+
 // scripts/lib/game_ui.luau's map points against fake blip natives that, as
 // the title does, answer MAP::DOES_BLIP_EXIST and MAP::REMOVE_BLIP only for
 // blips the calling script made, while MAP::GET_BLIP_COORDS answers for any
@@ -9521,6 +9612,8 @@ int main(int argc, char** argv)
         return unload_handlers_tests() ? 0 : 1;
     if (scenario == "audio_opus")
         return audio_opus_tests() ? 0 : 1;
+    if (scenario == "audio_spatial")
+        return audio_spatial_tests() ? 0 : 1;
     if (scenario == "game_ui_map_points")
         return game_ui_map_points_tests() ? 0 : 1;
     if (scenario == "error_messages")
@@ -9536,7 +9629,7 @@ int main(int argc, char** argv)
     if (scenario == "gameui_atlas")
         return gameui_atlas_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, error_messages, phone_canvas, phone_contacts, ui_kit, or gameui_atlas\n",
         stderr);
     return 2;
 }

@@ -1725,6 +1725,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
         vise.on_tick(function()
             vise.audio.play("/etc/beep.wav")
             vise.audio.play("sfx/music.mp3")
+            vise.audio.play_at("../voice.opus", 1, 2, 3)
         end)
         """
         diags, _, _ = self._validate(bad_src)
@@ -1737,6 +1738,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
                 "invalid-font-arg",
                 "invalid-image-arg",
                 "invalid-image-arg",
+                "invalid-audio-arg",
                 "invalid-audio-arg",
                 "invalid-audio-arg",
             ],
@@ -1754,6 +1756,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             vise.audio.play("examples/game_ui_demo/click.wav")
             vise.audio.play("examples/game_ui_demo/track.opus")
             vise.audio.play(dynamic_sound_path)
+            vise.audio.play_at("voices/hello.opus", 1, 2, 3, { near = 2, far = 30 })
         end)
         """
         good_diags, _, _ = self._validate(good_src)

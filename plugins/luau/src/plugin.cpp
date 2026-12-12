@@ -9,6 +9,7 @@
 #include "luau_config.hpp"
 #include "native_marshal.hpp"
 #include "opus_audio.hpp"
+#include "spatial_audio.hpp"
 #include "storage.hpp"
 
 #include <lua.h>
@@ -1020,6 +1021,8 @@ public:
         release_texture_sets();
         release_gameui_entries();
         release_owned_canvases();
+        // Sounds started while loading, by a script whose load then failed.
+        vise::luau::spatial_stop_all(this);
         if (event_bus_)
             event_bus_->unsubscribe_owner(this);
     }
@@ -1238,6 +1241,12 @@ private:
     static int gameui_texture_set(lua_State*);
     static int gameui_texture_set_release(lua_State*);
     static int audio_play(lua_State*);
+    static int audio_play_at(lua_State*);
+    static int audio_move(lua_State*);
+    static int audio_stop(lua_State*);
+    static int audio_playing(lua_State*);
+    static int audio_listener(lua_State*);
+    static std::optional<std::filesystem::path> audio_file(lua_State* vm, const char* api);
     static int prepare_thread(lua_State*);
     static int call_event_trampoline(lua_State*);
     static int call_unload_trampoline(lua_State*);
@@ -1592,9 +1601,19 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "storage");
 
-    lua_createtable(vm, 0, 1);
+    lua_createtable(vm, 0, 6);
     lua_pushcfunction(vm, audio_play, "vise.audio.play");
     lua_setfield(vm, -2, "play");
+    lua_pushcfunction(vm, audio_play_at, "vise.audio.play_at");
+    lua_setfield(vm, -2, "play_at");
+    lua_pushcfunction(vm, audio_move, "vise.audio.move");
+    lua_setfield(vm, -2, "move");
+    lua_pushcfunction(vm, audio_stop, "vise.audio.stop");
+    lua_setfield(vm, -2, "stop");
+    lua_pushcfunction(vm, audio_playing, "vise.audio.playing");
+    lua_setfield(vm, -2, "playing");
+    lua_pushcfunction(vm, audio_listener, "vise.audio.listener");
+    lua_setfield(vm, -2, "listener");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "audio");
 
@@ -3474,6 +3493,7 @@ void Script::unload(UnloadReason reason)
     storage_frozen_ = false;
     release_owned_canvases();
     stop_script_audio();
+    vise::luau::spatial_stop_all(this);
 }
 
 void Script::tick(double dt)
@@ -3993,6 +4013,69 @@ struct Runtime {
     std::map<std::u8string, bool> oversized_reported;
 };
 
+// A file's extension in lower case, dot included.
+std::string lowercase_extension(const std::filesystem::path& file)
+{
+    const std::u8string ext_u8 = file.extension().u8string();
+    std::string ext(reinterpret_cast<const char*>(ext_u8.data()), ext_u8.size());
+    for (char& c : ext)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return ext;
+}
+
+// A whole sound file, when it is 1 byte to `limit` bytes and can be read.
+std::optional<std::vector<std::uint8_t>> read_sound_file(const std::filesystem::path& file,
+                                                         std::size_t limit)
+{
+    std::error_code ec;
+    const std::uintmax_t size = std::filesystem::file_size(file, ec);
+    if (ec || size == 0u || size > limit)
+        return std::nullopt;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    std::ifstream in(file, std::ios::binary);
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
+        return std::nullopt;
+    return bytes;
+}
+
+// x, y and z of a place in the world, from three finite numbers at `first`.
+std::array<double, 3> check_sound_place(lua_State* vm, int first, const char* api)
+{
+    std::array<double, 3> at{};
+    for (int i = 0; i < 3; ++i) {
+        at[static_cast<std::size_t>(i)] = luaL_checknumber(vm, first + i);
+        if (!std::isfinite(at[static_cast<std::size_t>(i)]))
+            luaL_errorL(vm, "%s x, y and z must be finite numbers", api);
+    }
+    return at;
+}
+
+// A sound id from argument 1: empty when it is no id play_at gives (it errors
+// only when the argument is not a number).
+std::optional<std::uint32_t> check_sound_id(lua_State* vm)
+{
+    const double id = luaL_checknumber(vm, 1);
+    if (!std::isfinite(id) || std::trunc(id) != id || id < 1.0 || id > 4294967295.0)
+        return std::nullopt;
+    return static_cast<std::uint32_t>(id);
+}
+
+// One number from play_at's option table, or `fallback` when it is not there.
+double read_sound_option(lua_State* vm, int table_idx, const char* field, double fallback)
+{
+    lua_getfield(vm, table_idx, field);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        return fallback;
+    }
+    const bool is_number = lua_isnumber(vm, -1) != 0;
+    const double value = is_number ? lua_tonumber(vm, -1) : 0.0;
+    lua_pop(vm, 1);
+    if (!is_number || !std::isfinite(value))
+        luaL_errorL(vm, "audio.play_at option '%s' must be a finite number", field);
+    return value;
+}
+
 bool is_relative_asset_subpath(std::string_view path, std::filesystem::path& out_rel)
 {
     if (path.empty() || path.size() > 1024u || path.find('\0') != std::string_view::npos)
@@ -4352,72 +4435,140 @@ int Script::ui_draw_rect_outline(lua_State* vm)
     return 0;
 }
 
-int Script::audio_play(lua_State* vm)
+// The sound file a script names: a .wav or .opus file inside its scripts
+// directory. Errors for a path that is not a string, empty, over 1024 bytes or
+// with a NUL byte; empty for any other path that is no such file.
+std::optional<std::filesystem::path> Script::audio_file(lua_State* vm, const char* api)
 {
     auto& self = script(vm);
     std::size_t length = 0;
     const char* path = luaL_checklstring(vm, 1, &length);
     if (length == 0 || length > 1024)
-        luaL_errorL(vm, "audio.play path must be 1 to 1024 bytes");
+        luaL_errorL(vm, "%s path must be 1 to 1024 bytes", api);
     if (std::memchr(path, '\0', length) != nullptr)
-        luaL_errorL(vm, "audio.play path must not contain NUL bytes");
-    if (!self.runtime_ || !self.runtime_->directory.has_value()) {
-        lua_pushboolean(vm, 0);
-        return 1;
-    }
+        luaL_errorL(vm, "%s path must not contain NUL bytes", api);
+    if (!self.runtime_ || !self.runtime_->directory.has_value())
+        return std::nullopt;
 
     std::filesystem::path rel_input;
-    if (!is_relative_asset_subpath(std::string_view(path, length), rel_input)) {
-        lua_pushboolean(vm, 0);
-        return 1;
-    }
+    if (!is_relative_asset_subpath(std::string_view(path, length), rel_input))
+        return std::nullopt;
     std::error_code ec;
     const std::filesystem::path root =
         std::filesystem::weakly_canonical(self.runtime_->directory->directory(), ec);
-    if (ec || root.empty()) {
-        lua_pushboolean(vm, 0);
-        return 1;
-    }
+    if (ec || root.empty())
+        return std::nullopt;
     const std::filesystem::path target =
         std::filesystem::weakly_canonical(root / rel_input, ec);
-    if (ec || target == root) {
-        lua_pushboolean(vm, 0);
-        return 1;
-    }
+    if (ec || target == root)
+        return std::nullopt;
     const std::filesystem::path rel = std::filesystem::relative(target, root, ec);
-    if (ec || rel.empty() || rel == "." || rel.is_absolute()) {
-        lua_pushboolean(vm, 0);
-        return 1;
-    }
+    if (ec || rel.empty() || rel == "." || rel.is_absolute())
+        return std::nullopt;
     for (const auto& part : rel) {
-        if (part == "..") {
-            lua_pushboolean(vm, 0);
-            return 1;
-        }
+        if (part == "..")
+            return std::nullopt;
     }
-    const std::u8string ext_u8 = target.extension().u8string();
-    std::string ext(reinterpret_cast<const char*>(ext_u8.data()), ext_u8.size());
-    for (char& c : ext)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    const bool is_opus = ext == ".opus";
-    if ((ext != ".wav" && !is_opus) || !std::filesystem::is_regular_file(target, ec) || ec) {
+    const std::string ext = lowercase_extension(target);
+    if ((ext != ".wav" && ext != ".opus") || !std::filesystem::is_regular_file(target, ec) || ec)
+        return std::nullopt;
+    return target;
+}
+
+int Script::audio_play(lua_State* vm)
+{
+    const std::optional<std::filesystem::path> target = audio_file(vm, "audio.play");
+    if (!target) {
         lua_pushboolean(vm, 0);
         return 1;
     }
+    const bool is_opus = lowercase_extension(*target) == ".opus";
 
 #if defined(_WIN32)
     const PlaySoundWFn play = play_sound_w();
     BOOL played = FALSE;
     if (play != nullptr) {
         // A .wav goes to WinMM as a file. An .opus file is decoded first and played from memory.
-        played = is_opus ? (play_opus_file(play, target) ? TRUE : FALSE)
-                         : play(target.c_str(), nullptr, kSndFilename | kSndAsync | kSndNoDefault);
+        played = is_opus ? (play_opus_file(play, *target) ? TRUE : FALSE)
+                         : play(target->c_str(), nullptr, kSndFilename | kSndAsync | kSndNoDefault);
     }
     lua_pushboolean(vm, played ? 1 : 0);
 #else
+    (void)is_opus;
     lua_pushboolean(vm, 0);
 #endif
     return 1;
+}
+
+int Script::audio_play_at(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::optional<std::filesystem::path> target = audio_file(vm, "audio.play_at");
+    const std::array<double, 3> at = check_sound_place(vm, 2, "audio.play_at");
+    vise::luau::Reach reach;
+    if (!lua_isnoneornil(vm, 5)) {
+        luaL_checktype(vm, 5, LUA_TTABLE);
+        reach.volume = read_sound_option(vm, 5, "volume", reach.volume);
+        reach.inner = read_sound_option(vm, 5, "near", reach.inner);
+        reach.outer = read_sound_option(vm, 5, "far", reach.outer);
+        if (reach.volume < 0.0 || reach.volume > 4.0)
+            luaL_errorL(vm, "audio.play_at volume must be 0 to 4");
+        if (reach.inner <= 0.0 || reach.outer <= reach.inner)
+            luaL_errorL(vm, "audio.play_at needs 0 < near < far");
+    }
+    std::optional<std::vector<std::uint8_t>> wav;
+    if (target) {
+        if (lowercase_extension(*target) == ".opus") {
+            const auto file = read_sound_file(*target, vise::luau::max_opus_file_bytes);
+            if (file)
+                wav = vise::luau::decode_ogg_opus_to_wav(*file);
+        } else {
+            wav = read_sound_file(*target, vise::luau::max_spatial_wav_bytes);
+        }
+    }
+    const std::uint32_t id =
+        wav ? vise::luau::spatial_play(&self, std::move(*wav), at[0], at[1], at[2], reach) : 0u;
+    if (id == 0u)
+        lua_pushnil(vm);
+    else
+        lua_pushnumber(vm, static_cast<double>(id));
+    return 1;
+}
+
+int Script::audio_move(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::optional<std::uint32_t> id = check_sound_id(vm);
+    const std::array<double, 3> at = check_sound_place(vm, 2, "audio.move");
+    lua_pushboolean(vm, id && vise::luau::spatial_move(&self, *id, at[0], at[1], at[2]) ? 1 : 0);
+    return 1;
+}
+
+int Script::audio_stop(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::optional<std::uint32_t> id = check_sound_id(vm);
+    lua_pushboolean(vm, id && vise::luau::spatial_stop(&self, *id) ? 1 : 0);
+    return 1;
+}
+
+int Script::audio_playing(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::optional<std::uint32_t> id = check_sound_id(vm);
+    lua_pushboolean(vm, id && vise::luau::spatial_playing(&self, *id) ? 1 : 0);
+    return 1;
+}
+
+int Script::audio_listener(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::array<double, 3> at = check_sound_place(vm, 1, "audio.listener");
+    const double heading = luaL_checknumber(vm, 4);
+    if (!std::isfinite(heading))
+        luaL_errorL(vm, "audio.listener heading must be a finite number");
+    vise::luau::spatial_set_ears(&self, vise::luau::Ears{at[0], at[1], at[2], heading});
+    return 0;
 }
 
 int Script::require_module(lua_State* vm)

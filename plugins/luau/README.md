@@ -210,6 +210,14 @@ ticks and UI dispatches internally.
   tick or UI callback. A new call replaces the sound already playing. Returns
   `false` for a missing/outside-scripts path, a non-`.wav` file, on Linux, or
   when Windows rejects the file.
+- `vise.audio.play_at(path, x, y, z, opts?) -> id?` plays a `.wav` or `.opus`
+  file at a place in the world through XAudio2 (`xaudio2_9.dll`, loaded by
+  name from System32 when the first sound starts), heard from the script's
+  `vise.audio.listener(x, y, z, heading)`: panned, quieter and duller with
+  distance and behind (`opts.near`, `opts.far`, `opts.volume`). Up to 32 sounds
+  play at once; `vise.audio.move(id, x, y, z)`, `vise.audio.stop(id)` and
+  `vise.audio.playing(id)` act on the script's own sounds, which stop when it
+  unloads. `nil` on Linux, for a bad file, or with no sound device.
 - `vise.ui.available()` returns `true` when the host has bound a UI bridge via
   `vise_luau_set_ui_bridge`.
 - `vise.ui.on_menu(fn)` and `vise.ui.on_hud(fn)` register render-thread UI

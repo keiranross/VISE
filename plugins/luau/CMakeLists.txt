@@ -41,6 +41,7 @@ add_library(vise_luau_plugin SHARED
     src/guarded_read.cpp
     src/luau_config.cpp
     src/opus_audio.cpp
+    src/spatial_audio.cpp
     src/storage.cpp
     src/input_keys.cpp
     src/input_pad.cpp
@@ -143,7 +144,7 @@ constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/example
         target_compile_options(vise_luau_ecosystem_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    foreach(_eco_scenario IN ITEMS unit events storage input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages gameui_ownership gameui_demo gameui_choices menu_owners menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus game_ui_map_points error_messages phone_canvas phone_contacts phone_home_apps ui_kit gameui_atlas)
+    foreach(_eco_scenario IN ITEMS unit events storage input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages gameui_ownership gameui_demo gameui_choices menu_owners menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus audio_spatial game_ui_map_points error_messages phone_canvas phone_contacts phone_home_apps ui_kit gameui_atlas)
         add_test(
             NAME vise.offline.luau_ecosystem_${_eco_scenario}
             COMMAND vise_luau_ecosystem_tests ${_eco_scenario}
@@ -166,6 +167,22 @@ constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/example
         COMMAND vise_luau_opus_audio_tests
     )
     set_tests_properties(vise.offline.luau_opus_audio_hardening PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_luau_spatial_audio_tests
+        tests/spatial_audio_tests.cpp
+        src/spatial_audio.cpp
+    )
+    target_compile_features(vise_luau_spatial_audio_tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(vise_luau_spatial_audio_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(vise_luau_spatial_audio_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(
+        NAME vise.offline.luau_spatial_audio
+        COMMAND vise_luau_spatial_audio_tests
+    )
+    set_tests_properties(vise.offline.luau_spatial_audio PROPERTIES TIMEOUT 15)
 endif()
 
 if(VISE_BUILD_LUAU_PLUGIN)

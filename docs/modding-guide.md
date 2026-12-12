@@ -51,7 +51,7 @@ VISE's first-party Luau `0.748` runtime (`vise-luau.asi` with a **`KERNEL32.dll`
 2. Copy [`sdk/vscode/settings.recommended.json`](../sdk/vscode/settings.recommended.json) into `.vscode/settings.json` (sets `*.luau` association, strict diagnostics, inlay hints, and `"luau-lsp.types.definitionFiles": ["sdk/luau/vise.d.luau"]`).
 3. Copy [`sdk/vscode/vise-luau.code-snippets`](../sdk/vscode/vise-luau.code-snippets) and [`sdk/vscode/vise-cpp.code-snippets`](../sdk/vscode/vise-cpp.code-snippets) into `.vscode/` for ready-made VISE Luau and C++20 snippets.
 
-`sdk/luau/vise.d.luau` provides full hover docs, type checking, and autocomplete for `vise.log`, `vise.on_tick`, `vise.wait`/`WAIT`, `require`, `vise.joaat`, `vise.joaat_lit`, `vise.mm3_64`, `vise.version`, `vise.platform`, `vise.stats`, `vise.timer.*`, `vise.events.*`, `vise.storage.*`, `vise.audio.play`, `vise.menu.*`, `vise.input.*`, `vise.memory.*`, `vise.native.*`, `vise.ui.*`, and all **6,829** verified GTA VI `1.0.2.1` natives across **58** namespaces (callable by canonical name or `"0x..."` 64-bit hash at runtime).
+`sdk/luau/vise.d.luau` provides full hover docs, type checking, and autocomplete for `vise.log`, `vise.on_tick`, `vise.wait`/`WAIT`, `require`, `vise.joaat`, `vise.joaat_lit`, `vise.mm3_64`, `vise.version`, `vise.platform`, `vise.stats`, `vise.timer.*`, `vise.events.*`, `vise.storage.*`, `vise.audio.*`, `vise.menu.*`, `vise.input.*`, `vise.memory.*`, `vise.native.*`, `vise.ui.*`, and all **6,829** verified GTA VI `1.0.2.1` natives across **58** namespaces (callable by canonical name or `"0x..."` 64-bit hash at runtime).
 
 ### Static Luau Script Validator & Offline Catalog Lookup (`validate-luau-scripts.py` / `vise-manage`)
 
