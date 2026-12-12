@@ -406,10 +406,35 @@ struct NativeMnkRunnerProbe {
         exe.remove_prefix(last_sep + 1u);
     }
     const std::string lower = detail::to_lower_ascii(exe);
-    if (lower.rfind("larp", 0u) == 0u ||
-        lower.find("-larp") != std::string::npos ||
-        lower.find("_larp") != std::string::npos) {
-        return "larp-family host exe";
+    std::string_view stem = lower;
+    if (stem.ends_with(".exe")) {
+        stem.remove_suffix(4u);
+    }
+    if (stem.starts_with("cnf-") || stem.starts_with("cnf_")) {
+        stem.remove_prefix(4u);
+    }
+    for (const char* runner : {"vodka", "dilih", "jaxe", "gimzzy", "minixs", "darner",
+                               "victory", "oceandrive", "vice", "scarlett"}) {
+        const std::string_view token(runner);
+        if (stem == token) {
+            return runner;
+        }
+        if (stem.size() > token.size() && stem.starts_with(token)) {
+            const char sep = stem[token.size()];
+            if (sep == '-' || sep == '_' || sep == '.' || sep == ' ' ||
+                (sep >= '0' && sep <= '9')) {
+                return runner;
+            }
+        }
+    }
+    for (const char* family : {"thanos", "kittygasm", "larp"}) {
+        if (stem.starts_with(family)) {
+            return family;
+        }
+    }
+    if (stem.find("-larp") != std::string_view::npos ||
+        stem.find("_larp") != std::string_view::npos) {
+        return "larp";
     }
     if (probe.has_larp_env) {
         return "LARP_* runner environment";
