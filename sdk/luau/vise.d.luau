@@ -7567,12 +7567,14 @@ type ViseTimeApi = {
     now: (fields: ViseDateFields?) -> number,
     -- Formats a Unix time (default now) with strftime codes, local time unless `format` starts
     -- with "!" (UTC). "*t" / "!*t" return the fields as a table. Default format "%c".
-    -- Raises an error for a time the system cannot convert (Windows: before 1970 or after 3000).
+    -- Raises an error for a time that cannot be shown: before 1970 in local time on every
+    -- system; in UTC, before 1970 or after 3000 on Windows only.
     date: ((format: "*t" | "!*t", time: number?) -> ViseDateFields) & ((format: string?, time: number?) -> string),
-    -- Returns CPU seconds used by the game process (for measuring work, not wall-clock time).
+    -- Returns seconds on a high-resolution steady clock with an unspecified start; the
+    -- difference between two calls is real time passed, waits included (not CPU time).
     clock: () -> number,
-    -- Returns `a - b` in seconds. Times must be finite and within 10^15 seconds of 1970, date
-    -- fields within 10^6; anything else raises an error.
+    -- Returns `a - b` in seconds, fractions kept. Times must be finite and within 10^15
+    -- seconds of 1970, date fields within 10^6; anything else raises an error.
     diff: (a: number, b: number) -> number,
 }
 

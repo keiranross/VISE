@@ -731,7 +731,9 @@ int time_diff(lua_State* vm)
 {
     check_time_arg(vm, 1);
     check_time_arg(vm, 2);
-    return call_time_library(vm, "difftime");
+    // Luau's os.difftime cuts both times to whole seconds first; subtract them as given.
+    lua_pushnumber(vm, luaL_checknumber(vm, 1) - luaL_optnumber(vm, 2, 0.0));
+    return 1;
 }
 
 // Calling a nil `print` only says "attempt to call a nil value"; name the replacement instead.

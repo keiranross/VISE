@@ -11354,6 +11354,7 @@ bool script_basics_tests()
             assert(type(noon) == "number" and noon > 1700000000)
             assert(type(vise.time.clock()) == "number" and vise.time.clock() >= 0)
             assert(vise.time.diff(10, 4) == 6)
+            assert(math.abs(vise.time.diff(10.9, 4.1) - 6.8) < 1e-9) -- not cut to whole seconds
             assert(not pcall(vise.time.date, {}))
             -- Numbers Luau would cast to int or time_t unchecked (undefined behaviour) are refused.
             local function refused(f, ...)
@@ -11375,7 +11376,10 @@ bool script_basics_tests()
             -- itself); it raises an error, never a nil the types do not allow.
             local ok_old, err_old = pcall(vise.time.now, {year = 1900, month = 1, day = 1})
             assert(not ok_old and string.find(tostring(err_old), "before 1970", 1, true), tostring(err_old))
-            -- A time the C library cannot show as a date (Windows: before 1970, after 3000)
+            -- Local dates before 1970 are refused on every system (Luau refuses them itself).
+            local ok_local, err_local = pcall(vise.time.date, "%Y", -1e9)
+            assert(not ok_local and string.find(tostring(err_local), "on this system", 1, true), tostring(err_local))
+            -- A UTC time the C library cannot show as a date (Windows: before 1970, after 3000)
             -- raises an error that says so.
             for _, convert in {
                 function() return vise.time.date("!%Y", -1e9) end,
