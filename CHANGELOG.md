@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **A save could fail when another program glanced at the file (`plugins/luau`, Windows):** `vise.storage` writes a temporary file and then replaces the save with it. A virus scan or the search indexer opening the save for a few milliseconds denies the replace, and the old retry (nine thread yields, a few microseconds in all) gave up at once, so `vise.storage.set` returned `false` and the change was lost (seen as rare "storage rejected the write" failures in the test suite). The replace now waits for such a reader with short sleeps, up to 50 ms; a file that stays locked still fails within that time and the old save is kept. Covered by `vise.offline.luau_ecosystem_unit`.
+- **`vise.storage` no longer writes a file it cannot read back (`plugins/luau`):** a string holding a NUL byte (a value, or a key inside a table) was saved as `\u0000`, which the storage loader refuses, so on the next start the whole file failed to load and the script's storage stayed read-only every session after. `vise.storage.set` now refuses such strings with an error. Covered by `vise.offline.luau_ecosystem_unit` and `vise.offline.luau_ecosystem_storage`.
 
 ---
 

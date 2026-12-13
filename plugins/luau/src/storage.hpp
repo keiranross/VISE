@@ -66,6 +66,9 @@ std::optional<std::filesystem::path> resolve_storage_path(
 
 // Validates a storage key name (non-empty, bounded, no NUL bytes).
 bool is_valid_storage_key(std::string_view key) noexcept;
+// True when a string in `value` (a value or a table key, at any depth) holds a NUL byte. The
+// storage file cannot hold those: its loader refuses \u0000, so they are never written.
+bool contains_nul_string(const DataValue& value) noexcept;
 
 // Resolves `%LOCALAPPDATA%\VISE` on Windows (or `<temp>/VISE` fallback / non-Windows),
 // matching vise-menu's PluginMenuRegistry JSON bridge directory.

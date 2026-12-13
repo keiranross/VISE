@@ -596,6 +596,19 @@ bool unit_storage_and_input()
         CHECK(!reopened.load() && reopened.size() == 0u);
         std::ofstream(path, std::ios::trunc) << R"({"msg":"bad\u0000nul"})";
         CHECK(!reopened.load() && reopened.size() == 0u);
+        // The loader refuses a NUL in a string, so the store must never write one.
+        {
+            vise::luau::ScriptStorage writer(path);
+            CHECK(writer.set("ok", vise::luau::DataValue(1.0)));
+            CHECK(!writer.set("msg", vise::luau::DataValue(std::string("bad\0nul", 7))));
+            vise::luau::DataObject nul_key;
+            nul_key[std::string("k\0", 2)] = vise::luau::DataValue(1.0);
+            CHECK(!writer.set("nested", vise::luau::DataValue(std::move(nul_key))));
+            auto staged = writer.stage();
+            CHECK(!staged.set("msg", vise::luau::DataValue(std::string("bad\0nul", 7))));
+            vise::luau::ScriptStorage check(path);
+            CHECK(check.load() && check.size() == 1u);
+        }
         std::ofstream(path, std::ios::binary | std::ios::trunc) << "\xEF\xBB\xBF" << R"({"bom":7})";
         CHECK(reopened.load() && reopened.size() == 1u);
         CHECK(reopened.get("bom") && *reopened.get("bom") == vise::luau::DataValue(7.0));
@@ -1057,6 +1070,11 @@ bool storage_persistence_and_isolation()
         local ok_bad_v = pcall(vise.storage.set, "fn", function() end)
         local ok_nan = pcall(vise.storage.set, "nan", 0 / 0)
         assert(not ok_bad_k and not ok_bad_v and not ok_nan)
+        -- The file could not be read back with a NUL in a string: refuse it with a clear message.
+        for _, value in { "a\0b", { note = "x\0" }, { ["k\0"] = 1 } } do
+            local ok_nul, err_nul = pcall(vise.storage.set, "nul", value)
+            assert(not ok_nul and string.find(tostring(err_nul), "NUL", 1, true), tostring(err_nul))
+        end
 
         assert(vise.storage.set("flag", true) == true)
         assert(vise.storage.set("num", 123.5) == true)

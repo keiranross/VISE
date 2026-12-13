@@ -3033,6 +3033,8 @@ int Script::storage_set(lua_State* vm)
     if (!lua_to_data_value(vm, 2, value, 0u, nodes, vise::luau::max_storage_value_nodes,
                            vise::luau::max_data_string_bytes, err_msg))
         luaL_argerror(vm, 2, err_msg ? err_msg : "invalid storage value");
+    if (vise::luau::contains_nul_string(value))
+        luaL_argerror(vm, 2, "strings in vise.storage cannot hold NUL bytes (\\0)");
 
     const bool ok = self.storage_->set(key, std::move(value));
     lua_pushboolean(vm, ok ? 1 : 0);

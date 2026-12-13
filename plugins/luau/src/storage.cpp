@@ -1030,9 +1030,25 @@ bool ScriptStorage::persist_locked(const DataObject& candidate) noexcept
     }
 }
 
+bool contains_nul_string(const DataValue& value) noexcept
+{
+    if (const auto* text = std::get_if<std::string>(&value.value))
+        return text->find('\0') != std::string::npos;
+    if (const auto* array = std::get_if<DataArray>(&value.value)) {
+        return std::any_of(array->begin(), array->end(),
+                           [](const DataValue& item) { return contains_nul_string(item); });
+    }
+    if (const auto* object = std::get_if<DataObject>(&value.value)) {
+        return std::any_of(object->begin(), object->end(), [](const auto& entry) {
+            return entry.first.find('\0') != std::string::npos || contains_nul_string(entry.second);
+        });
+    }
+    return false;
+}
+
 bool ScriptStorage::set(std::string_view key, DataValue value) noexcept
 {
-    if (!is_valid_storage_key(key))
+    if (!is_valid_storage_key(key) || contains_nul_string(value))
         return false;
     if (value.is_null())
         return remove(key);
