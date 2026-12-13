@@ -668,7 +668,9 @@ inline constexpr uint32_t COLOR_RED        = 0x333FC632u; // COLOR_RED (.rdata:0
 // Case-insensitive 64-bit MurmurHash3_x64_128 (seed 0, low 64 bits) used by
 // GTA VI 1.0.2.1 CModelInfo::GetBaseModelInfoFromHashKey for vehicles/peds/objects.
 // The SDK's copy, so the menu folds names like the game does (A-Z to a-z and '\\' to '/').
-[[nodiscard]] constexpr uint64_t model_hash64(std::string_view text) noexcept {
+// Not constexpr, like the menu's old copy: tests compare it in plain ifs, which MSVC would
+// flag as constant conditions (C4127).
+[[nodiscard]] inline uint64_t model_hash64(std::string_view text) noexcept {
     return vise::game::model_hash64(text);
 }
 
