@@ -11368,6 +11368,18 @@ bool script_basics_tests()
             assert(refused(vise.time.diff, 0 / 0, 1))
             assert(refused(vise.time.diff, 1, -math.huge))
             assert(vise.time.now({year = 2026, month = 13, day = 1}) > 1700000000) -- out-of-range months still roll over
+            -- A time the C library cannot convert (Windows: before 1970, after 3000) raises an
+            -- error that says so, never a nil the types do not allow.
+            for _, convert in {
+                function() return vise.time.date("!%Y", -1e9) end,
+                function() return vise.time.date("!*t", -1e9) end,
+                function() return vise.time.now({year = 1900, month = 1, day = 1}) end,
+            } do
+                local ok, result = pcall(convert)
+                assert((ok and result ~= nil) or (not ok and string.find(tostring(result), "on this system", 1, true)),
+                    "unconvertible time gave " .. tostring(result))
+                assert(ok == (vise.platform() ~= "windows"), "expected Windows to refuse, got " .. tostring(result))
+            end
             assert(not pcall(function() vise.time.now = nil end))
             assert(not pcall(function() vise.time = nil end))
             vise.log("os_ok:" .. vise.time.date("!%Y", 0))

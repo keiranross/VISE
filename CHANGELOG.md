@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
-- **Clock and date functions for Luau scripts, and where a script ran out of time (`vise.time`, `plugins/luau`):** `vise.time.now` / `date` / `clock` / `diff` give scripts wall-clock time and strftime dates (Luau's `os.time` / `os.date` / `os.clock` / `os.difftime`; the `os` global stays absent). NaN, infinite or out-of-range times and date fields raise an error rather than reaching the unchecked int / `time_t` casts in Luau's `os` library. A timer, event, or tick callback stopped for exceeding the execution budget now logs a hint to split the work and its stack trace, naming the function and line it was running (timer and event callbacks previously logged only the error). Covered by `vise.offline.luau_ecosystem_script_basics`.
+- **Clock and date functions for Luau scripts, and where a script ran out of time (`vise.time`, `plugins/luau`):** `vise.time.now` / `date` / `clock` / `diff` give scripts wall-clock time and strftime dates (Luau's `os.time` / `os.date` / `os.clock` / `os.difftime`; the `os` global stays absent). NaN, infinite or out-of-range times and date fields raise an error rather than reaching the unchecked int / `time_t` casts in Luau's `os` library, and so does a time the system cannot convert (on Windows, before 1970 or after the year 3000), where Luau's `os` functions would return `nil`. A timer, event, or tick callback stopped for exceeding the execution budget now logs a hint to split the work and its stack trace, naming the function and line it was running (timer and event callbacks previously logged only the error). Covered by `vise.offline.luau_ecosystem_script_basics`.
 
 ---
 

@@ -7563,9 +7563,11 @@ type ViseDateFields = {
 
 type ViseTimeApi = {
     -- Returns the current Unix time in seconds, or the Unix time of the local date in `fields`.
+    -- Raises an error for a date the system cannot convert (Windows: before 1970 or after 3000).
     now: (fields: ViseDateFields?) -> number,
     -- Formats a Unix time (default now) with strftime codes, local time unless `format` starts
     -- with "!" (UTC). "*t" / "!*t" return the fields as a table. Default format "%c".
+    -- Raises an error for a time the system cannot convert (Windows: before 1970 or after 3000).
     date: ((format: "*t" | "!*t", time: number?) -> ViseDateFields) & ((format: string?, time: number?) -> string),
     -- Returns CPU seconds used by the game process (for measuring work, not wall-clock time).
     clock: () -> number,

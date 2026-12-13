@@ -703,13 +703,21 @@ int time_now(lua_State* vm)
             lua_pop(vm, 1);
         }
     }
-    return call_time_library(vm, "time");
+    const int results = call_time_library(vm, "time");
+    // Luau answers nil when the C library cannot convert the date (on Windows, a local time
+    // before 1970 or after 3000); say so instead of handing back a nil the types do not allow.
+    if (results > 0 && lua_isnil(vm, -1))
+        luaL_errorL(vm, "vise.time.now: this date cannot be turned into a time on this system");
+    return results;
 }
 
 int time_date(lua_State* vm)
 {
     check_time_arg(vm, 2);
-    return call_time_library(vm, "date");
+    const int results = call_time_library(vm, "date");
+    if (results > 0 && lua_isnil(vm, -1))
+        luaL_errorL(vm, "vise.time.date: this time cannot be shown as a date on this system");
+    return results;
 }
 
 int time_clock(lua_State* vm)
