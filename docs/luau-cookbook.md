@@ -518,6 +518,42 @@ vise.on_tick(function(_dt: number)
 end)
 ```
 
+### Calling Another Script's Functions (`vise.exports`)
+
+`vise.events` broadcasts: the sender does not know who listened or what they answered. When one mod needs an answer from another (is the player on a job, how much is in the stash, add this item), the other mod can offer a function by name:
+
+```luau
+-- inventory.luau
+local items: { [string]: number } = {}
+
+vise.exports.provide("inventory.add", function(item: string, count: number)
+    items[item] = (items[item] or 0) + count
+    return items[item]
+end)
+
+vise.exports.provide("inventory.count", function(item: string)
+    return items[item] or 0
+end)
+```
+
+```luau
+-- shop.luau
+vise.on_tick(function()
+    if vise.exports.has("inventory.add") then
+        local total = vise.exports.call("inventory.add", "water", 2)
+        vise.log("water: " .. total)
+    end
+    vise.wait(5000)
+end)
+```
+
+- **Names** are 1..128 bytes; prefix them with your mod's name. A name belongs to one script: providing a name another script holds raises `vise.exports.provide: 'inventory.add' is already provided by inventory.luau`. Providing your own name again replaces the function, and `revoke(name)` removes it.
+- **Reloads:** a new version of a file may provide the names its running version holds. Callers keep reaching the old version until the new one has loaded, then the new one, with no gap. An edit that fails to load changes nothing. When the file leaves the scripts folder, its names go with it.
+- **Values** are copied between the two scripts' VMs with the same rules as `vise.events` payloads: `nil`, booleans, numbers, strings (entity handles included) and plain tables (string keys or a `1..N` array), up to 16 arguments. Tables arrive as copies, so changing one does not change the caller's.
+- **Errors:** if the function errors, `call` raises `vise.exports.call('inventory.add') failed: inventory.luau:4: <message>`, so wrap calls to optional mods in `pcall`. Calling a name nobody provides raises `vise.exports.call: no script provides 'inventory.add'`.
+- **Execution:** the call runs at once, on the caller's tick, under the providing script's own execution budget. Natives work in the provided function when they would work for the caller. Calls may nest (a provided function may call other exports) up to 8 deep.
+- During its own top-level init a script can already call the names it provides; other scripts see them once it has finished loading. Use `has(name)` or `pcall` when the other mod may not be installed or may load after yours.
+
 ### Cleaning Up on Reload (`vise.on_unload`)
 
 Saving a script replaces the running version, and until now nothing told the old version it was going away: whatever it had spawned or switched off stayed that way. Register a cleanup handler with `vise.on_unload` and it runs once, right before the version is released:

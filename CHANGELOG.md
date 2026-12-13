@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Mod-to-mod function calls (`vise.exports.provide` / `call` / `has` / `revoke` / `list`):** a script offers functions under a name and other scripts call them and get their results, copied between the VMs like `vise.events` payloads. Names belong to one file (a rival is refused with the owner's name), a reloading file takes its names over without a gap, errors come back as `vise.exports.call('<name>') failed: <where>: <message>`, and the provider runs under its own execution budget with nesting capped at 8. Covered by `vise.offline.luau_ecosystem_exports`; documented in `docs/luau-cookbook.md`.
+
 ---
 
 ## [0.5.0] - 2026-12-13

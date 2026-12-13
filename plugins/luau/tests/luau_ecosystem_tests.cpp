@@ -11334,6 +11334,142 @@ bool phone_call_screen_tests()
     return true;
 }
 
+// vise.exports: one script provides functions under a name and other scripts call them.
+bool exports_tests()
+{
+    const auto has_error = [](const Logs& logs, std::string_view needle) {
+        for (const auto& line : logs.errors)
+            if (line.find(needle) != std::string::npos)
+                return true;
+        return false;
+    };
+    const auto has_info = [](const Logs& logs, std::string_view needle) {
+        for (const auto& line : logs.infos)
+            if (line == needle)
+                return true;
+        return false;
+    };
+    const auto info_count = [](const Logs& logs, std::string_view needle) {
+        return std::count(logs.infos.begin(), logs.infos.end(), needle);
+    };
+
+    TempDir dir("exports");
+    CHECK(!dir.path.empty());
+    const std::string provider = R"(
+        local count = 0
+        vise.exports.provide("counter.add", function(n)
+            count += n
+            return count, "ok"
+        end)
+        vise.exports.provide("counter.fail", function() error("out of stock") end)
+        vise.exports.provide("counter.echo", function(...) return ... end)
+        vise.exports.provide("counter.bad_return", function() return function() end end)
+        vise.exports.provide("counter.spin", function() while true do end end)
+        vise.exports.provide("counter.reenter", function() return vise.exports.call("user.ping") end)
+        vise.exports.provide("counter.version", function() return VERSION end)
+        vise.exports.provide("counter.temp", function() return 1 end)
+        assert(vise.exports.revoke("counter.temp") == true)
+        assert(vise.exports.revoke("counter.temp") == false)
+        assert(vise.exports.call("counter.add", 0) == 0) -- its own entry, while still loading
+    )";
+    CHECK(dir.write("provider.luau", "local VERSION = 1\n" + provider));
+    CHECK(dir.write("user.luau", R"(
+        vise.exports.provide("user.ping", function() return "pong" end)
+        vise.exports.provide("user.recurse", function(n) return vise.exports.call("user.recurse", n + 1) end)
+        assert(not pcall(function() vise.exports = nil end))
+        assert(not pcall(function() vise.exports.call = nil end))
+        assert(not pcall(vise.exports.provide, "", function() end))
+        assert(not pcall(vise.exports.provide, string.rep("n", 129), function() end))
+        assert(not pcall(vise.exports.provide, "user.not_function", 5))
+        local done = false
+        vise.on_tick(function()
+            if done then
+                local ok, v = pcall(vise.exports.call, "counter.version")
+                vise.log("version:" .. (ok and tostring(v) or "gone"))
+                vise.log("has:" .. tostring(vise.exports.has("counter.add")))
+                return
+            end
+            done = true
+            assert(vise.exports.has("counter.add") and not vise.exports.has("counter.temp"))
+            local total, status = vise.exports.call("counter.add", 5)
+            assert(total == 5 and status == "ok")
+            assert(vise.exports.call("counter.add", 2) == 7)
+
+            local ok, err = pcall(vise.exports.call, "counter.fail")
+            assert(not ok and string.find(err, "out of stock", 1, true), err)
+            assert(string.find(err, "vise.exports.call('counter.fail') failed", 1, true), err)
+            assert(string.find(err, "provider.luau:", 1, true), err)
+
+            local nested = { 1, { deep = "y" }, "z", handle = nil }
+            local a, b, c, d = vise.exports.call("counter.echo", nested, "two", nil, true)
+            assert(a ~= nested and a[2].deep == "y" and a[3] == "z")
+            assert(b == "two" and c == nil and d == true)
+            assert(select("#", vise.exports.call("counter.echo", 1, nil, nil)) == 3)
+
+            ok, err = pcall(vise.exports.call, "counter.bad_return")
+            assert(not ok and string.find(err, "return value 1", 1, true), err)
+            ok, err = pcall(vise.exports.call, "counter.echo", function() end)
+            assert(not ok and string.find(err, "argument", 1, true), err)
+            ok, err = pcall(vise.exports.call, "nobody.home")
+            assert(not ok and string.find(err, "no script provides 'nobody.home'", 1, true), err)
+
+            assert(vise.exports.call("counter.reenter") == "pong")
+            ok, err = pcall(vise.exports.call, "user.recurse", 0)
+            assert(not ok and string.find(err, "call depth", 1, true), err)
+            ok, err = pcall(vise.exports.call, "counter.spin")
+            assert(not ok and string.find(err, "budget", 1, true), err)
+            assert(vise.exports.call("counter.add", 1) == 8) -- the provider still works
+
+            local names = vise.exports.list()
+            assert(table.find(names, "counter.add") and table.find(names, "user.ping"))
+            assert(not table.find(names, "counter.temp"))
+            for i = 2, #names do assert(names[i - 1] < names[i]) end
+            vise.log("exports_ok")
+        end)
+    )"));
+
+    Host host;
+    CHECK(host.start());
+    CHECK(host.watch(dir.path) == VISE_OK);
+    auto poll = [&] { return host.core.dispatch(0.25) == VISE_OK; };
+    CHECK(poll() && poll());
+    CHECK(has_info(host.logs, "exports_ok"));
+    CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
+
+    // A different script cannot take a name another script provides.
+    CHECK(dir.write("rival.luau", "vise.exports.provide(\"counter.add\", function() return 0 end)\n"));
+    CHECK(poll() && poll());
+    CHECK(host.logs.reload_failures == 1);
+    CHECK(has_error(host.logs, "'counter.add' is already provided by provider.luau"));
+    CHECK(std::filesystem::remove(dir.path / "rival.luau"));
+
+    // Saving the provider hands the names to the new version without a gap.
+    CHECK(poll() && poll());
+    CHECK(has_info(host.logs, "version:1"));
+    CHECK(dir.write("provider.luau", "local VERSION = 2\n" + provider));
+    CHECK(poll() && poll());
+    CHECK(has_info(host.logs, "version:2"));
+    CHECK(info_count(host.logs, "version:gone") == 0);
+    CHECK(host.logs.reload_failures == 1);
+
+    // An edit that fails to load leaves the running provider in place.
+    CHECK(dir.write("provider.luau", "local VERSION = 3\n" + provider + "\nerror('broken')\n"));
+    CHECK(poll() && poll());
+    CHECK(host.logs.reload_failures == 2);
+    CHECK(poll());
+    CHECK(host.logs.last_info() == "has:true");
+    CHECK(info_count(host.logs, "version:3") == 0);
+
+    // Removing the provider removes its names.
+    CHECK(std::filesystem::remove(dir.path / "provider.luau"));
+    CHECK(poll() && poll());
+    CHECK(host.logs.last_info() == "has:false");
+    CHECK(has_info(host.logs, "version:gone"));
+    CHECK(host.logs.tick_failures == 0);
+    host.plugin.stop();
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -11405,6 +11541,8 @@ int main(int argc, char** argv)
         return game_ui_map_tests() ? 0 : 1;
     if (scenario == "modder_dx")
         return modder_dx_tests() ? 0 : 1;
+    if (scenario == "exports")
+        return exports_tests() ? 0 : 1;
     std::fputs(
         "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, or game_ui_map\n",
         stderr);

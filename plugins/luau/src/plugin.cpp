@@ -89,6 +89,11 @@ constexpr int font_stack_limit = 32;
 constexpr int clip_stack_limit = 32;
 constexpr std::size_t max_event_name_bytes = 128;
 constexpr std::size_t max_event_subs_per_script = 64;
+constexpr std::size_t max_exports_per_script = 64;
+constexpr std::size_t max_export_name_bytes = 128;
+constexpr std::size_t max_export_args = 16;
+constexpr std::size_t max_export_call_depth = 8;
+constexpr std::size_t max_export_error_bytes = 512;
 constexpr std::size_t max_event_emit_depth = 8;
 constexpr std::size_t max_init_queued_events = 32;
 constexpr std::size_t max_timers_per_script = 64;
@@ -883,12 +888,105 @@ public:
             if (sub.owner == owner)
                 sub.active = true;
         }
+        // The previous version of the file has unloaded by now; drop any entry it left.
+        std::vector<std::string> mine;
+        for (const auto& ex : exports_) {
+            if (ex.owner == owner)
+                mine.push_back(ex.name);
+        }
+        std::erase_if(exports_, [&](const Export& other) {
+            return other.owner != owner &&
+                   std::find(mine.begin(), mine.end(), other.name) != mine.end();
+        });
+        for (auto& ex : exports_) {
+            if (ex.owner == owner)
+                ex.active = true;
+        }
     }
 
     void unsubscribe_owner(Script* owner) noexcept
     {
         std::erase_if(subs_, [owner](const Subscription& sub) { return sub.owner == owner; });
+        std::erase_if(exports_, [owner](const Export& ex) { return ex.owner == owner; });
     }
+
+    // vise.exports: functions a script offers to the others, by name.
+    struct Export {
+        std::string name;
+        Script* owner = nullptr;
+        // The file's name: a new version of the same file may provide a name its running
+        // version holds, and takes it over when it activates.
+        std::string owner_name;
+        int fn_ref = LUA_NOREF;
+        bool active = false;
+    };
+
+    enum class ProvideResult { ok, taken, limit };
+
+    // `replaced_ref` is the owner's previous function for the name, for the caller to unref.
+    ProvideResult provide(Script* owner, std::string_view owner_name, std::string name, int fn_ref,
+                          bool active, int& replaced_ref, std::string& taken_by)
+    {
+        replaced_ref = LUA_NOREF;
+        std::size_t owned = 0;
+        for (auto& ex : exports_) {
+            if (ex.owner == owner) {
+                if (ex.name == name) {
+                    replaced_ref = std::exchange(ex.fn_ref, fn_ref);
+                    return ProvideResult::ok;
+                }
+                ++owned;
+            } else if (ex.name == name && ex.owner_name != owner_name) {
+                taken_by = ex.owner_name;
+                return ProvideResult::taken;
+            }
+        }
+        if (owned >= max_exports_per_script)
+            return ProvideResult::limit;
+        exports_.push_back({std::move(name), owner, std::string(owner_name), fn_ref, active});
+        return ProvideResult::ok;
+    }
+
+    // Returns the revoked function's ref (LUA_NOREF when the owner did not provide `name`).
+    int revoke(Script* owner, std::string_view name) noexcept
+    {
+        for (auto it = exports_.begin(); it != exports_.end(); ++it) {
+            if (it->owner == owner && it->name == name) {
+                const int ref = it->fn_ref;
+                exports_.erase(it);
+                return ref;
+            }
+        }
+        return LUA_NOREF;
+    }
+
+    // A version that is still loading calls its own new entries; everyone else the active ones.
+    const Export* find_export(std::string_view name, const Script* caller) const noexcept
+    {
+        for (const auto& ex : exports_) {
+            if (ex.name == name && ex.owner == caller && !ex.active)
+                return &ex;
+        }
+        for (const auto& ex : exports_) {
+            if (ex.name == name && ex.active)
+                return &ex;
+        }
+        return nullptr;
+    }
+
+    std::vector<std::string> export_names() const
+    {
+        std::vector<std::string> names;
+        for (const auto& ex : exports_) {
+            if (ex.active)
+                names.push_back(ex.name);
+        }
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+        return names;
+    }
+
+    std::size_t& export_call_depth() noexcept { return export_call_depth_; }
 
     std::size_t emit(Script* emitter, std::string_view name, const vise::luau::DataValue& payload,
                      bool allow_natives, bool self_only, bool peers_only);
@@ -897,6 +995,8 @@ private:
     uint64_t next_token_ = 0;
     std::size_t emit_depth_ = 0;
     std::vector<Subscription> subs_;
+    std::vector<Export> exports_;
+    std::size_t export_call_depth_ = 0;
 };
 
 // Fingerprint the bytes actually compiled, including equal-size edits on filesystems
@@ -1104,6 +1204,10 @@ public:
     void dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge);
     void invoke_event_listener(int fn_ref, const vise::luau::DataValue& payload,
                                bool allow_natives, bool same_script);
+    // Runs one of this script's vise.exports functions for another script (or itself).
+    bool invoke_export(int fn_ref, const std::vector<vise::luau::DataValue>& args,
+                       std::vector<vise::luau::DataValue>& results, std::string& error,
+                       bool allow_natives, bool same_script);
     void publish_init_logs() const noexcept;
     bool is_loading() const noexcept { return loading_; }
     const Runtime* owner_runtime() const noexcept { return runtime_; }
@@ -1172,6 +1276,13 @@ private:
         const vise::luau::DataValue* payload = nullptr;
     };
 
+    struct ExportCallContext {
+        int fn_ref = LUA_NOREF;
+        const std::vector<vise::luau::DataValue>* args = nullptr;
+        std::vector<vise::luau::DataValue>* results = nullptr;
+        std::string error;
+    };
+
     struct UnloadCallContext {
         int fn_ref = LUA_NOREF;
         std::string_view reason;
@@ -1229,6 +1340,12 @@ private:
     static int events_on(lua_State*);
     static int events_off(lua_State*);
     static int events_emit(lua_State*);
+    static int exports_provide(lua_State*);
+    static int exports_revoke(lua_State*);
+    static int exports_has(lua_State*);
+    static int exports_call(lua_State*);
+    static int exports_list(lua_State*);
+    static int call_export_trampoline(lua_State*);
     void forward_event_to_host(std::string_view name,
                                const vise::luau::DataValue& payload) const noexcept;
     static int timer_after(lua_State*);
@@ -1771,6 +1888,20 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "emit");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "events");
+
+    lua_createtable(vm, 0, 5);
+    lua_pushcfunction(vm, exports_provide, "vise.exports.provide");
+    lua_setfield(vm, -2, "provide");
+    lua_pushcfunction(vm, exports_revoke, "vise.exports.revoke");
+    lua_setfield(vm, -2, "revoke");
+    lua_pushcfunction(vm, exports_has, "vise.exports.has");
+    lua_setfield(vm, -2, "has");
+    lua_pushcfunction(vm, exports_call, "vise.exports.call");
+    lua_setfield(vm, -2, "call");
+    lua_pushcfunction(vm, exports_list, "vise.exports.list");
+    lua_setfield(vm, -2, "list");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "exports");
 
     lua_createtable(vm, 0, 4);
     lua_pushcfunction(vm, timer_after, "vise.timer.after");
@@ -2792,6 +2923,203 @@ int Script::input_pad_backend(lua_State* vm)
     const std::string_view backend = vise::luau::current_pad_backend();
     lua_pushlstring(vm, backend.data(), backend.size());
     return 1;
+}
+
+namespace {
+
+std::string_view check_export_name(lua_State* vm, int idx)
+{
+    std::size_t len = 0;
+    const char* ptr = luaL_checklstring(vm, idx, &len);
+    const std::string_view name(ptr, len);
+    if (name.empty() || name.size() > max_export_name_bytes ||
+        name.find('\0') != std::string_view::npos) {
+        luaL_argerror(vm, idx, "export name must be 1..128 bytes without NUL");
+    }
+    return name;
+}
+
+} // namespace
+
+int Script::exports_provide(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::string_view name = check_export_name(vm, 1);
+    luaL_checktype(vm, 2, LUA_TFUNCTION);
+    if (!self.event_bus_)
+        luaL_errorL(vm, "vise.exports unavailable");
+
+    const int fn_ref = lua_ref(vm, 2);
+    int replaced_ref = LUA_NOREF;
+    std::string taken_by;
+    const auto result = self.event_bus_->provide(&self, self.display_name(), std::string(name),
+                                                 fn_ref, !self.loading_, replaced_ref, taken_by);
+    if (result != EventBus::ProvideResult::ok) {
+        lua_unref(vm, fn_ref);
+        if (result == EventBus::ProvideResult::limit)
+            luaL_errorL(vm, "vise.exports.provide: limit of %d names per script reached",
+                        static_cast<int>(max_exports_per_script));
+        luaL_errorL(vm, "vise.exports.provide: '%.*s' is already provided by %s",
+                    static_cast<int>(name.size()), name.data(), taken_by.c_str());
+    }
+    if (replaced_ref != LUA_NOREF)
+        lua_unref(vm, replaced_ref);
+    return 0;
+}
+
+int Script::exports_revoke(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::string_view name = check_export_name(vm, 1);
+    const int ref = self.event_bus_ ? self.event_bus_->revoke(&self, name) : LUA_NOREF;
+    if (ref != LUA_NOREF)
+        lua_unref(vm, ref);
+    lua_pushboolean(vm, ref != LUA_NOREF ? 1 : 0);
+    return 1;
+}
+
+int Script::exports_has(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::string_view name = check_export_name(vm, 1);
+    const bool found = self.event_bus_ && self.event_bus_->find_export(name, &self) != nullptr;
+    lua_pushboolean(vm, found ? 1 : 0);
+    return 1;
+}
+
+int Script::exports_list(lua_State* vm)
+{
+    auto& self = script(vm);
+    const auto names = self.event_bus_ ? self.event_bus_->export_names() : std::vector<std::string>{};
+    lua_createtable(vm, static_cast<int>(names.size()), 0);
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        lua_pushlstring(vm, names[i].data(), names[i].size());
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+int Script::exports_call(lua_State* vm)
+{
+    auto& self = script(vm);
+    const std::string_view name = check_export_name(vm, 1);
+    if (!self.event_bus_)
+        luaL_errorL(vm, "vise.exports unavailable");
+    const auto* entry = self.event_bus_->find_export(name, &self);
+    if (!entry)
+        luaL_errorL(vm, "vise.exports.call: no script provides '%.*s'",
+                    static_cast<int>(name.size()), name.data());
+    if (self.event_bus_->export_call_depth() >= max_export_call_depth)
+        luaL_errorL(vm, "vise.exports.call('%.*s'): call depth limit of %d reached",
+                    static_cast<int>(name.size()), name.data(),
+                    static_cast<int>(max_export_call_depth));
+    Script* callee = entry->owner;
+    const int fn_ref = entry->fn_ref;
+
+    const int arg_count = lua_gettop(vm) - 1;
+    if (arg_count > static_cast<int>(max_export_args))
+        luaL_errorL(vm, "vise.exports.call: at most %d arguments", static_cast<int>(max_export_args));
+    std::vector<vise::luau::DataValue> args(static_cast<std::size_t>(arg_count));
+    for (int i = 0; i < arg_count; ++i) {
+        std::size_t nodes = 0;
+        const char* err_msg = nullptr;
+        if (!lua_to_data_value(vm, i + 2, args[static_cast<std::size_t>(i)], 0u, nodes,
+                               vise::luau::max_storage_value_nodes,
+                               vise::luau::max_data_string_bytes, err_msg)) {
+            luaL_argerror(vm, i + 2, err_msg ? err_msg : "cannot pass this value");
+        }
+    }
+
+    std::vector<vise::luau::DataValue> results;
+    std::string error;
+    bool ok = false;
+    {
+        struct DepthGuard {
+            std::size_t& depth;
+            explicit DepthGuard(std::size_t& d) noexcept : depth(d) { ++depth; }
+            ~DepthGuard() noexcept { --depth; }
+        } guard(self.event_bus_->export_call_depth());
+        ok = callee->invoke_export(fn_ref, args, results, error, self.in_tick_event_,
+                                   callee == &self);
+    }
+    if (!ok) {
+        const std::size_t shown = std::min(error.size(), max_export_error_bytes);
+        // An error from a nested call already names the call that failed: pass it on as is.
+        if (error.find("vise.exports.call(") != std::string::npos)
+            luaL_errorL(vm, "%.*s", static_cast<int>(shown), error.data());
+        luaL_errorL(vm, "vise.exports.call('%.*s') failed: %.*s", static_cast<int>(name.size()),
+                    name.data(), static_cast<int>(shown), error.data());
+    }
+    luaL_checkstack(vm, static_cast<int>(results.size()) + 4, "vise.exports.call results");
+    for (const auto& value : results)
+        push_data_value(vm, value);
+    return static_cast<int>(results.size());
+}
+
+int Script::call_export_trampoline(lua_State* vm)
+{
+    auto& ctx = *static_cast<ExportCallContext*>(lua_touserdata(vm, 1));
+    const int base = lua_gettop(vm);
+    lua_getref(vm, ctx.fn_ref);
+    luaL_checkstack(vm, static_cast<int>(ctx.args->size()) + 4, "vise.exports arguments");
+    for (const auto& arg : *ctx.args)
+        push_data_value(vm, arg);
+    lua_call(vm, static_cast<int>(ctx.args->size()), LUA_MULTRET);
+    const int count = lua_gettop(vm) - base;
+    ctx.results->assign(static_cast<std::size_t>(count), vise::luau::DataValue(nullptr));
+    for (int i = 0; i < count; ++i) {
+        std::size_t nodes = 0;
+        const char* err_msg = nullptr;
+        if (!lua_to_data_value(vm, base + 1 + i, (*ctx.results)[static_cast<std::size_t>(i)], 0u,
+                               nodes, vise::luau::max_storage_value_nodes,
+                               vise::luau::max_data_string_bytes, err_msg)) {
+            ctx.error = "return value " + std::to_string(i + 1) + ": " +
+                        (err_msg ? err_msg : "cannot pass this value");
+            break;
+        }
+    }
+    return 0;
+}
+
+bool Script::invoke_export(int fn_ref, const std::vector<vise::luau::DataValue>& args,
+                           std::vector<vise::luau::DataValue>& results, std::string& error,
+                           bool allow_natives, bool same_script)
+{
+    if (!vm_ || fn_ref == LUA_NOREF) {
+        error = "the providing script is not running";
+        return false;
+    }
+    auto* vm = vm_.get();
+    const int saved_top = lua_gettop(vm);
+    const bool prev_in_tick_event = in_tick_event_;
+    const unsigned prev_interrupts = interrupts_;
+    const bool prev_alloc_denied = allocation_denied_;
+    if (!same_script)
+        reset_execution();
+    in_tick_event_ = allow_natives;
+
+    ExportCallContext ctx{fn_ref, &args, &results, {}};
+    const int status = lua_cpcall(vm, call_export_trampoline, &ctx);
+    in_tick_event_ = prev_in_tick_event;
+    if (status != LUA_OK) {
+        if (allocation_denied_) {
+            error = "Luau VM memory budget exceeded";
+        } else if (lua_type(vm, -1) == LUA_TSTRING) {
+            std::size_t length = 0;
+            const char* text = lua_tolstring(vm, -1, &length);
+            error.assign(text, length);
+        } else {
+            error = "error object is not a string";
+        }
+    } else {
+        error = std::move(ctx.error);
+    }
+    lua_settop(vm, saved_top);
+    if (!same_script) {
+        interrupts_ = prev_interrupts;
+        allocation_denied_ = prev_alloc_denied;
+    }
+    return status == LUA_OK && error.empty();
 }
 
 int Script::events_on(lua_State* vm)
