@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **A save could fail when another program glanced at the file (`plugins/luau`, Windows):** `vise.storage` writes a temporary file and then replaces the save with it. A virus scan or the search indexer opening the save for a few milliseconds denies the replace, and the old retry (nine thread yields, a few microseconds in all) gave up at once, so `vise.storage.set` returned `false` and the change was lost (seen as rare "storage rejected the write" failures in the test suite). The replace now waits for such a reader with short sleeps, up to 50 ms; a file that stays locked still fails within that time and the old save is kept. Covered by `vise.offline.luau_ecosystem_unit`.
+
 ---
 
 ## [0.5.0] - 2026-12-13

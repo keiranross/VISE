@@ -28,6 +28,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -617,6 +618,25 @@ bool unit_storage_and_input()
         for (const auto& entry : std::filesystem::directory_iterator(path.parent_path()))
             CHECK(entry.path().filename().string().find("busy.json.tmp.") != 0u);
         CHECK(store.set("value", vise::luau::DataValue(2.0)));
+        CHECK(reopened.load() && reopened.get("value") &&
+              *reopened.get("value") == vise::luau::DataValue(2.0));
+    }
+    // A reader that lets go after a moment (a virus scan or the search indexer opening the
+    // save) must not cost the write: the replace waits a short, bounded while for it.
+    {
+        const auto path = good->parent_path() / "brief.json";
+        vise::luau::ScriptStorage store(path);
+        CHECK(store.set("value", vise::luau::DataValue(1.0)));
+        auto reader = std::make_unique<std::ifstream>(path, std::ios::binary);
+        CHECK(reader->is_open());
+        std::thread release([&reader] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            reader.reset();
+        });
+        const bool saved = store.set("value", vise::luau::DataValue(2.0));
+        release.join();
+        CHECK(saved);
+        vise::luau::ScriptStorage reopened(path);
         CHECK(reopened.load() && reopened.get("value") &&
               *reopened.get("value") == vise::luau::DataValue(2.0));
     }

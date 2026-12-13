@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -784,21 +785,31 @@ bool atomic_replace_file(const std::filesystem::path& tmp_path,
                          const std::filesystem::path& target_path) noexcept
 {
 #ifdef _WIN32
-    // A concurrent reader without FILE_SHARE_DELETE can briefly deny the
-    // rename even after we have closed the temporary file. Keep retries
-    // bounded on the script tick and never delete the old save to make room.
+    // A concurrent reader without FILE_SHARE_DELETE can deny the rename even
+    // after we have closed the temporary file: a virus scan or the search
+    // indexer opening the new save holds it for a few milliseconds. Wait for
+    // that, but only up to max_wait on the script tick, and never delete the
+    // old save to make room.
+    constexpr auto max_wait = std::chrono::milliseconds(50);
+    const auto start = std::chrono::steady_clock::now();
     for (unsigned attempt = 0;; ++attempt) {
         if (::MoveFileExW(tmp_path.c_str(), target_path.c_str(),
                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
             return true;
         const DWORD error = ::GetLastError();
-        if (attempt == 8u || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION))
+        if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)
             return false;
         const DWORD attrs = ::GetFileAttributesW(target_path.c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES &&
             (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
             return false;
-        ::SwitchToThread();
+        if (std::chrono::steady_clock::now() - start >= max_wait)
+            return false;
+        // A few yields for a reader that is about to close, then 1, 2, 4, 8, 8... ms.
+        if (attempt < 4u)
+            ::SwitchToThread();
+        else
+            ::Sleep(1u << std::min(attempt - 4u, 3u));
     }
 #else
     std::error_code ec;
