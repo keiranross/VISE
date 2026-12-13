@@ -269,6 +269,11 @@ struct Result {
 };
 
 // The fake game and what one test file reported.
+// The events vise_test sends; Game keeps one subscription for each.
+constexpr const char* test_events[] = {"vise_test:fake",   "vise_test:unfake", "vise_test:reset",
+                                       "vise_test:calls",  "vise_test:logged", "vise_test:result",
+                                       "vise_test:done",   "vise_test:key"};
+
 struct Game {
     std::vector<std::unique_ptr<FakeNative>> natives;
     std::map<std::string, FakeNative*, std::less<>> by_name;
@@ -281,7 +286,8 @@ struct Game {
     std::string copy_name;     // the test's file name in the workspace...
     std::string shown_name;    // ...and as messages show it
     const vise_host_api_v1* host = nullptr;
-    vise_handle_t subscriptions[7]{};
+    vise_luau_set_test_key_fn set_test_key = nullptr; // null with an older plugin
+    vise_handle_t subscriptions[std::size(test_events)]{};
 
     void reset_fakes()
     {
@@ -412,8 +418,26 @@ void on_test_event(void* user, vise_str_view_t name_view, vise_str_view_t payloa
             native->faked = false;
             native->returns.clear();
             reply(game, DataValue(DataObject{}));
+        } else if (name == "vise_test:key") {
+            const auto key = text_field(payload, "key");
+            const auto* down = field(payload, "down");
+            if (game.set_test_key == nullptr) {
+                reply_error(game, "this Luau plugin cannot fake keys (build a newer VISE)");
+                return;
+            }
+            if (key.empty() || down == nullptr || !down->is_bool()) {
+                reply_error(game, "a key needs a name and down = true or false");
+                return;
+            }
+            if (game.set_test_key(vise::view(key), std::get<bool>(down->value) ? 1 : 0) != VISE_OK) {
+                reply_error(game, "unknown key '" + key + "' (use the names vise.input takes)");
+                return;
+            }
+            reply(game, DataValue(DataObject{}));
         } else if (name == "vise_test:reset") {
             game.reset_fakes();
+            if (game.set_test_key != nullptr)
+                (void)game.set_test_key(vise::view(std::string_view{}), 0);
             reply(game, DataValue(DataObject{}));
         } else if (name == "vise_test:calls") {
             const auto native_name = text_field(payload, "native");
@@ -471,10 +495,8 @@ vise_status_t VISE_CALL fake_game_init(const vise_host_api_v1* host, vise_plugin
     if (const auto st = vise::fill_info(info, "vise-mod-test", "1.0.0", "VISE"); st != VISE_OK)
         return st;
     active_game->host = host;
-    const char* names[] = {"vise_test:fake", "vise_test:unfake", "vise_test:reset", "vise_test:calls",
-                           "vise_test:logged", "vise_test:result", "vise_test:done"};
-    for (std::size_t i = 0; i < std::size(names); ++i) {
-        if (const auto st = api.subscribe_event(names[i], on_test_event, active_game,
+    for (std::size_t i = 0; i < std::size(test_events); ++i) {
+        if (const auto st = api.subscribe_event(test_events[i], on_test_event, active_game,
                                                 &active_game->subscriptions[i]);
             st != VISE_OK)
             return st;
@@ -782,6 +804,10 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
         fail_file("could not start the fake game");
         return outcome;
     }
+    // Keys come only from the tests: every key up, and the real keyboard not read.
+    game.set_test_key = module.symbol<vise_luau_set_test_key_fn>("vise_luau_set_test_key");
+    if (game.set_test_key != nullptr)
+        (void)game.set_test_key(vise::view(std::string_view{}), 0);
     const auto watch = module.symbol<vise_luau_watch_directory_fn>("vise_luau_watch_directory");
     const auto folder = utf8(workspace);
     if (watch == nullptr || watch(vise::view(folder)) != VISE_OK) {

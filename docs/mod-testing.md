@@ -58,6 +58,7 @@ end)
 | `T.calls(native, signature?)` | The mod's calls to a native since the last reset (the last 64), each a list of its arguments read with the signature's argument types: numbers, booleans, a handle as its number, `v3` as `{ x, y, z }`. |
 | `T.logged(text)` / `T.log_count(text)` | Whether / how often the scripts' `vise.log` lines contained `text` (plain text). |
 | `T.wait(ms)` | Lets game time pass. |
+| `T.press(key)`, `T.hold(key)`, `T.release(key)` | Keyboard keys, by the names `vise.input` takes (`"F9"`, `"E"`, `"SHIFT"`). `T.press` holds a key for one tick, so the mod's `vise.input.just_pressed` is true once; `T.hold` keeps it down until `T.release`. Only keys the tests press are down (the real keyboard is not read), and `T.reset()` lets them all go. An unknown name is an error. Controller buttons cannot be faked yet. |
 | `T.equal(a, b)`, `T.near(a, b, tolerance?)`, `T.truthy(v)`, `T.fail(message)` | Checks. A failed check stops that test and names the line. `T.equal` compares tables by what they hold (nested tables and cycles included) and shows them in the failure; `T.near` fails on NaN. |
 | `T.handle(n)` | A handle as natives return it, to compare with one a script stored. |
 

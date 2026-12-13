@@ -14,6 +14,12 @@ int resolve_virtual_key(std::string_view name) noexcept;
 // zero-X11 evdev input backend (controlled by VISE_LINUX_INPUT /
 // VISE_LINUX_INPUT_DEV) and safely returns false when disabled or unreadable.
 bool is_virtual_key_down_foreground(int vk) noexcept;
+// Test keys (vise_luau_set_test_key, for offline test hosts such as vise-mod-test): once
+// turned on, is_virtual_key_down_foreground answers from these instead of the keyboard, so a
+// key pressed on the real keyboard cannot change a test. reset_test_keys turns them on with
+// every key up.
+void reset_test_keys() noexcept;
+void set_test_key(int vk, bool down) noexcept;
 
 // Polls platform input state once per tick (no-op on Windows; drains pending
 // non-blocking Linux evdev events when active).

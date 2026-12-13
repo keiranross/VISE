@@ -2,6 +2,7 @@
 #include "linux_evdev_input.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 
 #ifdef _WIN32
@@ -17,6 +18,9 @@
 namespace vise::luau {
 
 namespace {
+
+std::atomic<bool> g_test_keys_on{false};
+std::array<std::atomic<bool>, 256> g_test_keys{};
 
 struct KeyNameEntry {
     std::string_view name;
@@ -224,10 +228,27 @@ int resolve_virtual_key(std::string_view name) noexcept
     return -1;
 }
 
+void reset_test_keys() noexcept
+{
+    for (auto& key : g_test_keys)
+        key.store(false, std::memory_order_relaxed);
+    g_test_keys_on.store(true, std::memory_order_release);
+}
+
+void set_test_key(int vk, bool down) noexcept
+{
+    if (vk < 0 || vk > 255)
+        return;
+    g_test_keys[static_cast<std::size_t>(vk)].store(down, std::memory_order_relaxed);
+    g_test_keys_on.store(true, std::memory_order_release);
+}
+
 bool is_virtual_key_down_foreground(int vk) noexcept
 {
     if (vk < 0 || vk > 255)
         return false;
+    if (g_test_keys_on.load(std::memory_order_acquire))
+        return g_test_keys[static_cast<std::size_t>(vk)].load(std::memory_order_relaxed);
 #ifdef _WIN32
     ::InitOnceExecuteOnce(&g_user32_once, init_user32_api, nullptr, nullptr);
     if (!g_user32_api.get_async_key_state || !g_user32_api.get_foreground_window ||

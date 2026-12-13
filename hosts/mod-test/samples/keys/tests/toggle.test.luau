@@ -1,0 +1,28 @@
+--!strict
+local T = require("vise_test")
+
+T.test("one press toggles once", function()
+    T.press("F9")
+    T.wait(200)
+    T.equal(T.log_count("toggle on"), 1)
+    T.equal(T.log_count("toggle"), 1)
+    T.press("f9")
+    T.wait(200)
+    T.logged("toggle off")
+end)
+
+T.test("a held key stays down until released", function()
+    T.hold("E")
+    T.wait(500)
+    T.equal(T.log_count("held E"), 0, "still held")
+    T.release("E")
+    T.wait(100)
+    T.logged("held E for")
+    T.equal(T.log_count("toggle"), 2, "holding E does not toggle")
+end)
+
+T.test("an unknown key name is an error", function()
+    local ok, err = pcall(T.press, "F99")
+    T.equal(ok, false)
+    T.truthy(string.find(tostring(err), "unknown key 'F99'", 1, true), tostring(err))
+end)

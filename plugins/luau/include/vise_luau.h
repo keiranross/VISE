@@ -239,6 +239,16 @@ typedef vise_status_t (VISE_CALL *vise_luau_dispatch_ui_fn)(int overlay_open);
 #define VISE_LUAU_DISPATCH_UI \
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_dispatch_ui
 
+/* For offline test hosts (vise-mod-test): holds a keyboard key down (down != 0) or lets it
+ * go, by the names vise.input takes ("F9", "E", "SHIFT"; case does not matter). The first
+ * call switches vise.input to test keys for the rest of the process: the real keyboard is no
+ * longer read. An empty name lets every key go. Returns VISE_ERR_INVALID_ARG for a name
+ * vise.input does not know. Never call it from a game host. */
+typedef vise_status_t (VISE_CALL *vise_luau_set_test_key_fn)(vise_str_view_t name, int down);
+
+#define VISE_LUAU_SET_TEST_KEY \
+    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_set_test_key
+
 #ifdef __cplusplus
 }
 #endif

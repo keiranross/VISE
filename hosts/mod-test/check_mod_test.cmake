@@ -63,6 +63,12 @@ expect(failing "PASS tests/counter.test.luau > same name (2)")
 expect(failing "4 passed, 6 failed (1 file)")
 expect_not(failing "vise_test__")
 
+run_sample(keys 0)
+expect(keys "PASS tests/toggle.test.luau > one press toggles once")
+expect(keys "PASS tests/toggle.test.luau > a held key stays down until released")
+expect(keys "PASS tests/toggle.test.luau > an unknown key name is an error")
+expect(keys "3 passed, 0 failed (1 file)")
+
 run_sample(passing 2 --tick 1e-300)
 expect(passing "--tick needs")
 

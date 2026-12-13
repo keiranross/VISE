@@ -182,6 +182,25 @@ function T.handle(id: number): string
     return buffer.tostring(b)
 end
 
+-- Holds a keyboard key down until T.release, by the names vise.input takes ("F9", "E",
+-- "SHIFT"). Only keys the tests press are down: the real keyboard is not read.
+function T.hold(key: string)
+    ask("vise_test:key", { key = key, down = true })
+end
+
+-- Lets go of a key held with T.hold.
+function T.release(key: string)
+    ask("vise_test:key", { key = key, down = false })
+end
+
+-- Presses a key and lets it go a tick later: the mod's vise.input.just_pressed(key) is true
+-- on exactly one tick.
+function T.press(key: string)
+    ask("vise_test:key", { key = key, down = true })
+    vise.wait(0)
+    ask("vise_test:key", { key = key, down = false })
+end
+
 -- Lets `ms` milliseconds of game time pass (the mod's scripts keep ticking).
 function T.wait(ms: number)
     local left = math.max(0, ms)

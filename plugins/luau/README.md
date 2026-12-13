@@ -120,6 +120,10 @@ bind a size-tagged `vise_luau_ui_bridge_v1` function table via
 `vise-luau.asi` stays free of ImGui or graphics-API links and serializes script
 ticks and UI dispatches internally.
 
+Offline test hosts (`vise-mod-test`) can fake keyboard keys with
+`vise_luau_set_test_key(name, down)`: from its first call `vise.input` reads only
+those keys, never the real keyboard. Game hosts never call it.
+
 ### Luau script API and limits
 
 - `vise.log(message)` writes to the host console.
