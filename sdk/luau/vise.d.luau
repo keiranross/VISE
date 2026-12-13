@@ -7548,6 +7548,31 @@ type VisePerfStats = {
     scripts: { VisePerfScriptStats },
 }
 
+-- Calendar fields for vise.time.now(fields) and vise.time.date("*t" / "!*t").
+type ViseDateFields = {
+    year: number,
+    month: number,
+    day: number,
+    hour: number?,
+    min: number?,
+    sec: number?,
+    wday: number?,
+    yday: number?,
+    isdst: boolean?,
+}
+
+type ViseTimeApi = {
+    -- Returns the current Unix time in seconds, or the Unix time of the local date in `fields`.
+    now: (fields: ViseDateFields?) -> number,
+    -- Formats a Unix time (default now) with strftime codes, local time unless `format` starts
+    -- with "!" (UTC). "*t" / "!*t" return the fields as a table. Default format "%c".
+    date: ((format: "*t" | "!*t", time: number?) -> ViseDateFields) & ((format: string?, time: number?) -> string),
+    -- Returns CPU seconds used by the game process (for measuring work, not wall-clock time).
+    clock: () -> number,
+    -- Returns `a - b` in seconds.
+    diff: (a: number, b: number) -> number,
+}
+
 type VisePerfApi = {
     -- Returns a live per-script frame-time profiling snapshot sorted by avg_ms descending.
     stats: () -> VisePerfStats,
@@ -7804,6 +7829,7 @@ type ViseApi = {
     platform: () -> VisePlatform,
     -- Returns a live snapshot of runtime tick, script, listener, timer, and storage telemetry.
     stats: () -> ViseRuntimeStats,
+    time: ViseTimeApi,
     perf: VisePerfApi,
     native: ViseNativeApi,
     memory: ViseMemoryApi,

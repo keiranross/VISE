@@ -11334,6 +11334,121 @@ bool phone_call_screen_tests()
     return true;
 }
 
+// The clock and date functions a script needs (vise.time, over Luau's os library, whose
+// global stays absent), and a callback stopped for running too long saying where it was.
+bool script_basics_tests()
+{
+    // Part 1: vise.time.now / date / clock / diff; the os global stays absent.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            assert(os == nil)
+            local now = vise.time.now()
+            assert(type(now) == "number" and now > 1700000000)
+            assert(vise.time.date("!%Y-%m-%d %H:%M:%S", 0) == "1970-01-01 00:00:00")
+            local t = vise.time.date("!*t", 86400 + 3600)
+            assert(t.year == 1970 and t.month == 1 and t.day == 2 and t.hour == 1)
+            assert(type(vise.time.date()) == "string")
+            local noon = vise.time.now({year = 2026, month = 1, day = 1, hour = 12})
+            assert(type(noon) == "number" and noon > 1700000000)
+            assert(type(vise.time.clock()) == "number" and vise.time.clock() >= 0)
+            assert(vise.time.diff(10, 4) == 6)
+            assert(not pcall(vise.time.date, {}))
+            assert(not pcall(function() vise.time.now = nil end))
+            assert(not pcall(function() vise.time = nil end))
+            vise.log("os_ok:" .. vise.time.date("!%Y", 0))
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0);
+        CHECK(host.logs.last_info() == "os_ok:1970");
+        host.plugin.stop();
+    }
+
+    const auto has_error = [](const Logs& logs, std::string_view needle) {
+        for (const auto& line : logs.errors)
+            if (line.find(needle) != std::string::npos)
+                return true;
+        return false;
+    };
+    const auto count_errors = [](const Logs& logs, std::string_view needle) {
+        std::size_t n = 0;
+        for (const auto& line : logs.errors)
+            if (line.find(needle) != std::string::npos)
+                ++n;
+        return n;
+    };
+
+    // Part 2: a timer that never ends names the budget, the function and its line.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue("local function spin_forever()\n"
+                         "    while true do end\n"
+                         "end\n"
+                         "vise.timer.after(0, function() spin_forever() end)\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.02) == VISE_OK);
+        CHECK(host.logs.timer_failures == 1);
+        CHECK(has_error(host.logs, "Luau execution budget exceeded"));
+        CHECK(has_error(host.logs, "split long work"));
+        CHECK(has_error(host.logs, "  at "));
+        CHECK(has_error(host.logs, "spin_forever"));
+        CHECK(has_error(host.logs, "offline Luau:2"));
+        host.plugin.stop();
+    }
+
+    // Part 3: the same from an event handler.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue("local function busy_listener()\n"
+                         "    local n = 0\n"
+                         "    while true do n += 1 end\n"
+                         "end\n"
+                         "vise.events.on(\"basics.ping\", function() busy_listener() end)\n"
+                         "vise.on_tick(function() vise.events.emit(\"basics.ping\", {}) vise.wait(60000) end)\n") ==
+              VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.02) == VISE_OK);
+        CHECK(host.core.dispatch(0.02) == VISE_OK);
+        CHECK(host.logs.event_failures >= 1u);
+        CHECK(has_error(host.logs, "busy_listener"));
+        CHECK(has_error(host.logs, "offline Luau:3"));
+        host.plugin.stop();
+    }
+
+    // Part 4: a tick handler over budget shows its trace once, not twice.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue("local function hot_loop()\n"
+                         "    while true do end\n"
+                         "end\n"
+                         "vise.on_tick(function() hot_loop() end)\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.02) == VISE_OK);
+        CHECK(host.logs.tick_failures == 1);
+        CHECK(has_error(host.logs, "Luau execution budget exceeded"));
+        CHECK(count_errors(host.logs, "hot_loop") == 1u);
+        host.plugin.stop();
+    }
+
+    // Part 5: an ordinary error keeps its usual message and adds no budget trace.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue("vise.timer.after(0, function() error(\"plain failure\") end)\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.02) == VISE_OK);
+        CHECK(host.logs.timer_failures == 1);
+        CHECK(has_error(host.logs, "plain failure"));
+        CHECK(!has_error(host.logs, "split long work"));
+        host.plugin.stop();
+    }
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -11405,6 +11520,8 @@ int main(int argc, char** argv)
         return game_ui_map_tests() ? 0 : 1;
     if (scenario == "modder_dx")
         return modder_dx_tests() ? 0 : 1;
+    if (scenario == "script_basics")
+        return script_basics_tests() ? 0 : 1;
     std::fputs(
         "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, or game_ui_map\n",
         stderr);

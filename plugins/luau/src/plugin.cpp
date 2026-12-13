@@ -80,6 +80,8 @@ constexpr std::size_t gc_full_at = vm_quota * 7 / 8;
 constexpr std::size_t gc_full_step = vm_quota / 32;
 constexpr unsigned gc_full_logged = 3;
 constexpr unsigned interrupt_limit = 120000;
+constexpr const char* budget_exceeded_message = "Luau execution budget exceeded";
+constexpr const char* time_library_key = "vise.time.os";
 constexpr std::size_t handler_limit = 8;
 constexpr std::size_t log_limit = 16;
 constexpr std::size_t log_length = 256;
@@ -659,6 +661,39 @@ void open_library(lua_State* vm, const char* name, lua_CFunction loader)
     lua_pushcfunction(vm, loader, name);
     lua_pushstring(vm, name);
     lua_call(vm, 1, 0);
+}
+
+// vise.time.* call the matching function of Luau's os library (kept in the registry), passing
+// every argument and returning every result.
+int call_time_library(lua_State* vm, const char* name)
+{
+    const int args = lua_gettop(vm);
+    lua_getfield(vm, LUA_REGISTRYINDEX, time_library_key);
+    lua_getfield(vm, -1, name);
+    lua_remove(vm, -2);
+    lua_insert(vm, 1);
+    lua_call(vm, args, LUA_MULTRET);
+    return lua_gettop(vm);
+}
+
+int time_now(lua_State* vm)
+{
+    return call_time_library(vm, "time");
+}
+
+int time_date(lua_State* vm)
+{
+    return call_time_library(vm, "date");
+}
+
+int time_clock(lua_State* vm)
+{
+    return call_time_library(vm, "clock");
+}
+
+int time_diff(lua_State* vm)
+{
+    return call_time_library(vm, "difftime");
 }
 
 // Calling a nil `print` only says "attempt to call a nil value"; name the replacement instead.
@@ -1371,7 +1406,9 @@ private:
     void compact_timers() noexcept;
     void run_ui_handler(int& handler_ref, const vise_luau_ui_bridge_v1& bridge);
     void release_thread(Handler& handler);
-    void report(lua_State* vm, std::string_view phase);
+    // Logs a failure; true when it also logged where an over-budget callback was.
+    bool report(lua_State* vm, std::string_view phase);
+    void log_trace(std::string_view trace);
     void reset_execution() noexcept;
     void keep_heap_room() noexcept;
     void pump_gameui_settings();
@@ -1407,6 +1444,7 @@ private:
     Handler* current_ = nullptr;
     bool in_tick_event_ = false;
     unsigned interrupts_ = 0;
+    std::string budget_trace_; // where the script was when it ran out of steps
     int color_stack_depth_ = 0;
     int color_stack_floor_ = 0;
     int font_stack_depth_ = 0;
@@ -1550,14 +1588,21 @@ void* Script::allocate(void* userdata, void* block, std::size_t old_size,
 
 void Script::interrupt(lua_State* vm, int gc)
 {
-    if (gc < 0 && ++script(vm).interrupts_ >= interrupt_limit)
-        luaL_errorL(vm, "Luau execution budget exceeded");
+    auto& self = script(vm);
+    if (gc < 0 && ++self.interrupts_ >= interrupt_limit) {
+        // A timer or event callback runs under lua_cpcall, whose frames are gone by the time
+        // the error is reported, so keep where the script was now.
+        if (self.budget_trace_.empty())
+            self.budget_trace_ = lua_debugtrace(vm);
+        luaL_errorL(vm, "%s", budget_exceeded_message);
+    }
 }
 
 void Script::reset_execution() noexcept
 {
     interrupts_ = 0;
     allocation_denied_ = false;
+    budget_trace_.clear();
 }
 
 void Script::keep_heap_room() noexcept
@@ -1681,6 +1726,13 @@ int Script::install_api(lua_State* vm)
     open_library(vm, LUA_TABLIBNAME, luaopen_table);
     open_library(vm, LUA_BITLIBNAME, luaopen_bit32);
     open_library(vm, LUA_BUFFERLIBNAME, luaopen_buffer);
+    // Luau's os library is only time, date, clock and difftime. Scripts get them as vise.time;
+    // the os global stays absent, so the table moves to the registry for the wrappers.
+    open_library(vm, LUA_OSLIBNAME, luaopen_os);
+    lua_getglobal(vm, LUA_OSLIBNAME);
+    lua_setfield(vm, LUA_REGISTRYINDEX, time_library_key);
+    lua_pushnil(vm);
+    lua_setglobal(vm, LUA_OSLIBNAME);
 
     lua_createtable(vm, 0, 16);
     lua_pushcfunction(vm, log, "vise.log");
@@ -1705,6 +1757,18 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "platform");
     lua_pushcfunction(vm, stats, "vise.stats");
     lua_setfield(vm, -2, "stats");
+
+    lua_createtable(vm, 0, 4);
+    lua_pushcfunction(vm, time_now, "vise.time.now");
+    lua_setfield(vm, -2, "now");
+    lua_pushcfunction(vm, time_date, "vise.time.date");
+    lua_setfield(vm, -2, "date");
+    lua_pushcfunction(vm, time_clock, "vise.time.clock");
+    lua_setfield(vm, -2, "clock");
+    lua_pushcfunction(vm, time_diff, "vise.time.diff");
+    lua_setfield(vm, -2, "diff");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "time");
 
     lua_createtable(vm, 0, 3);
     lua_pushcfunction(vm, perf_stats, "vise.perf.stats");
@@ -3491,15 +3555,37 @@ int Script::ui_draw_image(lua_State* vm)
     return 1;
 }
 
-void Script::report(lua_State* vm, std::string_view phase)
+bool Script::report(lua_State* vm, std::string_view phase)
 {
     host_.log(VISE_LOG_ERROR, phase);
+    bool traced = false;
     if (allocation_denied_) {
         host_.log(VISE_LOG_ERROR, "Luau VM memory budget exceeded");
     } else if (lua_type(vm, -1) == LUA_TSTRING) {
         std::size_t length = 0;
         const char* text = lua_tolstring(vm, -1, &length);
-        host_.log(VISE_LOG_ERROR, std::string_view(text, std::min(length, log_length)));
+        const std::string_view message(text, length);
+        host_.log(VISE_LOG_ERROR, message.substr(0, std::min(length, log_length)));
+        if (!budget_trace_.empty() &&
+            message.find(budget_exceeded_message) != std::string_view::npos) {
+            host_.log(VISE_LOG_ERROR, "a callback ran past " + std::to_string(interrupt_limit) +
+                                          " steps; split long work across ticks with "
+                                          "vise.wait(0) or vise.timer.after");
+            log_trace(budget_trace_);
+            traced = true;
+        }
+    }
+    budget_trace_.clear();
+    return traced;
+}
+
+void Script::log_trace(std::string_view trace)
+{
+    while (!trace.empty()) {
+        const std::size_t end = std::min(trace.find('\n'), trace.size());
+        if (end > 0)
+            host_.log(VISE_LOG_ERROR, "  at " + std::string(trace.substr(0, end)));
+        trace.remove_prefix(std::min(end + 1, trace.size()));
     }
 }
 
@@ -3559,15 +3645,10 @@ void Script::step(Handler& handler, double dt)
             release_thread(handler);
             return;
         }
-        report(handler.thread, "Luau tick failed");
-        // A failed resume keeps the coroutine's frames, so the trace shows where it failed.
-        std::string_view trace = lua_debugtrace(handler.thread);
-        while (!trace.empty()) {
-            const std::size_t end = std::min(trace.find('\n'), trace.size());
-            if (end > 0)
-                host_.log(VISE_LOG_ERROR, "  at " + std::string(trace.substr(0, end)));
-            trace.remove_prefix(std::min(end + 1, trace.size()));
-        }
+        // A failed resume keeps the coroutine's frames, so the trace shows where it failed;
+        // an over-budget handler has already logged the same trace.
+        if (!report(handler.thread, "Luau tick failed"))
+            log_trace(lua_debugtrace(handler.thread));
         if (chunk_.starts_with('@'))
             host_.log(VISE_LOG_ERROR, "on_tick handler stopped; edit and save " +
                                           chunk_.substr(1) + " to reload it");

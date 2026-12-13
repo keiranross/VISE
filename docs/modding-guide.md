@@ -120,6 +120,7 @@ Every `.luau` file runs inside its own isolated VM initialized with only the VIS
 | `vise.joaat` | `vise.joaat(text): number` | Case-insensitive ASCII 32-bit Jenkins One-At-A-Time hash, matching `vise::core::joaat`. |
 | `vise.version` | `vise.version(): {version, abi_major, abi_minor, engine}` | Returns VISE runtime version, C ABI major/minor (`1.1`), and Luau engine identifier. |
 | `vise.platform` | `vise.platform(): "windows" \| "linux" \| "unknown"` | Returns the active host platform identifier. |
+| `vise.time` | `now(fields?) -> number`, `date(format?, time?)`, `clock() -> number`, `diff(a, b) -> number` | Wall-clock time and dates (Luau's `os.time` / `os.date` / `os.clock` / `os.difftime`, with no `os` global): `now()` is the Unix time in seconds, `date("%H:%M")` formats it with strftime codes (`"!"` first for UTC, `"*t"` for a table of fields), `clock()` is process CPU seconds. For frame timing use `vise.perf.now_ms()`. |
 | `vise.stats` | `vise.stats(): {uptime_ms, ticks, scripts_loaded, active_listeners, storage_keys, last_tick_us, max_tick_us}` | Returns a live snapshot of runtime tick latency, loaded scripts, event listeners, and storage telemetry. |
 | `vise.events` | `on(name, fn) -> token`, `off(token) -> bool`, `emit(name, payload?) -> number` | Bidirectional pub/sub event bus bridging Luau scripts and native C/C++ plugins (ABI 1.3) with isolated JSON/value marshaling, recursion-depth caps, and automatic subscription cleanup on hot reload or unload. |
 | `vise.storage` | `get(k)`, `set(k, v)`, `remove(k)`, `clear()`, `keys()` | Sandboxed per-script JSON KV persistence under `<scripts_dir>/.data/<script_stem>.json` with atomic replacement, strict path-traversal rejection, and a `64 KiB` cap. |
@@ -186,7 +187,7 @@ end)
 
 ### Sandbox Limits
 
-The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `coroutine`, `utf8`, `require`, `loadfile`, `dofile` are unavailable). `print` raises `print is not available in VISE Luau; use vise.log(message)`, and [`sdk/vscode/settings.recommended.json`](../sdk/vscode/settings.recommended.json) hides these globals from luau-lsp. Safe pure libraries (`math`, `string`, `table`, `bit32`, `buffer`) alongside the read-only `vise` table, `WAIT`, and `pcall` are exposed.
+The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `coroutine`, `utf8`, `require`, `loadfile`, `dofile` are unavailable). `print` raises `print is not available in VISE Luau; use vise.log(message)`, and [`sdk/vscode/settings.recommended.json`](../sdk/vscode/settings.recommended.json) hides these globals from luau-lsp. Safe pure libraries (`math`, `string`, `table`, `bit32`, `buffer`) alongside the read-only `vise` table, `WAIT`, and `pcall` are exposed. The clock and date functions of Luau's `os` library are available as `vise.time`.
 
 | Resource | Limit |
 | :--- | :--- |
@@ -194,7 +195,7 @@ The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `c
 | Tick handlers per script | `8` (`vise.on_tick` allowed during init only) |
 | Unload handlers per script | `8` (`vise.on_unload` allowed at any time) |
 | Interpreter memory quota | `8 MiB` per script VM (counts Luau's object pages, not only live data) |
-| Execution budget | `120,000` VM safepoints per tick handler resume |
+| Execution budget | `120,000` VM safepoints per tick handler resume, timer, or event callback. A callback that runs out is stopped and the log says so, then names where it was, one frame per line (`  at mymod.luau:42 function rebuild_list`), so long loops can be split with `vise.wait(0)` or `vise.timer.after`. |
 | `WAIT(ms)` / `vise.wait(ms)` range | `0` to `60,000` ms (finite number) |
 | Log budget | `16` buffered messages during init, `16` per tick, `256` bytes max per line |
 | `vise.storage` per-script JSON file | `64 KiB` max under `<scripts_dir>/.data/<script_stem>.json` |
