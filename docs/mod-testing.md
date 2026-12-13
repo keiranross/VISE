@@ -58,7 +58,7 @@ end)
 | `T.calls(native, signature?)` | The mod's calls to a native since the last reset (the last 64), each a list of its arguments read with the signature's argument types: numbers, booleans, a handle as its number, `v3` as `{ x, y, z }`. |
 | `T.logged(text)` / `T.log_count(text)` | Whether / how often the scripts' `vise.log` lines contained `text` (plain text). |
 | `T.wait(ms)` | Lets game time pass. |
-| `T.equal(a, b)`, `T.near(a, b, tolerance?)`, `T.truthy(v)`, `T.fail(message)` | Checks. A failed check stops that test and names the line. |
+| `T.equal(a, b)`, `T.near(a, b, tolerance?)`, `T.truthy(v)`, `T.fail(message)` | Checks. A failed check stops that test and names the line. `T.equal` compares tables by what they hold (nested tables and cycles included) and shows them in the failure; `T.near` fails on NaN. |
 | `T.handle(n)` | A handle as natives return it, to compare with one a script stored. |
 
 What to know:

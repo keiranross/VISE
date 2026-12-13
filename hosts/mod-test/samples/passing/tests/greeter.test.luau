@@ -26,3 +26,12 @@ T.test("reports where the player is once a second", function()
     T.logged("player at 1.5 -2.0 30.0 (greeted 1)")
     T.equal(T.handle(7), vise.native.call("PLAYER::PLAYER_PED_ID", "->h"))
 end)
+
+T.test("compares tables by what they hold", function()
+    local cycle = { 1 }
+    cycle.self = cycle
+    local same = { 1 }
+    same.self = same
+    T.equal({ 1, 2, { x = 3, tags = { "a" } } }, { 1, 2, { x = 3, tags = { "a" } } })
+    T.equal(cycle, same)
+end)

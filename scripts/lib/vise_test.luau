@@ -54,16 +54,71 @@ vise.events.on("vise_test:reply", function(payload: any)
     reply = payload
 end)
 
-local function describe(v: any): string
+local MAX_SHOWN = 8 -- entries shown per table in a failure message
+
+local function describe(v: any, depth: number?): string
     if type(v) == "string" then
         return string.format("%q", v)
     elseif type(v) == "table" then
         local x, y, z = v.x or v[1], v.y or v[2], v.z or v[3]
-        if type(x) == "number" and type(y) == "number" and type(z) == "number" then
+        if type(x) == "number" and type(y) == "number" and type(z) == "number" and next(v, next(v, next(v, next(v)))) == nil then
             return string.format("(%g, %g, %g)", x, y, z)
         end
+        local level = (depth or 0) + 1
+        if level > 3 then
+            return "{...}"
+        end
+        local parts, n = {}, #v
+        for i = 1, math.min(n, MAX_SHOWN) do
+            table.insert(parts, describe(v[i], level))
+        end
+        local keys = {}
+        for k in v do
+            if not (type(k) == "number" and k >= 1 and k <= n and k % 1 == 0) then
+                table.insert(keys, k)
+            end
+        end
+        table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+        for _, k in keys do
+            if #parts >= MAX_SHOWN then
+                break
+            end
+            local name = if type(k) == "string" and string.match(k, "^[%a_][%w_]*$") then k else "[" .. describe(k, level) .. "]"
+            table.insert(parts, name .. " = " .. describe(v[k], level))
+        end
+        if n + #keys > MAX_SHOWN then
+            table.insert(parts, "...")
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
     end
     return tostring(v)
+end
+
+-- Tables are the same when they hold the same keys with the same values (cycles included).
+local function same(a: any, b: any, seen: { [any]: { [any]: boolean } }): boolean
+    if a == b then
+        return true
+    end
+    if type(a) ~= "table" or type(b) ~= "table" then
+        return false
+    end
+    local pairs_seen = seen[a]
+    if pairs_seen ~= nil and pairs_seen[b] then
+        return true -- already being compared further up
+    end
+    seen[a] = pairs_seen or {}
+    seen[a][b] = true
+    for k, v in a do
+        if not same(v, b[k], seen) then
+            return false
+        end
+    end
+    for k in b do
+        if a[k] == nil then
+            return false
+        end
+    end
+    return true
 end
 
 local function values(...: any): { any }
@@ -138,7 +193,7 @@ function T.wait(ms: number)
 end
 
 function T.equal(actual: any, expected: any, message: string?)
-    if actual ~= expected then
+    if not same(actual, expected, {}) then
         error(string.format("%sexpected %s, got %s", if message then message .. ": " else "",
             describe(expected), describe(actual)), 2)
     end
