@@ -154,7 +154,7 @@ page:add_toggle("radar_enabled", "Speed Trap Radar", "Toggle live speed trap HUD
     radar_on = enabled
 end)
 page:add_action("clear_records", "Clear Top Speeds", "Reset saved speed trap records", function()
-    vise.log.info("Top speed records cleared")
+    vise.log("Top speed records cleared")
 end)
 
 bridge:sync(true) -- calls vise.menu.sync(...)

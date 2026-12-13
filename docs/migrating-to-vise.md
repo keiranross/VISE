@@ -29,7 +29,7 @@ If you are ready to drop the `ViceHook.dll` import but want familiar helpers (`E
 | Capability | ViceHook (`<vicehook/main.h>`) | ScriptHook-VI (`<shvi/shvi.hpp>`) | VISE C++20 ABI 1.4 (`<vise.hpp>`, `<vise_game.hpp>`) | VISE Luau (`scripts/*.luau`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Entry / Unload** | `DllMain(ATTACH / DETACH)` | `shvi_plugin_load(api)` / `shvi_plugin_unload()` | `vise_plugin_init(host, info)` / `vise_plugin_shutdown(host)` | Top-level chunk (auto-cleaned on reload) |
-| **Cooperative Fibers** | `scriptRegister(mod, fn)` + `WAIT(ms)` | `api->script_register(mod, fn, u)` + `shvi::wait(ms)` | `host.register_script(fn, u)` + `host.script_wait(ms)` | `vise.timers.after(ms, fn)` / `vise.timers.every(ms, fn)` |
+| **Cooperative Fibers** | `scriptRegister(mod, fn)` + `WAIT(ms)` | `api->script_register(mod, fn, u)` + `shvi::wait(ms)` | `host.register_script(fn, u)` + `host.script_wait(ms)` | `vise.timer.after(ms, fn)` / `vise.timer.every(ms, fn)` |
 | **Per-Frame Tick** | `for (;;) { ...; WAIT(0); }` | `api->tick_register(mod, fn, u)` | `host.register_tick(fn, u)` | `vise.on_tick(function(dt) ... end)` |
 | **Keyboard & Pad** | `keyboardHandlerRegister(fn)`, `getPadState(&pad)` | `api->keyboard_register(fn, u)`, `shvi::input_block(flags)` | `host.register_key(fn, u)` (`vise_key_fn` + modifier flags) | `vise.input.is_down("F6")`, `just_pressed("F6")`, `pad_is_down(...)` |
 | **2D HUD / Overlay** | `drawRect(...)`, `drawText(...)`, `showNotification(...)` | `UI_DRAW_RECT`, `UI_DRAW_TEXT`, `shvi::notify(...)` | `host.register_hud(fn, u)` (`vise_draw_api_v1`), `host.register_ui(...)` | `vise.ui.on_hud(...)` (`draw_rect`, `draw_text`), `vise.ui.on_menu(...)` |

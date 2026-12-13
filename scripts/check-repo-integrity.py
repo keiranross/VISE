@@ -990,6 +990,115 @@ def check_docs_internal_links(
     return CheckResult(check_name, passed, summary, stats, diags)
 
 
+DOC_API_CALL_RE = re.compile(r"(?<![\w./\\-])vise(?:\.[A-Za-z_][A-Za-z0-9_]*)+(?=\s*\()")
+LUAU_TYPE_BLOCK_RE = re.compile(r"^type (\w+) = \{\s*$")
+LUAU_FIELD_RE = re.compile(r"^\s+(\w+)\s*:\s*(.*)$")
+
+
+def _declared_vise_names(decl_text: str) -> tuple[set[str], set[str]]:
+    """Names under `vise` in vise.d.luau, and the prefixes typed as inline tables."""
+    types: dict[str, dict[str, str]] = {}
+    lines = decl_text.splitlines()
+    i = 0
+    while i < len(lines):
+        block = LUAU_TYPE_BLOCK_RE.match(lines[i])
+        i += 1
+        if not block:
+            continue
+        fields: dict[str, str] = {}
+        depth = 1
+        while i < len(lines) and depth > 0:
+            line = lines[i]
+            if depth == 1:
+                field = LUAU_FIELD_RE.match(line)
+                if field:
+                    fields[field.group(1)] = field.group(2).strip()
+            depth += line.count("{") - line.count("}")
+            i += 1
+        types[block.group(1)] = fields
+
+    names: set[str] = set()
+    open_prefixes: set[str] = set()
+
+    def walk(prefix: str, type_name: str, seen: frozenset[str]) -> None:
+        if type_name in seen or type_name not in types:
+            return
+        for field, field_type in types[type_name].items():
+            full = f"{prefix}.{field}"
+            names.add(full)
+            head = re.match(r"\w+", field_type)
+            if field_type.startswith("{"):
+                open_prefixes.add(full)
+            elif head and head.group(0) in types:
+                walk(full, head.group(0), seen | {type_name})
+
+    walk("vise", "ViseApi", frozenset())
+    return names, open_prefixes
+
+
+def check_docs_api_names(
+    docs_dir: pathlib.Path,
+    decl_path: pathlib.Path,
+    *,
+    repo_root: Optional[pathlib.Path] = None,
+) -> CheckResult:
+    """Verify every `vise.x.y(...)` call written in docs/**/*.md is declared in vise.d.luau.
+
+    A copied example that calls a name VISE does not have (`vise.log.info`, `vise.timers.after`)
+    fails at run time, so docs may only call functions the Luau declarations list.
+    """
+    check_name = "docs-api-names"
+    rel_decl = _rel_path(decl_path, repo_root)
+    try:
+        decl_text = decl_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        diag = Diagnostic(check_name, "error", rel_decl, f"Failed to read Luau declarations: {exc}")
+        return CheckResult(check_name, False, diag.message, {}, [diag])
+    names, open_prefixes = _declared_vise_names(decl_text)
+    if not names:
+        diag = Diagnostic(check_name, "error", rel_decl, "No `vise` fields found (expected `type ViseApi = {`)")
+        return CheckResult(check_name, False, diag.message, {}, [diag])
+
+    diags: list[Diagnostic] = []
+    calls_checked = 0
+    md_files = sorted(docs_dir.rglob("*.md")) if docs_dir.is_dir() else []
+    for md_path in md_files:
+        rel = _rel_path(md_path, repo_root)
+        try:
+            text = md_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            diags.append(Diagnostic(check_name, "error", rel, f"Failed to read file: {exc}"))
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for match in DOC_API_CALL_RE.finditer(line):
+                called = match.group(0)
+                calls_checked += 1
+                if called in names or any(called.startswith(p + ".") for p in open_prefixes):
+                    continue
+                diags.append(
+                    Diagnostic(
+                        check_name,
+                        "error",
+                        rel,
+                        f"Line {lineno}: {called}(...) is not declared in {rel_decl}",
+                    )
+                )
+
+    passed = not diags
+    stats: dict[str, object] = {
+        "files_checked": len(md_files),
+        "calls_checked": calls_checked,
+        "declared_names": len(names),
+        "unknown_calls": len(diags),
+    }
+    summary = (
+        f"{calls_checked} vise.* calls in docs match {rel_decl}"
+        if passed
+        else f"Docs call {len(diags)} vise.* name(s) that {rel_decl} does not declare"
+    )
+    return CheckResult(check_name, passed, summary, stats, diags)
+
+
 def check_vscode_and_profile_schemas(
     repo_root: pathlib.Path,
 ) -> CheckResult:
@@ -1305,6 +1414,11 @@ def run_all_checks(repo_root: pathlib.Path) -> tuple[bool, list[CheckResult]]:
         ),
         check_docs_internal_links(
             repo_root / "docs",
+            repo_root=repo_root,
+        ),
+        check_docs_api_names(
+            repo_root / "docs",
+            repo_root / "sdk" / "luau" / "vise.d.luau",
             repo_root=repo_root,
         ),
         check_vscode_and_profile_schemas(

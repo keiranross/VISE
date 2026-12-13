@@ -110,7 +110,6 @@ vise.gameui.settings.section_add(name) -> id | false, reason
 vise.gameui.settings.section_remove(id) -> true | false, reason
 vise.gameui.settings.row_add(section_id, label, kind?, value?, on_change?) -> id | false, reason
 vise.gameui.settings.row_remove(id) -> true | false, reason
-vise.gameui.settings_row_poll(id) -> value, changed
 
 vise.gameui.radio.station_add(label, picture?) -> id | false, reason
 vise.gameui.radio.station_remove(id) -> true | false, reason

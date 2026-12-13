@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Docs called Luau functions VISE does not have:** the quickstart menu example used `vise.log.info(...)` (`vise.log` is a function, so the action raised an error), the migration table used `vise.timers.after/every` (it is `vise.timer`), and the game UI reference listed `vise.gameui.settings_row_poll`, which scripts cannot call (rows report changes through `on_change`). `check-repo-integrity.py` has a new `docs-api-names` check: every `vise.x.y(...)` call in `docs/**/*.md` must be declared in `sdk/luau/vise.d.luau`.
+
 ---
 
 ## [0.5.0] - 2026-12-13

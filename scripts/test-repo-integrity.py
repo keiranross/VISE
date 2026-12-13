@@ -65,6 +65,10 @@ def _write_valid_fixture_repo(root: pathlib.Path) -> None:
     (root / "plugins" / "luau" / "src").mkdir(parents=True, exist_ok=True)
     (root / "scripts" / "examples").mkdir(parents=True, exist_ok=True)
     (root / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
+    (root / "sdk" / "luau").mkdir(parents=True, exist_ok=True)
+    (root / "sdk" / "luau" / "vise.d.luau").write_text(
+        "type ViseApi = {\n    log: (message: string) -> (),\n}\ndeclare vise: ViseApi\n", encoding="utf-8"
+    )
 
     (root / "profiles" / "natives.1.0.2.1.json").write_text(
         json.dumps(
@@ -572,6 +576,57 @@ class DocsInternalLinksTests(unittest.TestCase):
             self.assertIn("escapes repository root", msgs)
 
 
+class DocsApiNamesTests(unittest.TestCase):
+    DECL = (
+        "type ViseTimerApi = {\n"
+        "    after: (delay_ms: number, fn: () -> ()) -> number,\n"
+        "}\n"
+        "type ViseApi = {\n"
+        "    log: (message: string) -> (),\n"
+        "    timer: ViseTimerApi,\n"
+        "    perf: {\n"
+        "        now: () -> number,\n"
+        "    },\n"
+        "}\n"
+        "declare vise: ViseApi\n"
+    )
+
+    def _repo(self, tmp: str, doc: str) -> pathlib.Path:
+        root = pathlib.Path(tmp)
+        (root / "sdk" / "luau").mkdir(parents=True)
+        (root / "sdk" / "luau" / "vise.d.luau").write_text(self.DECL, encoding="utf-8")
+        (root / "docs").mkdir()
+        (root / "docs" / "a.md").write_text(doc, encoding="utf-8")
+        return root
+
+    def test_declared_calls_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._repo(
+                tmp,
+                "Call `vise.log(\"hi\")` and `vise.timer.after(10, f)`.\n"
+                "```luau\nvise.perf.now()\nvise.timer.after (5, g)\n```\n"
+                "Not calls: `vise.profile.v1`, the event `\"vise.mods.restore_all\"`, `vise.log`.\n",
+            )
+            res = checker.check_docs_api_names(root / "docs", root / "sdk" / "luau" / "vise.d.luau", repo_root=root)
+            self.assertTrue(res.passed, res.diagnostics)
+            self.assertEqual(res.stats["calls_checked"], 4)
+
+    def test_undeclared_calls_fail_with_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._repo(tmp, "ok\n```luau\nvise.log.info(\"x\")\nvise.timers.after(1, f)\n```\n")
+            res = checker.check_docs_api_names(root / "docs", root / "sdk" / "luau" / "vise.d.luau", repo_root=root)
+            self.assertFalse(res.passed)
+            msgs = "\n".join(d.message for d in res.diagnostics)
+            self.assertIn("Line 3: vise.log.info", msgs)
+            self.assertIn("Line 4: vise.timers.after", msgs)
+
+    def test_missing_declarations_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._repo(tmp, "x\n")
+            res = checker.check_docs_api_names(root / "docs", root / "sdk" / "luau" / "missing.d.luau", repo_root=root)
+            self.assertFalse(res.passed)
+
+
 class VsCodeAndProfileSchemasTests(unittest.TestCase):
     def test_valid_schemas_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -673,8 +728,8 @@ class CliAndRealRepoTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             payload = json.loads(buf.getvalue())
             self.assertTrue(payload["passed"])
-            self.assertEqual(payload["checks_total"], 10)
-            self.assertEqual(payload["checks_passed"], 10)
+            self.assertEqual(payload["checks_total"], 11)
+            self.assertEqual(payload["checks_passed"], 11)
             self.assertEqual(payload["error_count"], 0)
 
             # Introduce an oversized script and verify non-zero exit + JSON error_count.
