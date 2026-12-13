@@ -11334,6 +11334,206 @@ bool phone_call_screen_tests()
     return true;
 }
 
+// vise.hot: a script hands a copy of its state to the version that replaces it on a reload.
+bool hot_reload_tests()
+{
+    const auto has_error = [](const Logs& logs, std::string_view needle) {
+        for (const auto& line : logs.errors)
+            if (line.find(needle) != std::string::npos)
+                return true;
+        return false;
+    };
+    const auto has_info = [](const Logs& logs, std::string_view needle) {
+        for (const auto& line : logs.infos)
+            if (line == needle)
+                return true;
+        return false;
+    };
+    const std::string counter = R"(
+        local state = vise.hot.take() or { n = 0 }
+        state.n += 1
+        vise.hot.keep(function() return state end)
+        vise.log("n=" .. state.n)
+    )";
+
+    // Part 1: a counter survives each reload; a fresh load and a second take() get nil.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            assert(vise.hot.take() == nil)
+            assert(not pcall(function() vise.hot = nil end))
+            assert(not pcall(function() vise.hot.take = nil end))
+            assert(not pcall(vise.hot.keep, 5))
+            vise.hot.keep(function() return { n = 41 } end)
+            vise.log("first")
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.logs.last_info() == "first");
+        CHECK(host.queue(counter) == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "n=42");
+        CHECK(host.queue(counter + "\nassert(vise.hot.take() == nil)\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "n=43");
+        CHECK(host.queue(counter) == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "n=44");
+        CHECK(host.logs.reload_failures == 0 && host.logs.errors.empty());
+        host.plugin.stop();
+    }
+
+    // Part 2: strings with any bytes, buffers, booleans, numbers, any key type, shared tables
+    // and cycles come back as they were; the copy is a snapshot.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            local shared = { label = "shared" }
+            local state = {
+                handle = "\0\1\2\3\4\5\6\7\8\9\10\11\12\13\14\255",
+                list = { 1, 2.5, -3, "four", false },
+                nested = { deeper = { deepest = { value = 7 } } },
+                a = shared, b = shared,
+                buf = buffer.fromstring("ab\0c"),
+                [true] = "yes", [10] = "ten", [0.5] = "half",
+                ["two words"] = 2,
+            }
+            state.self = state
+            state[shared] = "table key"
+            vise.hot.keep(function() return state end)
+            vise.on_tick(function() state.list[1] = 100 end)
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.queue(R"(
+            local s = vise.hot.take()
+            assert(type(s) == "table")
+            assert(s.handle == "\0\1\2\3\4\5\6\7\8\9\10\11\12\13\14\255" and #s.handle == 16)
+            assert(s.list[1] == 100 and s.list[2] == 2.5 and s.list[3] == -3)
+            assert(s.list[4] == "four" and s.list[5] == false and #s.list == 5)
+            assert(s.nested.deeper.deepest.value == 7)
+            assert(rawequal(s.a, s.b) and s.a.label == "shared")
+            assert(rawequal(s.self, s))
+            assert(s[s.a] == "table key")
+            assert(buffer.tostring(s.buf) == "ab\0c")
+            assert(s[true] == "yes" and s[10] == "ten" and s[0.5] == "half")
+            assert(s["two words"] == 2)
+            assert(getmetatable(s) == nil)
+            vise.log("rich_ok")
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "rich_ok");
+        CHECK(host.logs.reload_failures == 0);
+        host.plugin.stop();
+    }
+
+    // Part 3: a keep function that errors, or returns something that cannot be copied, is
+    // logged with where it was; the new version still loads, with nil.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue("vise.hot.keep(function() error(\"cannot save\") end)\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.queue(R"(
+            assert(vise.hot.take() == nil)
+            vise.hot.keep(function() return { ok = 1, inner = { on_hit = function() end } } end)
+            vise.log("second")
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "second");
+        CHECK(has_error(host.logs, "Luau hot state not kept"));
+        CHECK(has_error(host.logs, "cannot save"));
+        CHECK(host.queue("assert(vise.hot.take() == nil)\nvise.log(\"third\")\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "third");
+        CHECK(has_error(host.logs, "cannot keep a function (at state.inner.on_hit)"));
+        CHECK(host.logs.reload_failures == 0);
+        host.plugin.stop();
+    }
+
+    // Part 4: an edit that fails to load leaves the running version and its state alone; the
+    // next good edit still gets the state. take() outside init is nil; keep(nil) clears.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(counter) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.logs.last_info() == "n=1");
+        CHECK(host.queue("local broken = (\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 1);
+        CHECK(host.queue(counter + R"(
+            vise.on_tick(function()
+                assert(vise.hot.take() == nil)
+                vise.log("tick_take_nil")
+                vise.wait(60000)
+            end)
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(has_info(host.logs, "n=2"));
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "tick_take_nil");
+        CHECK(host.queue("vise.hot.keep(function() return 5 end)\nvise.hot.keep(nil)\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.queue("assert(vise.hot.take() == nil)\nvise.log(\"cleared\")\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "cleared");
+        CHECK(host.logs.reload_failures == 1 && host.logs.tick_failures == 0);
+        host.plugin.stop();
+    }
+
+    // Part 5: the keep function cannot call natives, and state over the size limit is refused.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            vise.hot.keep(function()
+                local ok = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->i32")
+                return { native_ok = ok, big = string.rep("x", 4 * 1024 * 1024 + 1) }
+            end)
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(host.queue("assert(vise.hot.take() == nil)\nvise.log(\"big_refused\")\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "big_refused");
+        CHECK(has_error(host.logs, "kept state is over 4 MiB (at state.big)"));
+        CHECK(host.queue(R"(
+            vise.hot.keep(function()
+                local ok = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->i32")
+                return ok
+            end)
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.queue("assert(vise.hot.take() == false)\nvise.log(\"no_natives\")\n") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "no_natives");
+        host.plugin.stop();
+    }
+
+    // Part 6: saving a watched script keeps its state (the real hot-reload path).
+    {
+        TempDir dir("hot-reload-watch");
+        CHECK(!dir.path.empty());
+        CHECK(dir.write("counter.luau", counter + "-- v1\n"));
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        auto poll = [&] { return host.core.dispatch(0.25) == VISE_OK; };
+        CHECK(poll() && poll());
+        CHECK(host.logs.last_info() == "n=1");
+        CHECK(dir.write("counter.luau", counter + "-- v2\n"));
+        CHECK(poll() && poll());
+        CHECK(host.logs.last_info() == "n=2");
+        CHECK(dir.write("counter.luau", counter + "-- v3\n"));
+        CHECK(poll() && poll());
+        CHECK(host.logs.last_info() == "n=3");
+        CHECK(host.logs.reload_failures == 0);
+        host.plugin.stop();
+    }
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -11405,6 +11605,8 @@ int main(int argc, char** argv)
         return game_ui_map_tests() ? 0 : 1;
     if (scenario == "modder_dx")
         return modder_dx_tests() ? 0 : 1;
+    if (scenario == "hot_reload")
+        return hot_reload_tests() ? 0 : 1;
     std::fputs(
         "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, or game_ui_map\n",
         stderr);

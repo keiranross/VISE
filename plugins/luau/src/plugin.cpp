@@ -5,6 +5,7 @@
 
 #include "directory_watch.hpp"
 #include "guarded_read.hpp"
+#include "hot_state.hpp"
 #include "input_keys.hpp"
 #include "input_pad.hpp"
 #include "luau_config.hpp"
@@ -1081,6 +1082,14 @@ public:
     void activate();
     void tick(double dt);
     void unload(UnloadReason reason);
+    // On a reload: calls this version's vise.hot.keep function and copies what it returns.
+    // Null when it has none, or the copy failed (which is logged).
+    std::unique_ptr<vise::luau::HotState> capture_hot_state();
+    // What vise.hot.take() returns while the next version initializes.
+    void set_hot_state(std::unique_ptr<vise::luau::HotState> state) noexcept
+    {
+        hot_incoming_ = std::move(state);
+    }
     void release_owned_canvases() noexcept;
     void release_gameui_entries() noexcept;
     void release_spawn_entries() noexcept;
@@ -1199,6 +1208,9 @@ private:
     static int log(lua_State*);
     static int register_tick(lua_State*);
     static int register_unload(lua_State*);
+    static int hot_keep(lua_State*);
+    static int hot_take(lua_State*);
+    static int call_hot_keep_trampoline(lua_State*);
     static int wait(lua_State*);
     static int joaat(lua_State*);
     static int joaat_lit(lua_State*);
@@ -1402,6 +1414,8 @@ private:
     std::size_t hud_handler_count_ = 0;
     std::array<int, handler_limit> unload_handlers_{};
     std::size_t unload_handler_count_ = 0;
+    int hot_keep_fn_ = LUA_NOREF;
+    std::unique_ptr<vise::luau::HotState> hot_incoming_;
     bool unloading_ = false;
     bool storage_frozen_ = false;
     Handler* current_ = nullptr;
@@ -1715,6 +1729,14 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "now_ms");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "perf");
+
+    lua_createtable(vm, 0, 2);
+    lua_pushcfunction(vm, hot_keep, "vise.hot.keep");
+    lua_setfield(vm, -2, "keep");
+    lua_pushcfunction(vm, hot_take, "vise.hot.take");
+    lua_setfield(vm, -2, "take");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "hot");
 
     lua_createtable(vm, 0, 5);
     lua_pushcfunction(vm, native_available, "vise.native.available");
@@ -3705,6 +3727,77 @@ void Script::tick_timers(double elapsed_ms)
     compact_timers();
 }
 
+int Script::hot_keep(lua_State* vm)
+{
+    auto& self = script(vm);
+    const bool clear = lua_isnoneornil(vm, 1);
+    if (!clear)
+        luaL_checktype(vm, 1, LUA_TFUNCTION);
+    if (self.hot_keep_fn_ != LUA_NOREF)
+        lua_unref(vm, std::exchange(self.hot_keep_fn_, LUA_NOREF));
+    if (!clear)
+        self.hot_keep_fn_ = lua_ref(vm, 1);
+    return 0;
+}
+
+int Script::hot_take(lua_State* vm)
+{
+    auto& self = script(vm);
+    // Only the version being loaded has incoming state, and only until it is taken.
+    const auto state = std::move(self.hot_incoming_);
+    if (!state || !self.loading_)
+        lua_pushnil(vm);
+    else
+        state->push(vm);
+    return 1;
+}
+
+struct HotKeepContext {
+    int fn_ref = LUA_NOREF;
+    vise::luau::HotState* state = nullptr;
+    std::string error;
+};
+
+int Script::call_hot_keep_trampoline(lua_State* vm)
+{
+    auto& ctx = *static_cast<HotKeepContext*>(lua_touserdata(vm, 1));
+    lua_getref(vm, ctx.fn_ref);
+    lua_call(vm, 0, 1);
+    ctx.state->capture(vm, -1, ctx.error);
+    return 0;
+}
+
+std::unique_ptr<vise::luau::HotState> Script::capture_hot_state()
+{
+    if (!vm_ || loading_ || unloading_ || hot_keep_fn_ == LUA_NOREF)
+        return nullptr;
+    auto* vm = vm_.get();
+    const int saved_top = lua_gettop(vm);
+    const bool prev_in_tick_event = in_tick_event_;
+    const unsigned prev_interrupts = interrupts_;
+    const bool prev_alloc_denied = allocation_denied_;
+    reset_execution();
+    // The keep function only reads state: no natives, as in UI callbacks.
+    in_tick_event_ = false;
+
+    auto state = std::make_unique<vise::luau::HotState>();
+    HotKeepContext ctx{hot_keep_fn_, state.get(), {}};
+    const int status = lua_cpcall(vm, call_hot_keep_trampoline, &ctx);
+    if (status != LUA_OK) {
+        report(vm, "Luau hot state not kept");
+        state.reset();
+    } else if (!ctx.error.empty()) {
+        host_.log(VISE_LOG_ERROR, "Luau hot state not kept");
+        host_.log(VISE_LOG_ERROR, ctx.error);
+        state.reset();
+    }
+    in_tick_event_ = prev_in_tick_event;
+    lua_settop(vm, saved_top);
+    interrupts_ = prev_interrupts;
+    allocation_denied_ = prev_alloc_denied;
+    return state;
+}
+
 int Script::call_unload_trampoline(lua_State* vm)
 {
     const auto& ctx = *static_cast<const UnloadCallContext*>(lua_touserdata(vm, 1));
@@ -4118,7 +4211,12 @@ struct Runtime {
         auto candidate = std::make_unique<Script>(
             host, this, menus, &ui_bridge, &event_bus, shared_storage, std::move(owned_storage_path),
             storage_path_rejected, limits.max_storage_bytes, directory.has_value());
-        if (!candidate->load(source, chunk)) {
+        // Ask the running version for its state first: the candidate's top level may take it.
+        if (script)
+            candidate->set_hot_state(script->capture_hot_state());
+        const bool loaded = candidate->load(source, chunk);
+        candidate->set_hot_state(nullptr);
+        if (!loaded) {
             if (rejected_modules)
                 *rejected_modules = std::move(candidate->dependencies);
             candidate->discard_gameui_map_styles(script.get());

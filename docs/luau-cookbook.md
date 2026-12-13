@@ -548,6 +548,41 @@ end)
 - A script still hears `vise.events` while its own handlers run. Once they are done it hears nothing more, so another script's cleanup cannot wake it up again.
 - On `"reload"` the new version has already initialized and owns the storage file, so `vise.storage.set` / `remove` / `clear` return `false` inside the handler. Write values to `vise.storage` as they change if the next version should read them.
 
+### Keeping State Across a Reload (`vise.hot`)
+
+Saving a script starts the new version from scratch: counters reset, menus close, and the list of what it spawned is gone. `vise.hot` hands a copy of the old version's state to the new one, so an edit picks up where the game was:
+
+```luau
+local state = vise.hot.take() or {
+    score = 0,
+    spawned = {} :: { ViseHandle },
+}
+vise.hot.keep(function()
+    return state
+end)
+```
+
+On the first load `take()` returns `nil` and the script starts fresh. When an edit is saved, VISE calls the running version's `keep` function **before** the new version's top level runs, copies what it returns, and the new version's `take()` gets that copy.
+
+- What is copied: `nil`, booleans, numbers, strings (any bytes, so entity handles too), buffers, and tables of them with any of those as keys. Tables shared between fields stay shared and cycles stay cycles. Metatables are not copied. Functions, threads and userdata are refused.
+- The whole copy is at most 4 MiB, 262,144 values and 64 tables deep. Anything else is logged as `Luau hot state not kept` with the reason and where it was (`cannot keep a function (at state.ui.on_click)`), and the new version starts with `nil`.
+- `keep` runs once for every edit, including edits that then fail to load, so keep it free of side effects. Natives are unavailable inside it.
+- `take()` works only during top-level init and returns the state once. `vise.hot.keep(nil)` stops handing state over.
+- The old version's `vise.on_unload` handlers still run after the new version has loaded. Skip cleanup there for what the new version took over:
+
+```luau
+vise.on_unload(function(reason: string)
+    if reason == "reload" then
+        return -- the next version owns state.spawned now
+    end
+    for _, entity in state.spawned do
+        pcall(vise.native.call, "ENTITY::DELETE_ENTITY", "h->", entity)
+    end
+end)
+```
+
+`vise.hot` only lives in memory: nothing is kept across a game restart. Use `vise.storage` for that.
+
 ---
 
 ## Images on the Overlay
