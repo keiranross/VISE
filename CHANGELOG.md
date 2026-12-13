@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Docs called Luau functions VISE does not have:** the quickstart menu example used `vise.log.info(...)` (`vise.log` is a function, so the action raised an error), the migration table used `vise.timers.after/every` (it is `vise.timer`), and the game UI reference listed `vise.gameui.settings_row_poll`, which scripts cannot call (rows report changes through `on_change`). `check-repo-integrity.py` has a new `docs-api-names` check: every `vise.x.y(...)` call in `docs/**/*.md` must be declared in `sdk/luau/vise.d.luau`.
+- **`spawn_randomizer.luau` never toggled:** its tick handler called `vise.input.was_pressed`, which does not exist, so the handler stopped on its first tick with `attempt to call a nil value` and F9 did nothing. It now calls `vise.input.just_pressed`.
+
+### Changed
+- **The Luau validator reports `vise.*` names VISE does not have** (rule `unknown-vise-api`, an error): `vise.input.was_pressed`, `vise.timers.after`, `vise.log.info` and the like are checked against `sdk/luau/vise.d.luau` (shipped next to the validator in the runner bundle; skipped when it is missing), with a suggestion. `vise.gameui` keeps its own checks. The validator's own tests used `vise.ui.on_render`, which does not exist either; they now use `vise.ui.on_hud`.
 
 ---
 

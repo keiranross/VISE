@@ -1348,9 +1348,9 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             vise.menu.sync("{}")
             local _cmd = vise.menu.poll_cmd()
         end
-        vise.ui.on_render(render_overlay)
+        vise.ui.on_hud(render_overlay)
 
-        vise.ui.on_render(function()
+        vise.ui.on_hud(function()
             vise.menu.sync("{}")
             pcall(vise.menu.poll_cmd)
         end)
@@ -1367,11 +1367,11 @@ class ValidateLuauScriptsTests(unittest.TestCase):
         self.assertEqual([d.rule for d in diags], ["menu-in-ui-callback"] * 6)
         self.assertTrue(all(d.severity == "error" for d in diags))
         self.assertIn("vise.menu.sync", diags[0].message)
-        self.assertIn("vise.ui.on_render", diags[0].message)
+        self.assertIn("vise.ui.on_hud", diags[0].message)
         self.assertIn("vise.menu.poll_cmd", diags[1].message)
 
         good_src = """
-        vise.ui.on_render(function()
+        vise.ui.on_hud(function()
             vise.ui.text("Do not call vise.menu.sync or vise.menu.poll_cmd here")
         end)
         vise.on_tick(function()
@@ -1543,6 +1543,53 @@ class ValidateLuauScriptsTests(unittest.TestCase):
             ],
         )
 
+    def test_unknown_vise_api_members_are_errors(self) -> None:
+        bad_src = """
+        vise.on_tick(function()
+            if vise.input.was_pressed("F9") then
+                vise.log.info("toggled")
+            end
+            vise.timers.after(100, function() end)
+            vise.inputs.is_down("A")
+        end)
+        """
+        diags, _, _ = self._validate(bad_src)
+        unknown = [d for d in diags if d.rule == "unknown-vise-api"]
+        self.assertEqual([d.line for d in unknown], [3, 4, 6, 7], [d.message for d in diags])
+        self.assertTrue(all(d.severity == "error" for d in unknown))
+        self.assertIn("`vise.input` has no member `was_pressed`", unknown[0].message)
+        self.assertIn("`vise.log` is a function", unknown[1].message)
+        self.assertIn("Did you mean `vise.timer`?", unknown[2].message)
+
+    def test_known_vise_api_members_and_non_code_pass(self) -> None:
+        good_src = """
+        -- vise.input.was_pressed("F9") in a comment is fine
+        local note = "vise.log.info is not real"
+        local t = { vise = { anything = 1 } }
+        vise.on_tick(function(dt)
+            if vise.input.just_pressed("F9") and t.vise.anything == 1 then
+                vise.log(note)
+                vise.timer.after(100, function() end)
+            end
+            local w, h = vise.ui.viewport_size()
+            vise.storage.set("k", w + h + dt)
+        end)
+        """
+        diags, _, _ = self._validate(good_src)
+        self.assertEqual([d for d in diags if d.rule == "unknown-vise-api"], [])
+
+    def test_vise_api_surface_comes_from_the_luau_declarations(self) -> None:
+        api = validator.load_vise_api(REPO_ROOT / "sdk" / "luau" / "vise.d.luau")
+        self.assertIsNotNone(api)
+        assert api is not None
+        self.assertIn("log", api.top)
+        self.assertIn("just_pressed", api.members["input"])
+        self.assertIn("draw_rect", api.members["ui"])
+        # Parameter names of multi-line function types are not members.
+        self.assertNotIn("x", api.members["ui"])
+        self.assertNotIn("log", api.members)
+        self.assertIsNone(validator.load_vise_api(REPO_ROOT / "sdk" / "luau" / "missing.d.luau"))
+
     def test_gameui_api_typo_and_unknown_members(self) -> None:
         bad_src = """
         vise.on_tick(function()
@@ -1670,7 +1717,7 @@ class ValidateLuauScriptsTests(unittest.TestCase):
                 pcall(vise.gameui.phone.app_add, "id", "Label")
             end
         end)
-        vise.ui.on_render(function()
+        vise.ui.on_hud(function()
             vise.gameui.radio.station_add("VISE")
         end)
         """

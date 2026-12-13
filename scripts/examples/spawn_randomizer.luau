@@ -116,7 +116,7 @@ else
 end
 
 vise.on_tick(function(_dt)
-    if vise.input.was_pressed(CONFIG.toggle_key) then
+    if vise.input.just_pressed(CONFIG.toggle_key) then
         toggle()
     end
     WAIT(0)

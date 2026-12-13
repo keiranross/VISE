@@ -32,6 +32,9 @@ from typing import Iterable, Optional
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_NATIVES_PATH = REPO_ROOT / "profiles" / "natives.1.0.2.1.json"
+# The Luau declarations ship next to this script in the repo (sdk/luau) and in the runner
+# bundle (tools/ and sdk/luau/ side by side); without them the vise.* name check is skipped.
+DEFAULT_VISE_DEFS_PATH = REPO_ROOT / "sdk" / "luau" / "vise.d.luau"
 DEFAULT_PATCHES_PATH = REPO_ROOT / "docs" / "ragetools-pr-patches.json"
 if pathlib.Path(__file__).parent.name == "tools":
     DEFAULT_PATCHES_PATH = REPO_ROOT / "tools" / "ragetools-pr-patches.json"
@@ -3346,6 +3349,120 @@ def check_asset_api_calls(
                         )
                     )
 
+# ---------------------------------------------------------------------------
+# vise.* API surface (Pass 13), read from sdk/luau/vise.d.luau
+# ---------------------------------------------------------------------------
+
+LUAU_DEFS_TYPE_RE = re.compile(r"^type (\w+) = \{\s*$")
+LUAU_DEFS_FIELD_RE = re.compile(r"^\s+(\w+)\s*:\s*(.*)$")
+# `vise.a` or `vise.a.b`, not `t.vise.a` (a field of some other table).
+VISE_MEMBER_RE = re.compile(
+    r"(?<![\w.:])vise\.(?P<first>[A-Za-z_][A-Za-z0-9_]*)(?:\.(?P<second>[A-Za-z_][A-Za-z0-9_]*))?"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class ViseApi:
+    top: frozenset[str]  # every field of `vise`
+    members: dict[str, frozenset[str]]  # the fields of each `vise.<namespace>` table
+
+
+_VISE_API_CACHE: dict[pathlib.Path, Optional[ViseApi]] = {}
+
+
+def load_vise_api(defs_path: pathlib.Path) -> Optional[ViseApi]:
+    """Read the `vise` table's fields from vise.d.luau; None when the file is missing or unreadable."""
+    key = defs_path.resolve()
+    if key in _VISE_API_CACHE:
+        return _VISE_API_CACHE[key]
+    api: Optional[ViseApi] = None
+    try:
+        lines = key.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    types: dict[str, dict[str, str]] = {}
+    i = 0
+    while i < len(lines):
+        block = LUAU_DEFS_TYPE_RE.match(lines[i])
+        i += 1
+        if not block:
+            continue
+        fields: dict[str, str] = {}
+        braces = 1
+        parens = 0
+        while i < len(lines) and braces > 0:
+            line = lines[i]
+            # A field sits at the block's own level: not inside a nested table or the
+            # parameter list of a function type that spans lines.
+            if braces == 1 and parens == 0:
+                field = LUAU_DEFS_FIELD_RE.match(line)
+                if field:
+                    fields[field.group(1)] = field.group(2).strip()
+            braces += line.count("{") - line.count("}")
+            parens += line.count("(") - line.count(")")
+            i += 1
+        types[block.group(1)] = fields
+    root_fields = types.get("ViseApi")
+    if root_fields:
+        members: dict[str, frozenset[str]] = {}
+        for name, type_text in root_fields.items():
+            head = re.match(r"\w+", type_text)
+            if head and head.group(0) in types:
+                members[name] = frozenset(types[head.group(0)])
+        api = ViseApi(top=frozenset(root_fields), members=members)
+    _VISE_API_CACHE[key] = api
+    return api
+
+
+def check_vise_api_members(
+    file_label: str,
+    code: str,
+    masked_code: str,
+    directives: dict[int, set[str]],
+    diagnostics: list[Diagnostic],
+    api: Optional[ViseApi],
+) -> None:
+    """Report `vise.<name>` / `vise.<namespace>.<name>` that VISE does not have.
+
+    Such a call fails only when it runs (`attempt to call a nil value`), which can be
+    a key press or a mission step away. `vise.gameui` has its own checks (Pass 10).
+    """
+    if api is None:
+        return
+    for m in VISE_MEMBER_RE.finditer(masked_code):
+        first = m.group("first")
+        second = m.group("second")
+        if first in ("gameui", "game_ui"):  # Pass 10 checks these (and the game_ui typo)
+            continue
+        line, col = offset_to_line_col(code, m.start())
+        if "ignore" in directives.get(line, set()):
+            continue
+        message: Optional[str] = None
+        if first not in api.top:
+            matches = difflib.get_close_matches(first, sorted(api.top), n=1, cutoff=0.6)
+            hint = f" Did you mean `vise.{matches[0]}`?" if matches else ""
+            message = f"`vise` has no member `{first}`.{hint}"
+        elif second is not None and first in api.members:
+            if second not in api.members[first]:
+                matches = difflib.get_close_matches(second, sorted(api.members[first]), n=1, cutoff=0.6)
+                hint = f" Did you mean `vise.{first}.{matches[0]}`?" if matches else ""
+                message = f"`vise.{first}` has no member `{second}`.{hint}"
+        elif second is not None:
+            message = f"`vise.{first}` is a function, not a table: `vise.{first}.{second}` does not exist."
+        if message is None:
+            continue
+        diagnostics.append(
+            Diagnostic(
+                file=file_label,
+                line=line,
+                column=col,
+                severity="error",
+                rule="unknown-vise-api",
+                message=message,
+            )
+        )
+
+
 def validate_source(
     source: str,
     file_label: str,
@@ -3354,6 +3471,7 @@ def validate_source(
     source_bytes: Optional[int] = None,
     source_path: Optional[pathlib.Path] = None,
     max_source_bytes: int = MAX_WATCHER_SOURCE_BYTES,
+    vise_defs_path: pathlib.Path = DEFAULT_VISE_DEFS_PATH,
 ) -> tuple[list[Diagnostic], int, int]:
     """Validate Luau source text and return (diagnostics, hashes_checked, names_checked)."""
     code, directives = strip_luau_comments(source)
@@ -3710,6 +3828,11 @@ def validate_source(
 
     # Pass 12: Font, image, and audio asset path / parameter validation.
     check_asset_api_calls(file_label, code, masked_code, directives, diagnostics)
+
+    # Pass 13: vise.* names must exist (sdk/luau/vise.d.luau).
+    check_vise_api_members(
+        file_label, code, masked_code, directives, diagnostics, load_vise_api(vise_defs_path)
+    )
 
     diagnostics.sort(key=lambda d: (d.line, d.column, d.severity, d.rule))
     return diagnostics, hashes_checked, names_checked

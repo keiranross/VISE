@@ -68,7 +68,7 @@ python scripts/validate-luau-scripts.py ./my-luau-mod --strict
 python scripts/vise-manage.py lookup SET_PLAYER_WANTED_LEVEL
 ```
 
-The validator catches unknown/hallucinated 64-bit native hashes, typoed `NAMESPACE::NAME` identifiers (with suggestions), known crash/overflow ABI hazards and NOOP stubs, dead `PLAYER::SET_PLAYER_MODEL` calls, Wave 4/5 scale & misnaming traps (`SET_VEHICLE_ENGINE_HEALTH`/`DIRT_LEVEL` > `1.0`, `SET_PED_ARMOUR` timer trap, `NEW_LOAD_SCENE_STOP`, `SET_RAIN`/`SET_WIND_DIRECTION`), and degree-vs-radian conversion mistakes on `GET_ENTITY_HEADING` / `GET_GAMEPLAY_CAM_ROT`.
+The validator catches unknown/hallucinated 64-bit native hashes, typoed `NAMESPACE::NAME` identifiers (with suggestions), known crash/overflow ABI hazards and NOOP stubs, dead `PLAYER::SET_PLAYER_MODEL` calls, Wave 4/5 scale & misnaming traps (`SET_VEHICLE_ENGINE_HEALTH`/`DIRT_LEVEL` > `1.0`, `SET_PED_ARMOUR` timer trap, `NEW_LOAD_SCENE_STOP`, `SET_RAIN`/`SET_WIND_DIRECTION`), degree-vs-radian conversion mistakes on `GET_ENTITY_HEADING` / `GET_GAMEPLAY_CAM_ROT`, and `vise.*` names VISE does not have (`vise.input.was_pressed`, `vise.timers.after`, `vise.log.info`; rule `unknown-vise-api`, read from `sdk/luau/vise.d.luau`, with a suggestion). Such a call would otherwise fail only when it runs, with `attempt to call a nil value`.
 
 ### 18 Strict-Validated `.luau` Scripts (`scripts/examples/` & `scripts/lib/`)
 
