@@ -35,7 +35,7 @@ local CARDINALS: { string } = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
 local RAD_TO_DEG = 180.0 / math.pi
 
 local function clamp(v: number, lo: number, hi: number): number
-    if v < lo then
+    if v ~= v or v < lo then
         return lo
     end
     if v > hi then
@@ -103,8 +103,12 @@ function VehicleHelpers.format_speed_from_kmh(kmh: number, use_mph: boolean?, de
 end
 
 -- Formats a GTA VI radian heading into degrees + 8-point compass cardinal (e.g. "045 deg NE").
+-- A heading that is not a finite number (NaN, infinite) gives "--- deg".
 function VehicleHelpers.format_heading(heading_rad: number): string
     local deg = VehicleHelpers.rad_to_heading_deg(heading_rad)
+    if deg ~= deg then
+        return "--- deg"
+    end
     local rounded = math.floor(deg + 0.5) % 360
     return string.format("%03d deg %s", rounded, VehicleHelpers.heading_cardinal(heading_rad))
 end

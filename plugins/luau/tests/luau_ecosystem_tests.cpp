@@ -5497,7 +5497,9 @@ bool menu_bridge_and_libs_tests()
         const auto lib_src_dir = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
         std::string math_src;
         std::string bridge_src;
+        std::string vehicle_src;
         CHECK(read_file_text(lib_src_dir / "math_helpers.luau", math_src));
+        CHECK(read_file_text(lib_src_dir / "vehicle_helpers.luau", vehicle_src));
         CHECK(read_file_text(lib_src_dir / "menu_bridge.luau", bridge_src));
 
         // npc_director: a cleanup() called from a spawn's on_ready (a mission giving up when a
@@ -5632,6 +5634,12 @@ bool menu_bridge_and_libs_tests()
             CHECK(!!out);
         }
         {
+            std::ofstream out(scripts_dir / "lib" / "vehicle_helpers.luau",
+                              std::ios::binary | std::ios::trunc);
+            out.write(vehicle_src.data(), static_cast<std::streamsize>(vehicle_src.size()));
+            CHECK(!!out);
+        }
+        {
             std::ofstream out(scripts_dir / "lib" / "menu_bridge.luau",
                               std::ios::binary | std::ios::trunc);
             out.write(bridge_src.data(), static_cast<std::streamsize>(bridge_src.size()));
@@ -5652,6 +5660,12 @@ bool menu_bridge_and_libs_tests()
                 assert(Math.inv_lerp(10, 20, 15) == 0.5)
                 assert(Math.remap(50, 0, 100, 0, 200, true) == 100)
                 assert(Math.round(2.6) == 3 and Math.round(-2.6) == -3)
+                local Vehicle = require("vehicle_helpers")
+                assert(Vehicle.format_heading(0) == "000 deg N")
+                -- A heading that is not a number printed as -9223372036854775808; NaN decimals raised an error
+                assert(Vehicle.format_heading(0 / 0) == "--- deg" and Vehicle.format_heading(math.huge) == "--- deg")
+                assert(Vehicle.format_telemetry(10, 0 / 0) == "36.0 KM/H | --- deg")
+                assert(Vehicle.format_speed(10, false, 0 / 0) == "36 KM/H")
                 assert(math.abs(Math.vec3_dist(0, 0, 0, 3, 4, 0) - 5.0) < 1e-6)
                 local nx, ny, nz = Math.vec3_normalize(0, 5, 0)
                 assert(math.abs(nx) < 1e-6 and math.abs(ny - 1.0) < 1e-6 and math.abs(nz) < 1e-6)
