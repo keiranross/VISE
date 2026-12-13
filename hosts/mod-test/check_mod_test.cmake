@@ -9,7 +9,8 @@ endforeach()
 
 function(run_sample name expected_exit)
     execute_process(
-        COMMAND "${RUNNER}" "${SAMPLES}/${name}" --lib "${LIB}" --natives "${NATIVES}"
+        COMMAND "${RUNNER}" "${SAMPLES}/${name}" --lib "${LIB}" --natives "${NATIVES}" ${ARGN}
+        TIMEOUT 30
         RESULT_VARIABLE exit_code
         OUTPUT_VARIABLE out
         ERROR_VARIABLE err
@@ -57,6 +58,9 @@ expect(failing "FAIL tests/counter.test.luau > tables that differ")
 expect(failing "expected {1, 2, {x = 4}}, got {1, 2, {x = 3}}")
 expect(failing "2 passed, 5 failed (1 file)")
 expect_not(failing "vise_test__")
+
+run_sample(passing 2 --tick 1e-300)
+expect(passing "--tick needs")
 
 run_sample(empty 2)
 expect(empty "no tests found")

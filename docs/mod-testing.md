@@ -76,7 +76,7 @@ What to know:
 | :--- | :--- |
 | `--tests <folder>` | Where the `*.test.luau` files are (default `<mod>/tests`). |
 | `--filter <text>` | Only report tests whose name contains the text. |
-| `--seconds <n>` | Game seconds a file may run (default 120). |
+| `--seconds <n>` | Game seconds a file may run, 0.001 to 3600 (default 120). |
 | `--verbose` | Also print the scripts' `vise.log` lines. |
 | `--keep` | Keep each file's temporary copy of the mod, to look at what it wrote. |
 | `--runner <path>` | The `vise-mod-test` program to use. By default `vise-manage` uses a bundle's `bin/` or the newest one in a VISE build folder. |

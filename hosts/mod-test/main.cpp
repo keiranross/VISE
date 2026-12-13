@@ -551,9 +551,12 @@ Options parse_options(const std::vector<std::string>& args)
             const auto text = value();
             char* end = nullptr;
             const double v = std::strtod(text.c_str(), &end);
-            if (end == text.c_str() || *end != '\0' || !std::isfinite(v) || v <= 0.0 ||
-                (a == "--tick" && v > 1.0) || v > 3600.0)
-                usage(a + " needs a positive number of seconds");
+            // Under a millisecond a tick would take ages to cover --seconds, or never get there
+            // (once elapsed + tick == elapsed, time stops), so both have bounds.
+            const bool tick = a == "--tick";
+            if (end == text.c_str() || *end != '\0' || !std::isfinite(v) || v < 0.001 ||
+                v > (tick ? 1.0 : 3600.0))
+                usage(tick ? "--tick needs 0.001 to 1 seconds" : "--seconds needs 0.001 to 3600 seconds");
             (a == "--seconds" ? o.seconds : o.tick) = v;
         } else if (a == "--verbose")
             o.verbose = true;
