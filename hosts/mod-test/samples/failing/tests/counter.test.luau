@@ -18,3 +18,7 @@ end)
 T.test("a script error fails the file", function()
     vise.events.emit("counter:boom")
 end)
+
+T.test("a NaN is not near anything", function()
+    T.near(0 / 0, 1)
+end)

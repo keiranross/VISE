@@ -146,7 +146,8 @@ end
 
 function T.near(actual: number, expected: number, tolerance: number?, message: string?)
     local tol = tolerance or 1e-3
-    if type(actual) ~= "number" or math.abs(actual - expected) > tol then
+    -- Written as "not within" so a NaN (which compares false with everything) fails.
+    if type(actual) ~= "number" or not (math.abs(actual - expected) <= tol) then
         error(string.format("%sexpected %s (within %g), got %s", if message then message .. ": " else "",
             describe(expected), tol, describe(actual)), 2)
     end
