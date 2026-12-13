@@ -56,7 +56,7 @@ In C, fill a `vise_hook_desc_v1` (`size`, `target_rva`, `detour`, and optionally
 - **`original`** receives an address with the function's own signature that runs it as it was. It is written before the hook goes live, so the detour can use it from its very first call. It stays valid for the life of the process, also after the hook is removed.
 - **`expected`** (up to 32 bytes) is the plugin's guard against a different game build: registration fails with `VISE_ERR_NOT_FOUND` unless the function starts with exactly those bytes. Use it. An offset from one build is some other code in the next.
 
-`unregister_hook(handle)` puts the function back. VISE also removes a plugin's hooks by itself when the plugin is shut down, hot-reloaded or quarantined after a fault, before `vise_plugin_shutdown` runs.
+`unregister_hook(handle)` puts the function back. VISE also removes a plugin's hooks by itself when the plugin is shut down, hot-reloaded or quarantined after a fault, before `vise_plugin_shutdown` runs. A hook that cannot be taken out then (something else has patched over it) stays in place, but VISE points it at the original function, so no new call enters the stopped plugin's detour. The log says so.
 
 ## What a detour has to respect
 

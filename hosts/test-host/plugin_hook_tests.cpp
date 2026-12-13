@@ -336,18 +336,21 @@ bool hooks_on_windows()
         CHECK(hook_test::write_code_byte(jump_end, jump_byte));
         CHECK(api.unregister_hook(h) == VISE_OK && image.untouched());
 
-        // The same at plugin stop: the hook is left in place, owned by no one.
+        // The same at plugin stop: the hook is left in place, owned by no one,
+        // and new calls skip the stopped plugin's detour. A new install has a
+        // new stub, so its jump has its own last byte.
         CHECK(api.register_hook(sum_rva, &hook_detour, &g_hook_original, &h) == VISE_OK);
-        CHECK(hook_test::write_code_byte(jump_end, static_cast<uint8_t>(jump_byte ^ 0x01u)));
+        const uint8_t jump_byte2 = *jump_end;
+        CHECK(hook_test::write_code_byte(jump_end, static_cast<uint8_t>(jump_byte2 ^ 0x01u)));
         plugin.stop();
-        CHECK(core.hook_count() == 0u && *jump_end == (jump_byte ^ 0x01u));
+        CHECK(core.hook_count() == 0u && *jump_end == (jump_byte2 ^ 0x01u));
         CHECK(api.unregister_hook(h) == VISE_ERR_NOT_FOUND);
         vise_handle_t h2{};
         CHECK(api2.register_hook(sum_rva, &hook_detour_second, &g_hook_original_second, &h2) ==
               VISE_ERR_ALREADY_REGISTERED);
         // Once the function can be restored, the next plugin to ask gets it.
-        CHECK(hook_test::write_code_byte(jump_end, jump_byte));
-        CHECK(image.fn(sum_rva)(1, 2, 3) == 106);
+        CHECK(hook_test::write_code_byte(jump_end, jump_byte2));
+        CHECK(image.fn(sum_rva)(1, 2, 3) == 6);
         CHECK(api2.register_hook(sum_rva, &hook_detour_second, &g_hook_original_second, &h2) ==
               VISE_OK);
         CHECK(image.fn(sum_rva)(1, 2, 3) == 1006 && core.hook_count() == 1u);

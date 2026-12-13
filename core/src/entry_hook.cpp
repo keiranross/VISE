@@ -233,6 +233,8 @@ bool decode_entry_insn(std::span<const uint8_t> code, EntryInsn& out) noexcept
         if (shape.group_ff) {
             if (reg == 4u)
                 out.flow = EntryInsn::Flow::jmp_indirect;
+            else if (reg == 2u)
+                out.flow = EntryInsn::Flow::call_indirect;
             else if (reg == 3u || reg == 5u || reg == 7u)
                 return false; // far call, far jmp, nothing
         }
@@ -290,6 +292,10 @@ const char* plan_entry_hook(std::span<const uint8_t> code, std::uintptr_t target
                 insn.flow == Flow::jmp_indirect;
         if (covered == 0u && ended && insn.flow != Flow::ret)
             return "the function starts with a jump: it is a thunk, or something already hooked it";
+        // A thread inside the callee when the jump goes in would return into it.
+        if ((insn.flow == Flow::call_rel || insn.flow == Flow::call_indirect) &&
+            covered + insn.length < EntryPlan::patch_len)
+            return "the function calls out from its first bytes and would return into the jump";
         moved[count++] = {insn, covered};
         covered += insn.length;
     }
@@ -300,13 +306,16 @@ const char* plan_entry_hook(std::span<const uint8_t> code, std::uintptr_t target
     }
 
     const std::uintptr_t moved_end = target + covered;
+    // Every byte the jump covers, padding after a short function included.
+    const std::uintptr_t covered_end = target + std::max(covered, EntryPlan::patch_len);
     std::size_t out = 0;
     for (std::size_t i = 0; i < count; ++i) {
         const EntryInsn& insn = moved[i].insn;
         const uint8_t* const bytes = code.data() + moved[i].offset;
         const std::uintptr_t source_end = target + moved[i].offset + insn.length;
         uint8_t* const dst = plan.code.data() + out;
-        if (insn.flow == Flow::next || insn.flow == Flow::ret || insn.flow == Flow::jmp_indirect) {
+        if (insn.flow == Flow::next || insn.flow == Flow::ret || insn.flow == Flow::jmp_indirect ||
+            insn.flow == Flow::call_indirect) {
             std::memcpy(dst, bytes, insn.length);
             if (insn.rip_disp_offset != 0u) {
                 int32_t disp = 0;
@@ -329,10 +338,10 @@ const char* plan_entry_hook(std::span<const uint8_t> code, std::uintptr_t target
 
         const std::uintptr_t goes_to =
             source_end + static_cast<std::uintptr_t>(static_cast<intptr_t>(insn.relative));
-        // A branch to a moved instruction would land in the original, on the jump.
-        // A call to the very next byte reads its own return address.
+        // A branch to a moved instruction or to covered padding would land on
+        // the jump. A call to the very next byte reads its own return address.
         const bool inside = goes_to >= target &&
-                            (goes_to < moved_end ||
+                            (goes_to < covered_end ||
                              (insn.flow == Flow::call_rel && goes_to == moved_end));
         if (inside)
             return "the function's first instructions branch into its own first bytes";
@@ -396,6 +405,12 @@ std::size_t code_bytes_at(const void* address, std::size_t wanted) noexcept
     return std::min<std::size_t>(wanted, end - start);
 }
 
+// The stub: jmp qword ptr [rip + 2], two int3, then the detour's address in
+// an aligned word disarm() can swap in one store. The trampoline follows.
+constexpr uint8_t stub_jump[] = {0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0xCC, 0xCC};
+constexpr std::size_t detour_slot_offset = sizeof(stub_jump);
+constexpr std::size_t trampoline_offset = 32u;
+
 } // namespace
 
 bool EntryHook::supported() noexcept
@@ -444,8 +459,10 @@ EntryHookResult EntryHook::install(void* target, void* detour, std::span<const u
         return refuse(EntryHookResult::no_memory, "no free memory within 2 GB of the function");
 
     // The jump lands on the stub, which goes to the detour with nothing changed.
-    hook_memory::write_abs_jmp64(stub, reinterpret_cast<std::uintptr_t>(detour));
-    constexpr std::size_t trampoline_offset = 32u;
+    // The block is page aligned, so the detour's address is too.
+    std::memcpy(stub, stub_jump, sizeof(stub_jump));
+    const uint64_t detour64 = reinterpret_cast<std::uintptr_t>(detour);
+    std::memcpy(stub + detour_slot_offset, &detour64, sizeof(detour64));
     uint8_t* const trampoline = stub + trampoline_offset;
     EntryPlan plan;
     if (const char* reason = plan_entry_hook(std::span(snapshot).first(readable), address,
@@ -461,8 +478,9 @@ EntryHookResult EntryHook::install(void* target, void* detour, std::span<const u
     void* previous = nullptr;
     if (out_original != nullptr)
         previous = InterlockedExchangePointer(out_original, trampoline);
+    // All the expected bytes are compared again with the other threads stopped.
     const auto result = hook_memory::patch_code(
-        site, std::span(snapshot).first(plan.checked_len), 0u, jump);
+        site, std::span(snapshot).first(std::max(plan.checked_len, expected.size())), 0u, jump);
     if (!result.committed) {
         if (out_original != nullptr)
             (void)InterlockedExchangePointer(out_original, previous);
@@ -489,6 +507,21 @@ bool EntryHook::uninstall() noexcept
     return result.committed;
 }
 
+bool EntryHook::disarm() noexcept
+{
+    if (!installed())
+        return false;
+    uint8_t* const slot = trampoline_ - trampoline_offset + detour_slot_offset;
+    DWORD protect = 0;
+    if (VirtualProtect(slot, sizeof(uint64_t), PAGE_EXECUTE_READWRITE, &protect) == 0)
+        return false;
+    (void)InterlockedExchange64(reinterpret_cast<volatile LONG64*>(slot),
+                                static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(trampoline_)));
+    DWORD ignored = 0;
+    (void)VirtualProtect(slot, sizeof(uint64_t), protect, &ignored);
+    return true;
+}
+
 #else
 
 bool EntryHook::supported() noexcept
@@ -505,6 +538,11 @@ EntryHookResult EntryHook::install(void*, void*, std::span<const uint8_t>, void*
 }
 
 bool EntryHook::uninstall() noexcept
+{
+    return false;
+}
+
+bool EntryHook::disarm() noexcept
 {
     return false;
 }

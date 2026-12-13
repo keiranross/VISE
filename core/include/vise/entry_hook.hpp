@@ -16,6 +16,7 @@ struct EntryInsn {
         jcc_rel,      // jcc rel8, jcc rel32
         call_rel,     // call rel32
         jmp_indirect, // jmp r/m64
+        call_indirect, // call r/m64
     };
 
     uint8_t length = 0;
@@ -101,6 +102,12 @@ public:
     // Puts the function's own five bytes back, but only while they still hold
     // this hook's jump. Returns true once they are back.
     bool uninstall() noexcept;
+
+    // For a hook that will not come out: new calls go to the original (the
+    // trampoline) instead of the detour, and the jump stays. A call already
+    // inside the detour finishes there; uninstall() still works later.
+    // Returns true once new calls skip the detour.
+    bool disarm() noexcept;
 
     bool installed() const noexcept { return target_ != nullptr; }
     void* target() const noexcept { return target_; }

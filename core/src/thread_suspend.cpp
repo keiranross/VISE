@@ -6,9 +6,21 @@
 
 namespace vise::core::hook_memory {
 
+namespace {
+
+// One suspension pass at a time in the process: two threads that suspended
+// each other at once would both stay suspended.
+SRWLOCK g_suspend_lock = SRWLOCK_INIT;
+
+} // namespace
+
 // false: a thread could not be listed or suspended; none is left suspended.
 bool OtherThreadsSuspended::suspend() noexcept
 {
+    if (!locked_) {
+        AcquireSRWLockExclusive(&g_suspend_lock);
+        locked_ = true;
+    }
     const DWORD pid = GetCurrentProcessId();
     const DWORD self = GetCurrentThreadId();
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -65,6 +77,10 @@ void OtherThreadsSuspended::resume() noexcept
         (void)CloseHandle(threads_[i]);
     }
     count_ = 0;
+    if (locked_) {
+        locked_ = false;
+        ReleaseSRWLockExclusive(&g_suspend_lock);
+    }
 }
 
 // Suspends one of this process's threads and records it. True also when

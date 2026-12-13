@@ -79,7 +79,9 @@ PatchResult patch_code(uint8_t* site, std::span<const uint8_t> expected, std::si
                        void* value = nullptr) noexcept;
 
 // The handles live in a fixed array so patching never allocates or takes a
-// lock while another thread is suspended.
+// lock while another thread is suspended. Suspension passes take turns: the
+// one lock is taken before any thread is suspended and released after all
+// are resumed, so two patching threads never suspend each other.
 class OtherThreadsSuspended {
 public:
     OtherThreadsSuspended() noexcept = default;
@@ -96,6 +98,7 @@ private:
 
     std::array<HANDLE, 2048> threads_{};
     std::size_t count_ = 0;
+    bool locked_ = false;
 };
 
 } // namespace vise::core::hook_memory

@@ -19,7 +19,7 @@ The detour changes nothing in the game: it counts, then calls the original.
 - **Expected bytes**: the first twelve bytes of the function are passed along, so a different game build gets `VISE_ERR_NOT_FOUND` instead of a patch on the wrong code.
 - **A typed detour and original**: `register_hook<Fn>` takes the detour and the pointer that receives the original with the same function type.
 - **A detour that is safe on a game thread**: it only touches an atomic. The log line is written from a tick callback.
-- **Automatic removal**: VISE removes the hook before `vise_plugin_shutdown` runs, so there is no `unregister_hook` call.
+- **Automatic removal**: VISE removes the hook before `vise_plugin_shutdown` runs, so there is no `unregister_hook` call. If something else has patched over it by then, VISE leaves it in place but sends new calls to the original function.
 
 ## Build Instructions (Windows x64)
 

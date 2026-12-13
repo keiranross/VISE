@@ -464,7 +464,9 @@ typedef struct vise_host_api_v1 {
 
     /* Hook a function of the matched game image ("hooks" capability; Windows
      * x64 only). Safe from any thread. Removed automatically on plugin
-     * shutdown or fault quarantine, before vise_plugin_shutdown runs.
+     * shutdown or fault quarantine, before vise_plugin_shutdown runs; a hook
+     * that cannot be removed then stays in place but no longer enters the
+     * detour (a call already inside it still finishes there).
      *
      * VISE_ERR_INVALID_ARG: a bad descriptor, an offset outside the image, or
      * a target or detour that is not executable memory.

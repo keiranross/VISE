@@ -934,24 +934,30 @@ vise_status_t Core::remove_hook(Plugin& owner, vise_handle_t handle) noexcept
 void Core::remove_hooks(Plugin& owner) noexcept
 {
     std::size_t left_behind = 0u;
+    std::size_t still_armed = 0u;
     {
         std::scoped_lock lock(hook_mutex_);
         for (auto& slot : hook_slots_) {
             if (slot.owner != &owner)
                 continue;
-            // A hook that will not come out stays installed with no owner. Its
-            // detour stays loaded (see Plugin::used_hooks), so this is safe.
-            if (!slot.hook.uninstall())
+            // A hook that will not come out stays installed with no owner, and
+            // new calls skip the detour. A call already inside it finishes
+            // there: the module stays loaded (see Plugin::used_hooks).
+            if (!slot.hook.uninstall()) {
                 ++left_behind;
+                if (!slot.hook.disarm())
+                    ++still_armed;
+            }
             slot.owner = nullptr;
             --hook_count_;
         }
     }
     if (left_behind != 0u) {
-        char message[128];
+        char message[192];
         std::snprintf(message, sizeof(message),
-                      "%zu hook(s) of a stopped plugin could not be removed and stay in place",
-                      left_behind);
+                      "%zu hook(s) of a stopped plugin could not be removed and stay in place; "
+                      "%zu of them still call its detour",
+                      left_behind, still_armed);
         log(VISE_LOG_WARN, message);
     }
 }
@@ -2532,6 +2538,9 @@ vise_status_t VISE_CALL Core::Plugin::unregister_hook(void* ctx, vise_handle_t h
     if (!ctx)
         return VISE_ERR_INVALID_ARG;
     auto& plugin = *static_cast<Plugin*>(ctx);
+    // A detour may call this after the plugin stopped, when the core can be gone.
+    if (plugin.state_.load(std::memory_order_acquire) == State::stopped)
+        return VISE_ERR_NOT_FOUND;
     return plugin.core_.remove_hook(plugin, handle);
 }
 

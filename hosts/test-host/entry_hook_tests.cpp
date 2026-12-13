@@ -83,8 +83,9 @@ bool test_decodes_function_starts()
         {{0x48, 0x8B, 0x84, 0x24, 0x90, 0x00, 0x00, 0x00}, Flow::next, 0}, // mov rax, [rsp+90h]
         {{0x66, 0x0F, 0x3A, 0x0F, 0xC1, 0x08}, Flow::next, 0},             // palignr xmm0, xmm1, 8
         {{0x66, 0x0F, 0x38, 0x00, 0xC1}, Flow::next, 0},                   // pshufb xmm0, xmm1
-        {{0xFF, 0x50, 0x10}, Flow::next, 0},                               // call [rax+10h]
-        {{0xFF, 0x15, 0x11, 0x22, 0x33, 0x44}, Flow::next, 2},             // call [rip+x]
+        {{0xFF, 0x50, 0x10}, Flow::call_indirect, 0},                      // call [rax+10h]
+        {{0xFF, 0x15, 0x11, 0x22, 0x33, 0x44}, Flow::call_indirect, 2},    // call [rip+x]
+        {{0xFF, 0xD0}, Flow::call_indirect, 0},                            // call rax
         {{0xE8, 0x11, 0x22, 0x33, 0x44}, Flow::call_rel, 0},
         {{0xE9, 0x11, 0x22, 0x33, 0x44}, Flow::jmp_rel, 0},
         {{0xEB, 0x10}, Flow::jmp_rel, 0},
@@ -209,6 +210,11 @@ bool test_plans_plain_and_relative_starts()
     CHECK(address == fn_at + 9u + 0x37u);
     CHECK(plan.code_len == 4u + 16u + 14u && ends_with_jump_to(plan, 20u, fn_at + 9u));
 
+    // An indirect call that returns past the jump is moved as it is.
+    const uint8_t indirect[] = {0x48, 0x83, 0xEC, 0x28, 0xFF, 0x50, 0x10, 0xC3};
+    CHECK(plan_entry_hook(indirect, fn_at, tramp_at, plan) == nullptr);
+    CHECK(plan.moved_len == 7u && plan.resumes && std::memcmp(plan.code.data(), indirect, 7u) == 0);
+
     // A conditional jump out of the moved bytes: the condition is turned round
     // and steps over an absolute jump.
     const uint8_t branch[] = {0x48, 0x85, 0xC9, 0x74, 0x06, 0xB8, 1, 0, 0, 0, 0xC3,
@@ -296,6 +302,17 @@ bool test_refuses_unsafe_starts()
     const uint8_t self_jump[] = {0x90, 0x90, 0x90, 0xEB, 0xFB, 0xC3};
     CHECK(refused(self_jump, "own first bytes"));
 
+    // A call that returns inside the jump: a thread in the callee when the
+    // jump goes in would come back into the middle of it.
+    const uint8_t call_first[] = {0xFF, 0xD0, 0x48, 0x89, 0xC8, 0xC3};
+    CHECK(refused(call_first, "return"));
+    const uint8_t push_call[] = {0x53, 0xFF, 0x50, 0x10, 0x5B, 0xC3};
+    CHECK(refused(push_call, "return"));
+
+    // A branch to padding the jump covers, past a short function's end.
+    const uint8_t into_padding[] = {0x74, 0x01, 0xC3, 0x90, 0x90, 0xCC};
+    CHECK(refused(into_padding, "own first bytes"));
+
     // An operand that reads the bytes the jump replaces.
     const uint8_t self_read[] = {0x48, 0x8B, 0x05, 0xF9, 0xFF, 0xFF, 0xFF, 0xC3};
     CHECK(refused(self_read, "replaces"));
@@ -382,9 +399,13 @@ bool test_hooks_and_restores()
     CHECK(!hook.uninstall() && hook.installed());
     CHECK(write_code_byte(entry + 4u, saved));
 
+    // Disarmed, the jump stays but calls go to the original; uninstall still works.
+    CHECK(hook.disarm() && hook.installed() && entry[0] == 0xE9u);
+    CHECK(fn(1, 2, 3) == 6);
+
     const auto trampoline = void_to_fn_ptr<SumFn>(g_original);
     CHECK(hook.uninstall());
-    CHECK(!hook.installed() && !hook.uninstall());
+    CHECK(!hook.installed() && !hook.uninstall() && !hook.disarm());
     CHECK(std::memcmp(entry, sum_args, sizeof(sum_args)) == 0);
     CHECK(fn(1, 2, 3) == 6);
     // The trampoline outlives the hook.
@@ -569,8 +590,8 @@ DWORD WINAPI patch_loop(void* arg)
     return 0;
 }
 
-// Every patch suspends all other threads of the process, so two threads
-// that patch at the same time keep stopping each other. Both still have to
+// Every patch suspends all other threads of the process; two threads that
+// patch at the same time take turns at that. Both still have to
 // finish, with every patch made and undone.
 bool test_two_threads_patch_at_once()
 {
