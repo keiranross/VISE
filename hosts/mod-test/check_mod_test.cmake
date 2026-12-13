@@ -89,6 +89,42 @@ run_sample(handler_error 1)
 expect(handler_error "PASS tests/handler_error.test.luau > still runs afterwards")
 expect(handler_error "Luau event handler failed")
 
+# On GitHub Actions each failure is also an annotation on its test line. The file is a
+# property there, so a comma or colon in it (a drive letter in an absolute path) is escaped.
+if(DEFINED WORK)
+    set(annotations "${WORK}-annotations")
+    file(REMOVE_RECURSE "${annotations}")
+    file(WRITE "${annotations}/odd.luau" "vise.log(\"loaded\")\n")
+    file(WRITE "${annotations}/tests/a,b.test.luau"
+        "local T = require(\"vise_test\")\nT.test(\"one\", function()\n    T.equal(1, 2)\nend)\n")
+    set(ENV{GITHUB_ACTIONS} "true")
+    execute_process(
+        COMMAND "${RUNNER}" "${annotations}" --lib "${LIB}" --natives "${NATIVES}"
+        WORKING_DIRECTORY "${annotations}"
+        TIMEOUT 30
+        RESULT_VARIABLE exit_code
+        OUTPUT_VARIABLE output
+        ERROR_VARIABLE err
+    )
+    string(APPEND output "${err}")
+    expect(annotations "::error file=tests/a%2Cb.test.luau,line=3::")
+    # Run from another folder, the file is named by its absolute path.
+    execute_process(
+        COMMAND "${RUNNER}" "${SAMPLES}/failing" --lib "${LIB}" --natives "${NATIVES}"
+        WORKING_DIRECTORY "${annotations}"
+        TIMEOUT 30
+        RESULT_VARIABLE exit_code
+        OUTPUT_VARIABLE output
+        ERROR_VARIABLE err
+    )
+    string(APPEND output "${err}")
+    if(NOT output MATCHES "::error file=[^,:\n]*counter\\.test\\.luau,line=11::")
+        message(FATAL_ERROR "annotations: no escaped absolute file for counter.test.luau\n${output}")
+    endif()
+    unset(ENV{GITHUB_ACTIONS})
+    file(REMOVE_RECURSE "${annotations}")
+endif()
+
 if(DEFINED SCAFFOLD AND DEFINED WORK)
     find_program(POWERSHELL NAMES pwsh powershell REQUIRED)
     file(REMOVE_RECURSE "${WORK}")

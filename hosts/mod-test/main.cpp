@@ -760,21 +760,32 @@ void annotate(const std::string& file, const std::string& shown, const std::stri
         if (end != std::string::npos)
             line = message.substr(start, end - start);
     }
-    std::string escaped;
-    for (const char c : message) {
-        if (c == '%')
-            escaped += "%25";
-        else if (c == '\r')
-            escaped += "%0D";
-        else if (c == '\n')
-            escaped += "%0A";
-        else
-            escaped += c;
-    }
+    // GitHub's workflow command escaping: the message needs %, CR and LF escaped, a property
+    // (the file) also its separators, : and , (a drive letter, a comma in a file name).
+    const auto escape = [](const std::string& text, bool property) {
+        std::string out;
+        for (const char c : text) {
+            if (c == '%')
+                out += "%25";
+            else if (c == '\r')
+                out += "%0D";
+            else if (c == '\n')
+                out += "%0A";
+            else if (property && c == ':')
+                out += "%3A";
+            else if (property && c == ',')
+                out += "%2C";
+            else
+                out += c;
+        }
+        return out;
+    };
+    const auto escaped = escape(message, false);
+    const auto escaped_file = escape(file, true);
     if (!line.empty() && line.find_first_not_of("0123456789") == std::string::npos)
-        std::printf("::error file=%s,line=%s::%s\n", file.c_str(), line.c_str(), escaped.c_str());
+        std::printf("::error file=%s,line=%s::%s\n", escaped_file.c_str(), line.c_str(), escaped.c_str());
     else
-        std::printf("::error file=%s::%s\n", file.c_str(), escaped.c_str());
+        std::printf("::error file=%s::%s\n", escaped_file.c_str(), escaped.c_str());
 }
 
 struct FileOutcome {
