@@ -823,6 +823,7 @@ function Director.new(opts: DirectorOpts?): any
         _peds = {} :: { [string]: TrackedPed },
         _pending = {} :: { PendingSpawn },
         _next_req_id = 1,
+        _cleanups = 0, -- counts cleanup() calls, so tick() sees one made from a callback
         _auto_cleanup_on_unload = o.auto_cleanup_on_unload ~= false,
         _default_cleanup_mode = (o.default_cleanup_mode or "delete") :: "delete" | "release",
         _prune_dead_on_tick = o.prune_dead_on_tick == true,
@@ -936,12 +937,19 @@ function Director:tick(dt_seconds: number?)
         else (1.0 / 30.0)
     local dt_ms = d_sec * 1000.0
 
-    -- 1. Advance non-blocking spawns.
+    -- 1. Advance non-blocking spawns. The list is taken out first: an on_ready callback may
+    -- queue new spawns (they go in the fresh list) or call cleanup(), which cancels every
+    -- spawn still pending, including the ones this loop has not finished.
     if #self._pending > 0 then
+        local pending = self._pending :: { PendingSpawn }
+        self._pending = {}
+        local cleanups = self._cleanups
         local keep: { PendingSpawn } = {}
-        for _, req in ipairs(self._pending :: { PendingSpawn }) do
+        for _, req in ipairs(pending) do
             req.elapsed_ms += dt_ms
-            if req.stage == "request_model" then
+            if self._cleanups ~= cleanups then
+                table.insert(keep, req) -- cancelled below
+            elseif req.stage == "request_model" then
                 if has_model_loaded_hash(req.hash64) then
                     local queued, qerr = queue_ped_create(
                         req.hash64,
@@ -993,7 +1001,16 @@ function Director:tick(dt_seconds: number?)
                 end
             end
         end
-        self._pending = keep
+        if self._cleanups ~= cleanups then
+            for _, req in ipairs(keep) do
+                NpcDirector.release_model(req.hash64)
+            end
+        else
+            for _, req in ipairs(self._pending :: { PendingSpawn }) do
+                table.insert(keep, req)
+            end
+            self._pending = keep
+        end
     end
 
     -- 2. Prune vanished (or optionally dead) tracked peds.
@@ -1054,6 +1071,7 @@ end
 -- and releases any in-flight model streaming references.
 function Director:cleanup(mode: ("delete" | "release")?): number
     local action = mode or self._default_cleanup_mode
+    self._cleanups += 1
     local pending = self._pending :: { PendingSpawn }
     self._pending = {}
     for _, req in ipairs(pending) do

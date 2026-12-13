@@ -5500,6 +5500,63 @@ bool menu_bridge_and_libs_tests()
         CHECK(read_file_text(lib_src_dir / "math_helpers.luau", math_src));
         CHECK(read_file_text(lib_src_dir / "menu_bridge.luau", bridge_src));
 
+        // npc_director: a cleanup() called from a spawn's on_ready (a mission giving up when a
+        // spawn times out) cancels every other pending spawn for good, and each model is
+        // released once. Spawns queued from on_ready are kept.
+        {
+            std::string director_src;
+            std::string nav_src;
+            CHECK(read_file_text(lib_src_dir / "npc_director.luau", director_src));
+            CHECK(read_file_text(lib_src_dir / "world_nav.luau", nav_src));
+            TempDir npc("npc-director");
+            CHECK(!npc.path.empty());
+            CHECK(std::filesystem::create_directories(npc.path / "lib"));
+            CHECK(npc.write("lib/npc_director.luau", director_src));
+            CHECK(npc.write("lib/world_nav.luau", nav_src));
+            CHECK(npc.write("npc.luau", R"(
+                local NpcDirector = require("npc_director")
+                local loaded, releases, created = false, 0, 0
+                local h = NpcDirector.hooks
+                h.resolve_model = function(m) return "0x0000000000000001" end
+                h.request_model = function() return true end
+                h.has_model_loaded = function() return loaded end
+                h.release_model = function() releases += 1; return true end
+                h.create_ped = function() created += 1; return true end
+                h.find_spawned_ped = function() return if created > 0 then string.format("%016X", 0xA0 + created) else nil end
+                h.entity_exists = function() return true end
+                h.entity_dead = function() return false end
+                h.delete_ped = function() return true end
+                h.release_ped = function() return true end
+
+                local dir = NpcDirector.Director.new({ auto_cleanup_on_unload = false })
+                local fast = { model = "m", x = 1, y = 2, z = 3, snap_ground = false, timeout_ms = 50 }
+                local slow = { model = "m", x = 1, y = 2, z = 3, snap_ground = false, timeout_ms = 100000 }
+                local slow_ready = false
+                dir:spawn_async(fast, function() dir:cleanup("release") end)
+                dir:spawn_async(slow, function() slow_ready = true end)
+                for _ = 1, 3 do dir:tick(0.03) end
+                assert(dir:pending_count() == 0, "pending after cleanup: " .. dir:pending_count())
+                loaded = true
+                for _ = 1, 5 do dir:tick(0.03) end
+                assert(not slow_ready and created == 0 and dir:count() == 0, "a cancelled spawn came back")
+                assert(releases == 2, "models released " .. releases .. " times, not 2")
+
+                -- A spawn queued from on_ready is kept and finishes.
+                local chained = false
+                dir:spawn_async(fast, function()
+                    dir:spawn_async(fast, function(ped) chained = ped ~= nil end)
+                end)
+                for _ = 1, 5 do dir:tick(0.03) end
+                assert(chained and dir:count() == 2, "the chained spawn was lost")
+                vise.log("npc director ok")
+            )"));
+            Host host;
+            CHECK(host.start() && host.watch(npc.path) == VISE_OK);
+            CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+            CHECK(host.logs.reload_failures == 0u && host.logs.last_info() == "npc director ok");
+            host.plugin.stop();
+        }
+
         // ViseHelpers.model_hash64 (pure Luau) must match vise.mm3_64 and the game's
         // model-name table: A-Z fold to a-z and a backslash folds to a slash.
         {
