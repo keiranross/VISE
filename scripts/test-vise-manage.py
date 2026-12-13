@@ -964,12 +964,13 @@ class ViseManageTests(unittest.TestCase):
         spec.loader.exec_module(mod)
 
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "vise"
+            # Long path names: on a CI runner the temp folder can be an 8.3 short name (RUNNER~1).
+            repo = Path(tmp).resolve() / "vise"
             (repo / "scripts" / "lib").mkdir(parents=True)
             (repo / "scripts" / "lib" / "vise_test.luau").write_text("return {}\n", encoding="utf-8")
             (repo / "profiles").mkdir()
             (repo / "profiles" / "natives.1.0.2.1.json").write_text("{}\n", encoding="utf-8")
-            mod_dir = Path(tmp) / "my_mod"
+            mod_dir = Path(tmp).resolve() / "my_mod"
             (mod_dir / "tests").mkdir(parents=True)
 
             # No runner anywhere: a clear error, nothing run.
