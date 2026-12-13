@@ -1000,8 +1000,33 @@ Press **Enter** at the ``watch>`` prompt to advance host ticks (``500 ms`` per p
 
 ``````powershell
 python path\to\scripts\vise-manage.py validate .\$slug.luau --strict
+python path\to\scripts\vise-manage.py test .   # runs tests\$slug.test.luau offline
 python path\to\scripts\vise-manage.py lookup rocket --kind explosion
 ``````
+"@
+
+    $testContent = @"
+-- Tests for $slug.luau. They run offline against a fake game, where natives answer with
+-- zeros unless a test fakes them:
+--     python path\to\VISE\scripts\vise-manage.py test .
+-- The game only loads scripts at the top of the scripts folder, so tests/ stays out of it.
+-- See docs/mod-testing.md in the VISE repository for T.fake, T.calls and the rest.
+local T = require("vise_test")
+
+T.test("starts ticking", function()
+    T.wait(100)
+    T.logged("${modNameEsc}: tick active")
+end)
+
+T.test("other scripts can hide the HUD", function()
+    local visible = nil
+    vise.events.on("$slug.hud_changed", function(payload)
+        visible = payload.visible
+    end)
+    vise.events.emit("$slug.toggle_hud", false)
+    T.wait(50)
+    T.equal(visible, false)
+end)
 "@
 
     $p1 = Join-Path $targetDir "$slug.luau"
@@ -1012,10 +1037,14 @@ python path\to\scripts\vise-manage.py lookup rocket --kind explosion
     Write-Utf8File -Path $p2 -Content $luaurcContent
     Write-Utf8File -Path $p3 -Content $vscodeSettingsContent
     Write-Utf8File -Path $p4 -Content $readmeContent
+    $p5 = Join-Path (Join-Path $targetDir 'tests') "$slug.test.luau"
+    [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $p5))
+    Write-Utf8File -Path $p5 -Content $testContent
     $createdFiles.Add($p1)
     $createdFiles.Add($p2)
     $createdFiles.Add($p3)
     $createdFiles.Add($p4)
+    $createdFiles.Add($p5)
 }
 
 Write-Output "Created VISE $lang mod '$modName' ($slug) in: $targetDir"

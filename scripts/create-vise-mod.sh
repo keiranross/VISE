@@ -1082,11 +1082,37 @@ Press **Enter** at the \`watch>\` prompt to advance host ticks (\`500 ms\` per p
 
 \`\`\`bash
 python3 path/to/scripts/vise-manage.py validate ./${SLUG}.luau --strict
+python3 path/to/scripts/vise-manage.py test .   # runs tests/${SLUG}.test.luau offline (Windows)
 python3 path/to/scripts/vise-manage.py lookup rocket --kind explosion
 \`\`\`
 EOF
 
-    CREATED_FILES+=("${TARGET_DIR}/${SLUG}.luau" "${TARGET_DIR}/.luaurc" "${TARGET_DIR}/.vscode/settings.json" "${TARGET_DIR}/README.md")
+    mkdir -p "${TARGET_DIR}/tests"
+    cat <<EOF > "${TARGET_DIR}/tests/${SLUG}.test.luau"
+-- Tests for ${SLUG}.luau. They run offline against a fake game, where natives answer with
+-- zeros unless a test fakes them:
+--     python path\\to\\VISE\\scripts\\vise-manage.py test .
+-- The game only loads scripts at the top of the scripts folder, so tests/ stays out of it.
+-- See docs/mod-testing.md in the VISE repository for T.fake, T.calls and the rest.
+local T = require("vise_test")
+
+T.test("starts ticking", function()
+    T.wait(100)
+    T.logged("${MOD_NAME_ESC}: tick active")
+end)
+
+T.test("other scripts can hide the HUD", function()
+    local visible = nil
+    vise.events.on("${SLUG}.hud_changed", function(payload)
+        visible = payload.visible
+    end)
+    vise.events.emit("${SLUG}.toggle_hud", false)
+    T.wait(50)
+    T.equal(visible, false)
+end)
+EOF
+
+    CREATED_FILES+=("${TARGET_DIR}/${SLUG}.luau" "${TARGET_DIR}/.luaurc" "${TARGET_DIR}/.vscode/settings.json" "${TARGET_DIR}/README.md" "${TARGET_DIR}/tests/${SLUG}.test.luau")
 fi
 
 printf "Created VISE %s mod '%s' (%s) in: %s\n" "$LANG_LOWER" "$MOD_NAME" "$SLUG" "$TARGET_DIR"

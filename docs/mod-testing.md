@@ -26,6 +26,8 @@ The exit code is 0 when every test passed, 1 when one failed, and 2 when the run
 
 ## Writing tests
 
+A mod made with `vise-manage new-mod <name> --lang luau` starts with `tests/<name>.test.luau`, two passing tests to build on.
+
 ```luau
 local T = require("vise_test")
 

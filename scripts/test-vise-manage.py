@@ -1092,6 +1092,12 @@ class ViseManageTests(unittest.TestCase):
             luau_text = luau_file.read_text(encoding="utf-8")
             for token in ("vise.events", "vise.storage", "vise.input", "vise-manage lookup"):
                 self.assertIn(token, luau_text)
+            # A starter test for `vise-manage test`, outside the folder the game loads scripts from.
+            test_file = luau_dir / "tests" / "strict_wave_two_mod.test.luau"
+            self.assertTrue(test_file.is_file())
+            test_text = test_file.read_text(encoding="utf-8")
+            for token in ('require("vise_test")', "T.test(", "strict_wave_two_mod.toggle_hud", "vise-manage.py test"):
+                self.assertIn(token, test_text)
 
             val = run_cli("validate", str(luau_file), "--strict", "--json")
             self.assertEqual(val.returncode, 0, val.stdout + val.stderr)

@@ -1,5 +1,6 @@
 # Runs vise-mod-test on the sample mods: one whose tests pass, one with failing tests and a
-# script error, and one without tests.
+# script error, and one without tests. Then a new mod from the Luau scaffold, whose starter
+# tests must pass as generated.
 foreach(var RUNNER SAMPLES LIB NATIVES)
     if(NOT DEFINED ${var})
         message(FATAL_ERROR "${var} is required")
@@ -54,3 +55,23 @@ expect_not(failing "vise_test__")
 
 run_sample(empty 2)
 expect(empty "no tests found")
+
+if(DEFINED SCAFFOLD AND DEFINED WORK)
+    find_program(POWERSHELL NAMES pwsh powershell REQUIRED)
+    file(REMOVE_RECURSE "${WORK}")
+    execute_process(
+        COMMAND "${POWERSHELL}" -NoProfile -ExecutionPolicy Bypass -File "${SCAFFOLD}"
+            -Name "Starter Mod" -Language luau -OutDir "${WORK}"
+        RESULT_VARIABLE exit_code
+        OUTPUT_VARIABLE out
+        ERROR_VARIABLE err
+    )
+    if(NOT exit_code EQUAL 0)
+        message(FATAL_ERROR "the Luau scaffold failed (${exit_code})\n${out}\n${err}")
+    endif()
+    get_filename_component(SAMPLES "${WORK}" DIRECTORY)
+    get_filename_component(starter "${WORK}" NAME)
+    run_sample("${starter}" 0)
+    expect(starter "PASS tests/starter_mod.test.luau > starts ticking")
+    expect(starter "2 passed, 0 failed (1 file)")
+endif()

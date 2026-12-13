@@ -36,6 +36,8 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
             "-DSAMPLES=${CMAKE_CURRENT_SOURCE_DIR}/samples"
             "-DLIB=${PROJECT_SOURCE_DIR}/scripts/lib"
             "-DNATIVES=${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            "-DSCAFFOLD=${PROJECT_SOURCE_DIR}/scripts/create-vise-mod.ps1"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/starter-mod"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/check_mod_test.cmake"
     )
     set_tests_properties(vise.offline.mod_test.runner PROPERTIES TIMEOUT 60)
