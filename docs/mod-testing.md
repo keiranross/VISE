@@ -79,7 +79,7 @@ What to know:
 | `--seconds <n>` | Game seconds a file may run, 0.001 to 3600 (default 120). |
 | `--verbose` | Also print the scripts' `vise.log` lines. |
 | `--keep` | Keep each file's temporary copy of the mod, to look at what it wrote. |
-| `--runner <path>` | The `vise-mod-test` program to use. By default `vise-manage` uses a bundle's `bin/` or the newest one in a VISE build folder. |
+| `--runner <path>` | The `vise-mod-test` program to use. By default `vise-manage` uses a bundle's `bin/` or the newest one in a VISE build folder (`build/`, `build-linux/`, or one level down such as `build/luau-x64/`). |
 
 `vise-mod-test` is built with the Luau plugin (`-DVISE_BUILD_LUAU_PLUGIN=ON`) and ships in the offline Luau package's `bin/`, next to `scripts/lib` and the natives map it uses. It can also be run directly: `vise-mod-test <mod folder> [options]`.
 

@@ -5809,9 +5809,16 @@ def find_mod_test_runner(repo_root: Path, explicit: Optional[str] = None) -> Pat
     bundled = repo_root / "bin" / MOD_TEST_EXE
     if bundled.is_file():
         return bundled
+    # A build folder at the top (build/, build-linux/) or one level down (build/luau-x64/),
+    # with or without a configuration folder (Release/, Debug/).
     built = [
         p
-        for pattern in (f"*/hosts/mod-test/{MOD_TEST_EXE}", f"*/hosts/mod-test/*/{MOD_TEST_EXE}")
+        for pattern in (
+            f"*/hosts/mod-test/{MOD_TEST_EXE}",
+            f"*/hosts/mod-test/*/{MOD_TEST_EXE}",
+            f"*/*/hosts/mod-test/{MOD_TEST_EXE}",
+            f"*/*/hosts/mod-test/*/{MOD_TEST_EXE}",
+        )
         for p in repo_root.glob(pattern)
         if p.is_file()
     ]

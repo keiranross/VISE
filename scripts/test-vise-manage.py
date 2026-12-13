@@ -1001,6 +1001,16 @@ class ViseManageTests(unittest.TestCase):
             self.assertIn("--verbose", cmd)
             self.assertNotIn("--keep", cmd)
 
+            # A build folder one level down (docs/runner-integration.md builds into build/luau-x64).
+            nested = repo / "build" / "luau-x64" / "hosts" / "mod-test" / "Release" / mod.MOD_TEST_EXE
+            nested.parent.mkdir(parents=True)
+            nested.write_bytes(b"stub")
+            os.utime(new, (1_100_000_000, 1_100_000_000))
+            with patch.dict(os.environ, env_without, clear=True), patch.object(mod.subprocess, "run") as run:
+                run.return_value = subprocess.CompletedProcess([], 0)
+                self.assertEqual(mod.main(["test", str(mod_dir), "--repo", str(repo)]), 0)
+                self.assertEqual(Path(run.call_args.args[0][0]).resolve(), nested.resolve())
+
             # --runner wins over the build, and a missing one is an error.
             chosen = Path(tmp) / "elsewhere" / mod.MOD_TEST_EXE
             chosen.parent.mkdir()
