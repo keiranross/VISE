@@ -482,7 +482,8 @@ typedef struct vise_host_api_v1 {
         vise_handle_t *out_handle);
 
     /* Remove a hook previously created by register_hook. A call already inside
-     * the detour still finishes there. VISE_ERR_UNAVAILABLE means the function
+     * the detour still finishes there; once it returns VISE_OK no new call
+     * enters the detour. VISE_ERR_UNAVAILABLE means the function
      * could not be restored just now (something else patched over the hook, or
      * a thread is inside it); the hook stays in place and the handle stays
      * valid. */

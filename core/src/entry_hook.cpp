@@ -405,11 +405,31 @@ std::size_t code_bytes_at(const void* address, std::size_t wanted) noexcept
     return std::min<std::size_t>(wanted, end - start);
 }
 
-// The stub: jmp qword ptr [rip + 2], two int3, then the detour's address in
-// an aligned word disarm() can swap in one store. The trampoline follows.
-constexpr uint8_t stub_jump[] = {0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0xCC, 0xCC};
-constexpr std::size_t detour_slot_offset = sizeof(stub_jump);
+// Two pages: the first holds the stub and the trampoline and is made
+// executable; the second stays writable and holds the detour's address, so
+// pointing the stub elsewhere is one store that cannot fail.
+constexpr std::size_t code_bytes = hook_memory::block_size;
+constexpr std::size_t block_bytes = 2u * hook_memory::block_size;
+constexpr std::size_t detour_slot_offset = code_bytes;
 constexpr std::size_t trampoline_offset = 32u;
+// The stub: jmp qword ptr [rip + disp32] to that address, then two int3.
+constexpr uint32_t slot_disp = static_cast<uint32_t>(detour_slot_offset - 6u);
+constexpr uint8_t stub_jump[] = {0xFF, 0x25,
+                                 static_cast<uint8_t>(slot_disp),
+                                 static_cast<uint8_t>(slot_disp >> 8u),
+                                 static_cast<uint8_t>(slot_disp >> 16u),
+                                 static_cast<uint8_t>(slot_disp >> 24u),
+                                 0xCC, 0xCC};
+
+volatile LONG64* detour_slot(uint8_t* trampoline) noexcept
+{
+    return reinterpret_cast<volatile LONG64*>(trampoline - trampoline_offset + detour_slot_offset);
+}
+
+LONG64 slot_value(const void* address) noexcept
+{
+    return static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(address));
+}
 
 } // namespace
 
@@ -450,7 +470,7 @@ EntryHookResult EntryHook::install(void* target, void* detour, std::span<const u
         return refuse(EntryHookResult::unsupported,
                       "the function's first 5 bytes must lie within one aligned 8-byte word");
 
-    hook_memory::ExecutableBlock block(address);
+    hook_memory::ExecutableBlock block(address, block_bytes);
     uint8_t* const stub = block.data();
     int32_t displacement = 0;
     if (stub == nullptr || !hook_memory::rel32(address + EntryPlan::patch_len,
@@ -459,7 +479,7 @@ EntryHookResult EntryHook::install(void* target, void* detour, std::span<const u
         return refuse(EntryHookResult::no_memory, "no free memory within 2 GB of the function");
 
     // The jump lands on the stub, which goes to the detour with nothing changed.
-    // The block is page aligned, so the detour's address is too.
+    // The slot starts a page, so it is aligned for one 8-byte store.
     std::memcpy(stub, stub_jump, sizeof(stub_jump));
     const uint64_t detour64 = reinterpret_cast<std::uintptr_t>(detour);
     std::memcpy(stub + detour_slot_offset, &detour64, sizeof(detour64));
@@ -469,7 +489,7 @@ EntryHookResult EntryHook::install(void* target, void* detour, std::span<const u
                                              reinterpret_cast<std::uintptr_t>(trampoline), plan))
         return refuse(EntryHookResult::unsupported, reason);
     std::memcpy(trampoline, plan.code.data(), plan.code_len);
-    if (!block.make_executable())
+    if (!block.make_executable(code_bytes))
         return refuse(EntryHookResult::no_memory, "the hook's stub could not be made executable");
 
     std::array<uint8_t, EntryPlan::patch_len> jump{0xE9u};
@@ -484,6 +504,10 @@ EntryHookResult EntryHook::install(void* target, void* detour, std::span<const u
     if (!result.committed) {
         if (out_original != nullptr)
             (void)InterlockedExchangePointer(out_original, previous);
+        // The caller's bytes changed after the first check: the same answer.
+        if (result.differs_at < expected.size())
+            return refuse(EntryHookResult::bytes_differ,
+                          "the function does not start with the expected bytes");
         return refuse(EntryHookResult::busy, result.error);
     }
 
@@ -499,26 +523,24 @@ bool EntryHook::uninstall() noexcept
 {
     if (!installed())
         return false;
+    // From here new calls, and a thread already at the stub, run the original.
+    const LONG64 armed = InterlockedExchange64(detour_slot(trampoline_), slot_value(trampoline_));
     const auto result = hook_memory::patch_code(target_, bytes_.patched, 0u, bytes_.original);
-    if (result.committed) {
-        target_ = nullptr;
-        trampoline_ = nullptr;
+    if (!result.committed) {
+        // The jump stays, and so does the hook as it was.
+        (void)InterlockedExchange64(detour_slot(trampoline_), armed);
+        return false;
     }
-    return result.committed;
+    target_ = nullptr;
+    trampoline_ = nullptr;
+    return true;
 }
 
 bool EntryHook::disarm() noexcept
 {
     if (!installed())
         return false;
-    uint8_t* const slot = trampoline_ - trampoline_offset + detour_slot_offset;
-    DWORD protect = 0;
-    if (VirtualProtect(slot, sizeof(uint64_t), PAGE_EXECUTE_READWRITE, &protect) == 0)
-        return false;
-    (void)InterlockedExchange64(reinterpret_cast<volatile LONG64*>(slot),
-                                static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(trampoline_)));
-    DWORD ignored = 0;
-    (void)VirtualProtect(slot, sizeof(uint64_t), protect, &ignored);
+    (void)InterlockedExchange64(detour_slot(trampoline_), slot_value(trampoline_));
     return true;
 }
 

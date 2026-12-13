@@ -35,14 +35,18 @@ struct SwapResult {
     bool committed = false;
 };
 
+constexpr std::size_t no_difference = static_cast<std::size_t>(-1);
+
 struct PatchResult {
     const char* error = nullptr;
     bool committed = false;
+    // Where the expected bytes first differed, when that stopped the patch.
+    std::size_t differs_at = no_difference;
 
     bool ok() const noexcept { return error == nullptr; }
 };
 
-void* alloc_near(std::uintptr_t target) noexcept;
+void* alloc_near(std::uintptr_t target, std::size_t size = block_size) noexcept;
 void write_abs_jmp64(uint8_t* dst, std::uintptr_t address) noexcept;
 uint64_t read_code_word(std::uintptr_t word_addr) noexcept;
 SwapResult swap_code_word(std::uintptr_t word_addr, uint64_t expected, uint64_t desired) noexcept;
@@ -52,14 +56,15 @@ std::uintptr_t rel32_target(std::uintptr_t end, const uint8_t* operand) noexcept
 
 class ExecutableBlock {
 public:
-    explicit ExecutableBlock(std::uintptr_t address) noexcept
-        : data_(address != 0u ? alloc_near(address) : nullptr) {}
+    explicit ExecutableBlock(std::uintptr_t address, std::size_t size = block_size) noexcept
+        : data_(address != 0u ? alloc_near(address, size) : nullptr) {}
     ~ExecutableBlock() noexcept;
     ExecutableBlock(const ExecutableBlock&) = delete;
     ExecutableBlock& operator=(const ExecutableBlock&) = delete;
 
     uint8_t* data() const noexcept { return static_cast<uint8_t*>(data_); }
-    bool make_executable() const noexcept;
+    // Makes the first `length` bytes executable; the rest stays writable.
+    bool make_executable(std::size_t length = block_size) const noexcept;
     // Keep the block mapped for any threads still on their way through it.
     void retain() noexcept { data_ = nullptr; }
 

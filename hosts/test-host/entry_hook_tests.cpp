@@ -398,6 +398,8 @@ bool test_hooks_and_restores()
     CHECK(write_code_byte(entry + 4u, static_cast<uint8_t>(saved ^ 0x01u)));
     CHECK(!hook.uninstall() && hook.installed());
     CHECK(write_code_byte(entry + 4u, saved));
+    // A removal that failed leaves the hook working.
+    CHECK(fn(1, 2, 3) == 106);
 
     // Disarmed, the jump stays but calls go to the original; uninstall still works.
     CHECK(hook.disarm() && hook.installed() && entry[0] == 0xE9u);
@@ -412,12 +414,19 @@ bool test_hooks_and_restores()
     CHECK(trampoline(1, 2, 3) == 6);
 
     // Without expected bytes or an output, and removed by the destructor.
+    SumFn stub = nullptr;
     {
         EntryHook scoped;
         CHECK(scoped.install(entry, fn_ptr_to_void(&detour_sum)) == EntryHookResult::ok);
         CHECK(fn(1, 2, 3) == 106); // the detour still reads the earlier trampoline
+        int32_t rel = 0;
+        std::memcpy(&rel, entry + 1u, sizeof(rel));
+        stub = void_to_fn_ptr<SumFn>(entry + 5 + rel);
+        CHECK(stub(1, 2, 3) == 106);
     }
     CHECK(fn(1, 2, 3) == 6);
+    // A thread that was at the stub when the hook came out runs the original.
+    CHECK(stub(1, 2, 3) == 6);
     return true;
 }
 

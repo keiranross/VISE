@@ -31,14 +31,14 @@ bool align_up_checked(std::uintptr_t v, std::uintptr_t a, std::uintptr_t& out) n
     return true;
 }
 
-void* try_alloc_at(std::uintptr_t addr) noexcept
+void* try_alloc_at(std::uintptr_t addr, std::size_t size) noexcept
 {
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) == 0)
         return nullptr;
-    if (mbi.State != MEM_FREE || mbi.RegionSize < block_size)
+    if (mbi.State != MEM_FREE || mbi.RegionSize < size)
         return nullptr;
-    return VirtualAlloc(reinterpret_cast<void*>(addr), block_size, MEM_RESERVE | MEM_COMMIT,
+    return VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_RESERVE | MEM_COMMIT,
                         PAGE_READWRITE);
 }
 
@@ -72,9 +72,9 @@ void write_abs_jmp64(uint8_t* dst, std::uintptr_t address) noexcept
     std::memcpy(dst + 6u, &addr64, sizeof(addr64));
 }
 
-// Allocates block_size bytes within near_range of `target`: first below it,
+// Allocates `size` bytes within near_range of `target`: first below it,
 // nearest first, then above it.
-void* alloc_near(std::uintptr_t target) noexcept
+void* alloc_near(std::uintptr_t target, std::size_t size) noexcept
 {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
@@ -99,7 +99,7 @@ void* alloc_near(std::uintptr_t target) noexcept
         if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) == 0)
             break;
         if (mbi.State == MEM_FREE) {
-            if (void* p = try_alloc_at(addr))
+            if (void* p = try_alloc_at(addr, size))
                 return p;
         } else {
             // Skip the rest of this allocation in one step.
@@ -113,12 +113,12 @@ void* alloc_near(std::uintptr_t target) noexcept
 
     if (!align_up_checked(target, gran, addr))
         return nullptr;
-    while (hi >= block_size && addr <= hi - block_size) {
+    while (hi >= size && addr <= hi - size) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) == 0)
             break;
         if (mbi.State == MEM_FREE) {
-            if (void* p = try_alloc_at(addr))
+            if (void* p = try_alloc_at(addr, size))
                 return p;
             if (addr > std::numeric_limits<std::uintptr_t>::max() - gran)
                 break;
@@ -193,11 +193,11 @@ ExecutableBlock::~ExecutableBlock() noexcept
         (void)VirtualFree(data_, 0, MEM_RELEASE);
 }
 
-bool ExecutableBlock::make_executable() const noexcept
+bool ExecutableBlock::make_executable(std::size_t length) const noexcept
 {
     DWORD old_prot = 0;
-    return VirtualProtect(data_, block_size, PAGE_EXECUTE_READ, &old_prot) != 0 &&
-           FlushInstructionCache(GetCurrentProcess(), data_, block_size) != 0;
+    return VirtualProtect(data_, length, PAGE_EXECUTE_READ, &old_prot) != 0 &&
+           FlushInstructionCache(GetCurrentProcess(), data_, length) != 0;
 }
 
 PatchResult patch_code(uint8_t* site, std::span<const uint8_t> expected, std::size_t offset,
@@ -215,8 +215,10 @@ PatchResult patch_code(uint8_t* site, std::span<const uint8_t> expected, std::si
             Sleep(1);
             continue;
         }
-        if (std::memcmp(site, expected.data(), expected.size()) != 0)
-            return {"hook target bytes do not match", false};
+        if (std::memcmp(site, expected.data(), expected.size()) != 0) {
+            const auto first = std::mismatch(site, site + expected.size(), expected.begin()).first;
+            return {"hook target bytes do not match", false, static_cast<std::size_t>(first - site)};
+        }
         void* previous = nullptr;
         if (published != nullptr)
             previous = published->exchange(value, std::memory_order_acq_rel);

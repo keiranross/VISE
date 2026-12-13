@@ -934,7 +934,6 @@ vise_status_t Core::remove_hook(Plugin& owner, vise_handle_t handle) noexcept
 void Core::remove_hooks(Plugin& owner) noexcept
 {
     std::size_t left_behind = 0u;
-    std::size_t still_armed = 0u;
     {
         std::scoped_lock lock(hook_mutex_);
         for (auto& slot : hook_slots_) {
@@ -945,19 +944,18 @@ void Core::remove_hooks(Plugin& owner) noexcept
             // there: the module stays loaded (see Plugin::used_hooks).
             if (!slot.hook.uninstall()) {
                 ++left_behind;
-                if (!slot.hook.disarm())
-                    ++still_armed;
+                (void)slot.hook.disarm();
             }
             slot.owner = nullptr;
             --hook_count_;
         }
     }
     if (left_behind != 0u) {
-        char message[192];
+        char message[160];
         std::snprintf(message, sizeof(message),
-                      "%zu hook(s) of a stopped plugin could not be removed and stay in place; "
-                      "%zu of them still call its detour",
-                      left_behind, still_armed);
+                      "%zu hook(s) of a stopped plugin could not be removed; they stay in place "
+                      "and call the original function",
+                      left_behind);
         log(VISE_LOG_WARN, message);
     }
 }

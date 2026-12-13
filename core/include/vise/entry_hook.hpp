@@ -100,13 +100,15 @@ public:
                             const char** out_reason = nullptr) noexcept;
 
     // Puts the function's own five bytes back, but only while they still hold
-    // this hook's jump. Returns true once they are back.
+    // this hook's jump. Returns true once they are back; from then on no new
+    // call enters the detour, not even one already at the stub. On false the
+    // hook is left as it was.
     bool uninstall() noexcept;
 
     // For a hook that will not come out: new calls go to the original (the
     // trampoline) instead of the detour, and the jump stays. A call already
     // inside the detour finishes there; uninstall() still works later.
-    // Returns true once new calls skip the detour.
+    // Cannot fail on an installed hook; false only when none is installed.
     bool disarm() noexcept;
 
     bool installed() const noexcept { return target_ != nullptr; }
