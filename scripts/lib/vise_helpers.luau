@@ -34,7 +34,7 @@
 --        pcall(vise.native.call, "STREAMING::REQUEST_MODEL", "u64->", hash64)
 --        local ok, loaded = pcall(vise.native.call, "STREAMING::HAS_MODEL_LOADED", "u64->b", hash64)
 --
---      Reference C++ implementation: plugins/vise-menu/src/natives.hpp (`model_hash64`).
+--      Reference C++ implementation: sdk/include/vise_game.hpp (`vise::game::model_hash64`).
 --      Verified 1.0.2.1 examples are also pre-listed in `ViseHelpers.KNOWN_MODEL_HASHES`.
 
 local ViseHelpers = {}
@@ -186,7 +186,8 @@ function ViseHelpers.model_hash64(name: string): string
     local C1H, C1L = 0x87C37B91, 0x114253D5
     local C2H, C2L = 0x4CF5AD43, 0x2745937F
 
-    local lower = string.lower(name)
+    -- The game's model-name table folds A-Z to a-z and a backslash to a slash.
+    local lower = string.gsub(string.lower(name), "%\\", "/")
     local len = #lower
     local nblocks = math.floor(len / 16)
     local h1h, h1l = 0, 0

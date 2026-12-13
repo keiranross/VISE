@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **`ViseHelpers.model_hash64` (`scripts/lib/vise_helpers.luau`):** folded only A-Z, not `\` to `/` like the game, `vise.mm3_64` and the SDK, so a model name with a backslash gave a hash no model has. Covered by `vise.offline.luau_ecosystem_menu_bridge_and_libs`, which now checks the library against `vise.mm3_64`.
+
 ---
 
 ## [0.5.0] - 2026-12-13

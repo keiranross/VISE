@@ -5500,6 +5500,32 @@ bool menu_bridge_and_libs_tests()
         CHECK(read_file_text(lib_src_dir / "math_helpers.luau", math_src));
         CHECK(read_file_text(lib_src_dir / "menu_bridge.luau", bridge_src));
 
+        // ViseHelpers.model_hash64 (pure Luau) must match vise.mm3_64 and the game's
+        // model-name table: A-Z fold to a-z and a backslash folds to a slash.
+        {
+            std::string helpers_src;
+            CHECK(read_file_text(lib_src_dir / "vise_helpers.luau", helpers_src));
+            TempDir helpers("helpers-hash");
+            CHECK(!helpers.path.empty());
+            CHECK(std::filesystem::create_directories(helpers.path / "lib"));
+            CHECK(helpers.write("lib/vise_helpers.luau", helpers_src));
+            CHECK(helpers.write("hash.luau", R"(
+                local H = require("vise_helpers")
+                local bs = string.char(92)
+                assert(H.model_hash64("banshee") == "0x4892BE1F9E76DE37")
+                for _, name in { "adder", "BANSHEE", "a_name_longer_than_16_bytes", "a" .. bs .. "b",
+                                 "props" .. bs .. "Crate", "folder" .. bs .. "a_name_past_sixteen" } do
+                    assert(H.model_hash64(name) == vise.mm3_64(name), name)
+                end
+                vise.log("helpers hash ok")
+            )"));
+            Host host;
+            CHECK(host.start() && host.watch(helpers.path) == VISE_OK);
+            CHECK(host.core.dispatch(0.25) == VISE_OK && host.core.dispatch(0.25) == VISE_OK);
+            CHECK(host.logs.reload_failures == 0u && host.logs.last_info() == "helpers hash ok");
+            host.plugin.stop();
+        }
+
         // A newly loaded bridge must ignore the last command left on disk.
         // Simulate the mailbox without touching the user's menu files.
         {
