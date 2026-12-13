@@ -679,7 +679,9 @@ int call_time_library(lua_State* vm, const char* name)
 // Luau's os library casts these numbers to int or time_t without checking them, which is
 // undefined behaviour for NaN, infinities and values out of range: refuse those first.
 constexpr double max_time_seconds = 1e15;    // ~31 million years either side of 1970
-constexpr double max_date_field = 1e9;       // year, month, ... as Luau's int fields allow
+// Luau's os.time works the date out in int arithmetic (365 * year, months folded into the
+// year); fields within 10^6 keep that well inside int.
+constexpr double max_date_field = 1e6;
 
 void check_time_arg(lua_State* vm, int idx)
 {
@@ -704,10 +706,10 @@ int time_now(lua_State* vm)
         }
     }
     const int results = call_time_library(vm, "time");
-    // Luau answers nil when the C library cannot convert the date (on Windows, a local time
-    // before 1970 or after 3000); say so instead of handing back a nil the types do not allow.
+    // Luau reads the fields as UTC and answers nil for a date before 1970, on every system;
+    // say so instead of handing back a nil the types do not allow.
     if (results > 0 && lua_isnil(vm, -1))
-        luaL_errorL(vm, "vise.time.now: this date cannot be turned into a time on this system");
+        luaL_errorL(vm, "vise.time.now: dates before 1970 cannot be turned into a time");
     return results;
 }
 

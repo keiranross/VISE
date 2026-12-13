@@ -11362,18 +11362,24 @@ bool script_basics_tests()
             end
             assert(refused(vise.time.now, {year = 0 / 0, month = 1, day = 1}))
             assert(refused(vise.time.now, {year = 1e12, month = 1, day = 1}))
+            assert(refused(vise.time.now, {year = 1e8, month = 1, day = 1})) -- would overflow Luau's int date maths
+            assert(refused(vise.time.now, {year = 2026, month = 1e8, day = 1}))
+            assert(vise.time.now({year = 1970, month = 1, day = 2, hour = 0}) == 86400) -- fields are UTC
             assert(refused(vise.time.now, {year = 2026, month = 1, day = 1, sec = math.huge}))
             assert(refused(vise.time.date, "%Y", 0 / 0))
             assert(refused(vise.time.date, "%Y", 1e300))
             assert(refused(vise.time.diff, 0 / 0, 1))
             assert(refused(vise.time.diff, 1, -math.huge))
             assert(vise.time.now({year = 2026, month = 13, day = 1}) > 1700000000) -- out-of-range months still roll over
-            -- A time the C library cannot convert (Windows: before 1970, after 3000) raises an
-            -- error that says so, never a nil the types do not allow.
+            -- A date before 1970 cannot be turned into a time on any system (Luau works it out
+            -- itself); it raises an error, never a nil the types do not allow.
+            local ok_old, err_old = pcall(vise.time.now, {year = 1900, month = 1, day = 1})
+            assert(not ok_old and string.find(tostring(err_old), "before 1970", 1, true), tostring(err_old))
+            -- A time the C library cannot show as a date (Windows: before 1970, after 3000)
+            -- raises an error that says so.
             for _, convert in {
                 function() return vise.time.date("!%Y", -1e9) end,
                 function() return vise.time.date("!*t", -1e9) end,
-                function() return vise.time.now({year = 1900, month = 1, day = 1}) end,
             } do
                 local ok, result = pcall(convert)
                 assert((ok and result ~= nil) or (not ok and string.find(tostring(result), "on this system", 1, true)),
