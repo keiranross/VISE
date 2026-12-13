@@ -11469,7 +11469,7 @@ bool debug_draw_tests()
                 Debug.text(ped, "suspect")
                 Debug.line(ped, { 2, 10, 0 })
                 Debug.line({ 0, -10, 0 }, { 0, 10, 0 }) -- partly behind the camera
-            elseif n == 12 then
+            elseif n == 12 or n == 13 then
                 for _ = 1, 300 do
                     Debug.sphere({ 0, 10, 0 }, 1)
                 end
@@ -11479,6 +11479,9 @@ bool debug_draw_tests()
             elseif n == 16 then
                 assert(Debug.enabled() == false)
                 Debug.set_enabled(true)
+                for _ = 1, 2100 do
+                    Debug.point({ 0, 10, 0 }, { seconds = 60 })
+                end
             elseif n == 18 then
                 Debug.point({ 0, 10, 0 })
                 Debug.clear()
@@ -11581,13 +11584,15 @@ bool debug_draw_tests()
         // Old rows turn grey after two seconds without an update.
         CHECK(close_to(ui.find("12.500")->r, 0.55f));
 
-        // 300 spheres: 28 fit in one tick's 4096 points, the rest wait and the panel says so.
+        // 300 one-frame spheres on two ticks: 28 fit in a tick's 4096 points. The rest are not
+        // drawn late (their frame is over) and do not pile up; the panel says how many were left out.
         CHECK(frame(13));
         CHECK(ui.lines.size() == 28u * 72u);
-        CHECK(ui.find("272 shapes waiting") != nullptr);
+        CHECK(ui.find("272 shapes not drawn") != nullptr);
+        CHECK(ui.find("shapes waiting") == nullptr);
         CHECK(frame(14));
         CHECK(ui.lines.size() == 28u * 72u);
-        CHECK(ui.find("244 shapes waiting") != nullptr);
+        CHECK(ui.find("272 shapes not drawn") != nullptr);
 
         // Turned off on tick 15: nothing drawn; back on at tick 16, the waiting shapes are gone.
         CHECK(frame(15));
@@ -11596,6 +11601,13 @@ bool debug_draw_tests()
         CHECK(ui.lines.empty());
         CHECK(ui.find("speed") != nullptr);
         CHECK(ui.find("shapes waiting") == nullptr);
+
+        // 2100 points for 60 s: 2048 are kept (the queue's cap), 682 of them fit this tick and
+        // the rest wait their turn; the 52 over the cap are left out.
+        CHECK(frame(17));
+        CHECK(ui.lines.size() == 682u * 3u);
+        CHECK(ui.find("1366 shapes waiting") != nullptr);
+        CHECK(ui.find("52 shapes not drawn") != nullptr);
 
         // clear() removes queued shapes and the panel rows.
         CHECK(frame(19));

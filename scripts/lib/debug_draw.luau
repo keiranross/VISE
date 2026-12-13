@@ -47,6 +47,7 @@ local NAMED: { [string]: Color } = {
 }
 local DEFAULT_COLOR = NAMED.green
 local MAX_POINTS = 4096
+local MAX_QUEUED = 2048 -- shapes kept at once; more are left out
 local MAX_PIECES = 16
 local PIECE_METRES = 2.0
 local CIRCLE_SEGMENTS = 24
@@ -73,7 +74,9 @@ local watches: { [string]: { text: string, at: number } } = {}
 local watch_order: { string } = {}
 local enabled = true
 local clock = 0
-local waiting = 0 -- shapes not projected last tick (over MAX_POINTS)
+local waiting = 0 -- timed shapes not projected last tick (over MAX_POINTS), tried again next tick
+local skipped = 0 -- shapes left out last tick: one-frame shapes over MAX_POINTS, and adds past MAX_QUEUED
+local refused = 0 -- adds past MAX_QUEUED since the last tick
 local bx, by = buffer.create(8), buffer.create(8)
 
 local function color_of(c: any): Color
@@ -106,6 +109,10 @@ local function where(p: any): (any, number, number, number)
 end
 
 local function add(kind: string, anchor: any, points: { number }, opts: Options?, text: string?, ends: { any }?)
+    if #queue >= MAX_QUEUED then
+        refused += 1
+        return
+    end
     local o: any = opts or {}
     local seconds = tonumber(o.seconds) or 0
     table.insert(queue, {
@@ -277,6 +284,7 @@ end
 -- Removes every shape and panel row.
 function Debug.clear()
     table.clear(queue)
+    refused, skipped, waiting = 0, 0, 0
     table.clear(lines)
     table.clear(labels)
     table.clear(watches)
@@ -330,6 +338,8 @@ local function step(dt: number)
     table.clear(lines)
     table.clear(labels)
     waiting = 0
+    skipped = refused
+    refused = 0
     if not enabled then
         table.clear(queue)
         return
@@ -361,8 +371,12 @@ local function step(dt: number)
         local points = shape.points
         local needed = #points // 3
         if needed > budget then
-            waiting += 1
-            table.insert(keep, shape) -- try again next tick
+            if shape.expires ~= nil then
+                waiting += 1
+                table.insert(keep, shape) -- try again next tick
+            else
+                skipped += 1 -- its frame is over: drawing it later would show a stale place
+            end
             continue
         end
         budget -= needed
@@ -446,7 +460,7 @@ local function hud()
         vise.ui.draw_rect(x - 4, y - 2, tw + 8, th + 4, 0, 0, 0, 0.55, 3)
         vise.ui.draw_text(x, y, text, labels[i + 3], labels[i + 4], labels[i + 5], labels[i + 6])
     end
-    local rows = #watch_order + (if waiting > 0 then 1 else 0)
+    local rows = #watch_order + (if waiting > 0 then 1 else 0) + (if skipped > 0 then 1 else 0)
     if rows == 0 then
         return
     end
@@ -467,6 +481,10 @@ local function hud()
     end
     if waiting > 0 then
         vise.ui.draw_text(PANEL_X, y, string.format("debug_draw: %d shapes waiting", waiting), 1, 0.6, 0.2, 1)
+        y += ROW_HEIGHT
+    end
+    if skipped > 0 then
+        vise.ui.draw_text(PANEL_X, y, string.format("debug_draw: %d shapes not drawn (too many)", skipped), 1, 0.4, 0.3, 1)
     end
 end
 

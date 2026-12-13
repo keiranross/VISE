@@ -14,7 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   world lines, boxes, spheres, points and labels (at a place or following an entity, for one frame or a
   number of seconds) and a panel of live values (`Debug.watch(name, value)`), drawn on the VISE overlay.
   Lines are split into pieces so a line that leaves the screen is drawn up to the edge, and the panel
-  says when more was queued than fits in a tick. New `vise.offline.luau_ecosystem_debug_draw` scenario
+  says when more was queued than fits in a tick (one-frame shapes over the budget are left out rather than
+  drawn late, and at most 2048 shapes are kept). New `vise.offline.luau_ecosystem_debug_draw` scenario
   and a cookbook section.
 
 ---

@@ -583,7 +583,7 @@ How it works and what to know:
 
 - Requiring it registers the library's own `vise.on_tick` and `vise.ui.on_hud` handlers. Each tick it turns what was queued since the last tick into screen lines with `GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD`, and the HUD draws them, so a shape appears one tick after you queue it.
 - A shape with `seconds = 0` is drawn once. Code that runs with `vise.wait()` between frames should pass `seconds` or call it every tick.
-- It projects at most 4096 points a tick. Anything over that waits for the next tick, and the panel shows how many shapes are waiting.
+- It projects at most 4096 points a tick. A one-frame shape over that is left out (its frame is over, so drawing it later would show an old place); a shape with `seconds` waits for the next tick. It keeps at most 2048 shapes at once. The panel shows how many shapes are waiting and how many were not drawn.
 - It needs the VISE overlay. Without the game (offline tests) nothing is drawn in the world, while the values panel still works.
 - Everything is the script's own: it disappears when the script unloads or reloads.
 
