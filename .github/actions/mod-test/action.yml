@@ -1,0 +1,101 @@
+name: VISE mod tests
+description: >
+  Runs a Luau mod's tests (tests/*.test.luau) offline against a fake game with vise-mod-test,
+  built from the VISE version this action is used from. Failures show as annotations on the
+  test lines. Runs on Windows runners.
+
+inputs:
+  path:
+    description: The mod's scripts folder, relative to the workspace.
+    required: false
+    default: .
+  tests:
+    description: Folder with the *.test.luau files, relative to the workspace (default <path>/tests).
+    required: false
+    default: ''
+  filter:
+    description: Only report tests whose name contains this text.
+    required: false
+    default: ''
+  seconds:
+    description: Game seconds each test file may run before it counts as stuck (default 120).
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Check the runner
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        echo "::error::The VISE mod test action needs a Windows runner (runs-on: windows-latest)."
+        exit 1
+
+    - name: Find the VISE sources
+      id: vise
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $root = (Resolve-Path -LiteralPath (Join-Path $env:GITHUB_ACTION_PATH '../../..')).Path
+        # The build only changes with the C++ and CMake sources, so they make the cache key.
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $files = Get-ChildItem -LiteralPath $root -Recurse -File -Include '*.c', '*.cpp', '*.h', '*.hpp', '*.cmake', '*.in', 'CMakeLists.txt' |
+            Where-Object { $_.FullName.Substring($root.Length) -notmatch '^[\\/](\.git|build)[\\/]' } |
+            Sort-Object FullName
+        $stream = [System.IO.MemoryStream]::new()
+        foreach ($file in $files) {
+            $line = [System.Text.Encoding]::UTF8.GetBytes($file.FullName.Substring($root.Length) + ':' +
+                (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash + "`n")
+            $stream.Write($line, 0, $line.Length)
+        }
+        $key = [System.BitConverter]::ToString($sha.ComputeHash($stream.ToArray())).Replace('-', '').Substring(0, 32)
+        "root=$root" >> $env:GITHUB_OUTPUT
+        "key=$key" >> $env:GITHUB_OUTPUT
+        "bin=$(Join-Path $env:RUNNER_TEMP 'vise-mod-test-bin')" >> $env:GITHUB_OUTPUT
+
+    - name: Restore vise-mod-test
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.vise.outputs.bin }}
+        key: vise-mod-test-${{ runner.os }}-${{ steps.vise.outputs.key }}
+
+    - name: Build vise-mod-test
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        VISE_ROOT: ${{ steps.vise.outputs.root }}
+        VISE_BIN: ${{ steps.vise.outputs.bin }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $build = Join-Path $env:RUNNER_TEMP 'vise-mod-test-build'
+        cmake -S $env:VISE_ROOT -B $build -G 'Visual Studio 17 2022' -A x64 -DVISE_BUILD_LUAU_PLUGIN=ON
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cmake --build $build --config Release --target vise_mod_test --parallel
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        [void][System.IO.Directory]::CreateDirectory($env:VISE_BIN)
+        Copy-Item -LiteralPath (Join-Path $build 'hosts/mod-test/Release/vise-mod-test.exe') -Destination $env:VISE_BIN
+        Copy-Item -LiteralPath (Join-Path $build 'hosts/mod-test/Release/vise-luau.asi') -Destination $env:VISE_BIN
+
+    - name: Run the mod's tests
+      shell: pwsh
+      env:
+        VISE_ROOT: ${{ steps.vise.outputs.root }}
+        VISE_BIN: ${{ steps.vise.outputs.bin }}
+        MOD_PATH: ${{ inputs.path }}
+        MOD_TESTS: ${{ inputs.tests }}
+        MOD_FILTER: ${{ inputs.filter }}
+        MOD_SECONDS: ${{ inputs.seconds }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $arguments = @(
+            (Join-Path $env:GITHUB_WORKSPACE $env:MOD_PATH),
+            '--lib', (Join-Path $env:VISE_ROOT 'scripts/lib'),
+            '--natives', (Join-Path $env:VISE_ROOT 'profiles/natives.1.0.2.1.json')
+        )
+        if ($env:MOD_TESTS) { $arguments += @('--tests', (Join-Path $env:GITHUB_WORKSPACE $env:MOD_TESTS)) }
+        if ($env:MOD_FILTER) { $arguments += @('--filter', $env:MOD_FILTER) }
+        if ($env:MOD_SECONDS) { $arguments += @('--seconds', $env:MOD_SECONDS) }
+        & (Join-Path $env:VISE_BIN 'vise-mod-test.exe') @arguments
+        exit $LASTEXITCODE

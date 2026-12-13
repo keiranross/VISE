@@ -1,0 +1,881 @@
+// vise-mod-test: runs a Luau mod's tests offline against a fake game.
+//
+// Each `<tests>/*.test.luau` file runs in a fresh copy of the mod's scripts folder with the
+// first-party Luau plugin and a fake game: every native in the natives map answers with zeros
+// unless the test fakes it (scripts/lib/vise_test.luau talks to this runner over vise.events).
+// The exit code is 0 when every test passed, 1 when one failed, 2 when the run could not start.
+
+#include <vise/native_registry.hpp>
+#include <vise/offline_core.hpp>
+#include <vise/offline_plugin.hpp>
+#include <vise.hpp>
+#include <vise_luau.h>
+
+#include "../../plugins/luau/src/storage.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <exception>
+#include <filesystem>
+#include <initializer_list>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#if defined(_WIN32)
+#  include <windows.h>
+#else
+#  include <unistd.h>
+#endif
+
+namespace {
+
+namespace fs = std::filesystem;
+using vise::luau::DataArray;
+using vise::luau::DataObject;
+using vise::luau::DataValue;
+
+constexpr std::size_t max_recorded_calls = 64;
+constexpr std::size_t max_reply_calls = 64;
+constexpr std::size_t max_log_lines = 4096;
+constexpr const char* test_prefix = "vise_test__";
+
+std::string utf8(const fs::path& path)
+{
+    const auto text = path.generic_u8string();
+    return std::string(text.begin(), text.end());
+}
+
+fs::path from_utf8(const std::string& text)
+{
+    return fs::path(std::u8string(text.begin(), text.end()));
+}
+
+fs::path executable_path()
+{
+#if defined(_WIN32)
+    std::vector<wchar_t> buffer(32768);
+    const auto length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length >= buffer.size())
+        throw std::runtime_error("could not locate the vise-mod-test executable");
+    return fs::path(buffer.data(), buffer.data() + length);
+#else
+    return fs::canonical("/proc/self/exe");
+#endif
+}
+
+bool read_text(const fs::path& path, std::string& out)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        return false;
+    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return !in.bad();
+}
+
+bool write_text(const fs::path& path, std::string_view text)
+{
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(out);
+}
+
+std::vector<std::string> split_types(std::string_view list)
+{
+    std::vector<std::string> out;
+    std::string current;
+    for (const char c : list) {
+        if (c == ',') {
+            out.push_back(current);
+            current.clear();
+        } else if (c != ' ' && c != '\t') {
+            current.push_back(c);
+        }
+    }
+    if (!current.empty() || !out.empty())
+        out.push_back(current);
+    return out;
+}
+
+const DataValue* field(const DataValue& object, const char* name)
+{
+    if (!object.is_object())
+        return nullptr;
+    const auto& map = std::get<DataObject>(object.value);
+    const auto it = map.find(name);
+    return it == map.end() ? nullptr : &it->second;
+}
+
+std::string text_field(const DataValue& object, const char* name)
+{
+    const auto* v = field(object, name);
+    return (v != nullptr && v->is_string()) ? std::get<std::string>(v->value) : std::string{};
+}
+
+uint32_t f32_bits(double value)
+{
+    return std::bit_cast<uint32_t>(static_cast<float>(value));
+}
+
+double from_f32_bits(uint64_t cell)
+{
+    return static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>(cell)));
+}
+
+// Turns typed values into native return cells, the way the Luau plugin reads them back.
+bool encode_returns(std::string_view kind, const DataArray& values, std::vector<uint64_t>& cells,
+                    std::string& error)
+{
+    std::size_t next = 0;
+    const auto number = [&](double& out) -> bool {
+        if (next >= values.size()) {
+            error = "fewer values than the types '" + std::string(kind) + "' need";
+            return false;
+        }
+        const auto& v = values[next++];
+        if (v.is_bool()) {
+            out = std::get<bool>(v.value) ? 1.0 : 0.0;
+            return true;
+        }
+        if (!v.is_number() || !std::isfinite(std::get<double>(v.value))) {
+            error = "value " + std::to_string(next) + " must be a number";
+            return false;
+        }
+        out = std::get<double>(v.value);
+        return true;
+    };
+    cells.clear();
+    for (const auto& type : split_types(kind)) {
+        double a = 0, b = 0, c = 0;
+        if (type == "i32" || type == "int") {
+            if (!number(a))
+                return false;
+            cells.push_back(static_cast<uint32_t>(static_cast<int32_t>(a)));
+        } else if (type == "u32") {
+            if (!number(a))
+                return false;
+            cells.push_back(static_cast<uint32_t>(a));
+        } else if (type == "i64") {
+            if (!number(a))
+                return false;
+            cells.push_back(static_cast<uint64_t>(static_cast<int64_t>(a)));
+        } else if (type == "u64") {
+            if (!number(a))
+                return false;
+            cells.push_back(static_cast<uint64_t>(a));
+        } else if (type == "f32" || type == "float") {
+            if (!number(a))
+                return false;
+            cells.push_back(f32_bits(a));
+        } else if (type == "b" || type == "bool") {
+            if (!number(a))
+                return false;
+            cells.push_back(a != 0.0 ? 1u : 0u);
+        } else if (type == "h" || type == "handle") {
+            if (!number(a))
+                return false;
+            cells.push_back(static_cast<uint64_t>(a));
+            cells.push_back(0u);
+        } else if (type == "v3" || type == "vec3") {
+            if (!number(a) || !number(b) || !number(c))
+                return false;
+            cells.push_back(static_cast<uint64_t>(f32_bits(a)) | (static_cast<uint64_t>(f32_bits(b)) << 32u));
+            cells.push_back(f32_bits(c));
+        } else {
+            error = "unknown return type '" + type + "' (use i32, u32, i64, u64, f32, b, h or v3)";
+            return false;
+        }
+    }
+    if (cells.size() > vise::core::NativeCallContext::max_native_returns) {
+        error = "a native returns at most 4 cells";
+        return false;
+    }
+    if (next != values.size()) {
+        error = "more values than the types '" + std::string(kind) + "' take";
+        return false;
+    }
+    return true;
+}
+
+// Reads recorded argument cells with a signature's argument types.
+bool decode_args(std::string_view signature, const std::vector<uint64_t>& cells, DataArray& out,
+                 std::string& error)
+{
+    std::size_t next = 0;
+    out.clear();
+    if (signature.empty()) {
+        for (const auto cell : cells)
+            out.emplace_back(static_cast<double>(cell));
+        return true;
+    }
+    const auto take = [&]() -> uint64_t { return next < cells.size() ? cells[next++] : 0u; };
+    for (const auto& type : split_types(signature)) {
+        if (type == "i32" || type == "int") {
+            out.emplace_back(static_cast<double>(static_cast<int32_t>(static_cast<uint32_t>(take()))));
+        } else if (type == "u32") {
+            out.emplace_back(static_cast<double>(static_cast<uint32_t>(take())));
+        } else if (type == "i64") {
+            out.emplace_back(static_cast<double>(static_cast<int64_t>(take())));
+        } else if (type == "u64" || type == "buf" || type == "ptr") {
+            out.emplace_back(static_cast<double>(take()));
+        } else if (type == "f32" || type == "float") {
+            out.emplace_back(from_f32_bits(take()));
+        } else if (type == "b" || type == "bool") {
+            out.emplace_back(static_cast<uint32_t>(take()) != 0u);
+        } else if (type == "h" || type == "handle") {
+            const uint64_t lo = take();
+            (void)take();
+            out.emplace_back(static_cast<double>(lo));
+        } else if (type == "v3" || type == "vec3") {
+            const uint64_t xy = take();
+            const uint64_t z = take();
+            DataObject v;
+            v["x"] = DataValue(from_f32_bits(xy));
+            v["y"] = DataValue(from_f32_bits(xy >> 32u));
+            v["z"] = DataValue(from_f32_bits(z));
+            out.emplace_back(std::move(v));
+        } else {
+            error = "unknown argument type '" + type + "' (use i32, u32, i64, u64, f32, b, h, v3 or buf)";
+            return false;
+        }
+    }
+    return true;
+}
+
+struct FakeNative {
+    uint64_t hash = 0;
+    std::string name;
+    bool faked = false;
+    std::vector<uint64_t> returns;
+    std::deque<std::vector<uint64_t>> calls;
+};
+
+struct Result {
+    std::string name;
+    bool ok = false;
+    std::string message;
+};
+
+// The fake game and what one test file reported.
+struct Game {
+    std::vector<std::unique_ptr<FakeNative>> natives;
+    std::map<std::string, FakeNative*, std::less<>> by_name;
+    std::vector<std::string> logs;
+    std::vector<std::string> script_errors;
+    std::vector<Result> results;
+    bool done = false;
+    bool verbose = false;
+    bool error_detail = false; // the last error line began a script failure
+    const vise_host_api_v1* host = nullptr;
+    vise_handle_t subscriptions[7]{};
+
+    void reset_fakes()
+    {
+        for (auto& n : natives) {
+            n->faked = false;
+            n->returns.clear();
+            n->calls.clear();
+        }
+    }
+};
+
+Game* active_game = nullptr;
+
+vise_status_t fake_native(void* user, vise::core::NativeCallContext& ctx) noexcept
+{
+    auto& native = *static_cast<FakeNative*>(user);
+    try {
+        std::vector<uint64_t> args(ctx.args.begin(), ctx.args.begin() + ctx.arg_count);
+        if (native.calls.size() >= max_recorded_calls)
+            native.calls.pop_front();
+        native.calls.push_back(std::move(args));
+    } catch (...) {
+    }
+    if (native.faked) {
+        ctx.return_count = static_cast<uint32_t>(native.returns.size());
+        for (std::size_t i = 0; i < native.returns.size(); ++i)
+            ctx.returns[i] = native.returns[i];
+    }
+    return VISE_OK;
+}
+
+void log_sink(void* user, vise_log_level_t level, vise_str_view_t message) noexcept
+{
+    auto& game = *static_cast<Game*>(user);
+    try {
+        const std::string text = message.data ? std::string(message.data, message.len) : std::string{};
+        if (level >= VISE_LOG_ERROR) {
+            // A script failure is a "Luau ... failed" line, then the error and stack lines.
+            if (text.starts_with("Luau ")) {
+                game.script_errors.push_back(text);
+                game.error_detail = true;
+            } else if (game.error_detail && !game.script_errors.empty()) {
+                game.script_errors.back() += "\n     " + text;
+            }
+            std::fprintf(stdout, "  [error] %s\n", text.c_str());
+        } else if (level == VISE_LOG_WARN) {
+            game.error_detail = false;
+            std::fprintf(stdout, "  [warning] %s\n", text.c_str());
+        } else {
+            game.error_detail = false;
+            if (game.logs.size() < max_log_lines)
+                game.logs.push_back(text);
+            if (game.verbose)
+                std::fprintf(stdout, "  [log] %s\n", text.c_str());
+        }
+    } catch (...) {
+    }
+}
+
+void reply(Game& game, const DataValue& payload)
+{
+    std::string json;
+    if (!vise::luau::serialize_json(payload, json, VISE_EVENT_MAX_PAYLOAD_BYTES)) {
+        DataObject too_big;
+        too_big["error"] = DataValue(std::string("the answer is too large; ask for fewer calls"));
+        (void)vise::luau::serialize_json(DataValue(std::move(too_big)), json, VISE_EVENT_MAX_PAYLOAD_BYTES);
+    }
+    (void)vise::Host(game.host).emit_event("vise_test:reply", json);
+}
+
+void reply_error(Game& game, std::string message)
+{
+    DataObject o;
+    o["error"] = DataValue(std::move(message));
+    reply(game, DataValue(std::move(o)));
+}
+
+FakeNative* find_native(Game& game, const std::string& name)
+{
+    const auto it = game.by_name.find(name);
+    return it == game.by_name.end() ? nullptr : it->second;
+}
+
+void on_test_event(void* user, vise_str_view_t name_view, vise_str_view_t payload_view) noexcept
+{
+    auto& game = *static_cast<Game*>(user);
+    try {
+        const std::string_view name(name_view.data ? name_view.data : "", name_view.len);
+        DataValue payload;
+        if (payload_view.len != 0 &&
+            !vise::luau::parse_json(std::string_view(payload_view.data, payload_view.len), payload,
+                                    VISE_EVENT_MAX_PAYLOAD_BYTES)) {
+            reply_error(game, "the runner could not read the request");
+            return;
+        }
+        if (name == "vise_test:fake") {
+            const auto native_name = text_field(payload, "native");
+            auto* native = find_native(game, native_name);
+            if (native == nullptr) {
+                reply_error(game, "unknown native '" + native_name + "'");
+                return;
+            }
+            const auto* list = field(payload, "values");
+            const DataArray empty;
+            const auto& values = (list != nullptr && list->is_array()) ? std::get<DataArray>(list->value) : empty;
+            std::vector<uint64_t> cells;
+            std::string error;
+            if (!encode_returns(text_field(payload, "kind"), values, cells, error)) {
+                reply_error(game, native_name + ": " + error);
+                return;
+            }
+            native->faked = true;
+            native->returns = std::move(cells);
+            reply(game, DataValue(DataObject{}));
+        } else if (name == "vise_test:unfake") {
+            const auto native_name = text_field(payload, "native");
+            auto* native = find_native(game, native_name);
+            if (native == nullptr) {
+                reply_error(game, "unknown native '" + native_name + "'");
+                return;
+            }
+            native->faked = false;
+            native->returns.clear();
+            reply(game, DataValue(DataObject{}));
+        } else if (name == "vise_test:reset") {
+            game.reset_fakes();
+            reply(game, DataValue(DataObject{}));
+        } else if (name == "vise_test:calls") {
+            const auto native_name = text_field(payload, "native");
+            auto* native = find_native(game, native_name);
+            if (native == nullptr) {
+                reply_error(game, "unknown native '" + native_name + "'");
+                return;
+            }
+            DataArray calls;
+            const std::size_t skip =
+                native->calls.size() > max_reply_calls ? native->calls.size() - max_reply_calls : 0u;
+            for (std::size_t i = skip; i < native->calls.size(); ++i) {
+                DataArray args;
+                std::string error;
+                if (!decode_args(text_field(payload, "signature"), native->calls[i], args, error)) {
+                    reply_error(game, native_name + ": " + error);
+                    return;
+                }
+                calls.emplace_back(std::move(args));
+            }
+            DataObject o;
+            o["calls"] = DataValue(std::move(calls));
+            reply(game, DataValue(std::move(o)));
+        } else if (name == "vise_test:logged") {
+            const auto text = text_field(payload, "text");
+            double count = 0;
+            for (const auto& line : game.logs) {
+                if (!text.empty() && line.find(text) != std::string::npos)
+                    ++count;
+            }
+            DataObject o;
+            o["count"] = DataValue(count);
+            reply(game, DataValue(std::move(o)));
+        } else if (name == "vise_test:result") {
+            Result r;
+            r.name = text_field(payload, "name");
+            const auto* ok = field(payload, "ok");
+            r.ok = ok != nullptr && ok->is_bool() && std::get<bool>(ok->value);
+            r.message = text_field(payload, "message");
+            game.results.push_back(std::move(r));
+        } else if (name == "vise_test:done") {
+            game.done = true;
+        }
+    } catch (...) {
+    }
+}
+
+vise_status_t VISE_CALL fake_game_init(const vise_host_api_v1* host, vise_plugin_info_v1* info) noexcept
+{
+    const vise::Host api(host);
+    if (const auto st = api.check(); st != VISE_OK)
+        return st;
+    if (active_game == nullptr || !api.has_events())
+        return VISE_ERR_NOT_SUPPORTED;
+    if (const auto st = vise::fill_info(info, "vise-mod-test", "1.0.0", "VISE"); st != VISE_OK)
+        return st;
+    active_game->host = host;
+    const char* names[] = {"vise_test:fake", "vise_test:unfake", "vise_test:reset", "vise_test:calls",
+                           "vise_test:logged", "vise_test:result", "vise_test:done"};
+    for (std::size_t i = 0; i < std::size(names); ++i) {
+        if (const auto st = api.subscribe_event(names[i], on_test_event, active_game,
+                                                &active_game->subscriptions[i]);
+            st != VISE_OK)
+            return st;
+    }
+    return VISE_OK;
+}
+
+void VISE_CALL fake_game_shutdown(const vise_host_api_v1* host) noexcept
+{
+    if (active_game == nullptr || active_game->host != host)
+        return;
+    const vise::Host api(host);
+    for (auto& handle : active_game->subscriptions) {
+        if (vise_handle_valid(handle))
+            (void)api.unsubscribe_event(handle);
+        handle = {};
+    }
+    active_game->host = nullptr;
+}
+
+struct Options {
+    fs::path mod;
+    fs::path tests;
+    fs::path lib;
+    fs::path natives;
+    fs::path plugin;
+    std::string filter;
+    double seconds = 120.0;
+    double tick = 0.05;
+    bool verbose = false;
+    bool keep = false;
+};
+
+[[noreturn]] void usage(const std::string& problem)
+{
+    throw std::invalid_argument(
+        problem +
+        "\nusage: vise-mod-test <mod scripts folder> [--tests <folder>] [--filter <text>]\n"
+        "                     [--seconds <game seconds per file>] [--tick <seconds>] [--verbose] [--keep]\n"
+        "                     [--lib <VISE scripts/lib>] [--natives <natives.json>] [--plugin <vise-luau>]");
+}
+
+fs::path first_existing(std::initializer_list<fs::path> candidates)
+{
+    for (const auto& p : candidates) {
+        std::error_code ec;
+        if (!p.empty() && fs::exists(p, ec))
+            return p;
+    }
+    return {};
+}
+
+Options parse_options(const std::vector<std::string>& args)
+{
+    Options o;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto& a = args[i];
+        const auto value = [&]() -> std::string {
+            if (i + 1 >= args.size())
+                usage(a + " needs a value");
+            return args[++i];
+        };
+        if (a == "--tests")
+            o.tests = from_utf8(value());
+        else if (a == "--lib")
+            o.lib = from_utf8(value());
+        else if (a == "--natives")
+            o.natives = from_utf8(value());
+        else if (a == "--plugin")
+            o.plugin = from_utf8(value());
+        else if (a == "--filter")
+            o.filter = value();
+        else if (a == "--seconds" || a == "--tick") {
+            const auto text = value();
+            char* end = nullptr;
+            const double v = std::strtod(text.c_str(), &end);
+            if (end == text.c_str() || *end != '\0' || !std::isfinite(v) || v <= 0.0 ||
+                (a == "--tick" && v > 1.0) || v > 3600.0)
+                usage(a + " needs a positive number of seconds");
+            (a == "--seconds" ? o.seconds : o.tick) = v;
+        } else if (a == "--verbose")
+            o.verbose = true;
+        else if (a == "--keep")
+            o.keep = true;
+        else if (a.starts_with("--"))
+            usage("unknown option " + a);
+        else if (o.mod.empty())
+            o.mod = from_utf8(a);
+        else
+            usage("one mod folder at a time");
+    }
+    if (o.mod.empty())
+        usage("give the mod's scripts folder");
+    std::error_code ec;
+    o.mod = fs::absolute(o.mod, ec);
+    if (!fs::is_directory(o.mod, ec))
+        usage("'" + utf8(o.mod) + "' is not a folder");
+    if (o.tests.empty())
+        o.tests = o.mod / "tests";
+    o.tests = fs::absolute(o.tests, ec);
+
+    const auto bin = executable_path().parent_path();
+    if (o.plugin.empty())
+        o.plugin = first_existing({bin / "vise-luau.asi", bin / "vise-luau.so", bin / "libvise-luau.so"});
+    if (o.lib.empty())
+        o.lib = first_existing({bin.parent_path() / "scripts" / "lib" / "vise_test.luau",
+                                bin / "scripts" / "lib" / "vise_test.luau"})
+                    .parent_path();
+    if (o.natives.empty())
+        o.natives = first_existing({bin.parent_path() / "profiles" / "natives.1.0.2.1.json",
+                                    bin / "profiles" / "natives.1.0.2.1.json"});
+    if (o.plugin.empty() || !fs::is_regular_file(o.plugin, ec))
+        usage("could not find the Luau plugin next to vise-mod-test; pass --plugin");
+    if (o.lib.empty() || !fs::is_regular_file(o.lib / "vise_test.luau", ec))
+        usage("could not find VISE's scripts/lib (with vise_test.luau); pass --lib");
+    if (o.natives.empty() || !fs::is_regular_file(o.natives, ec))
+        usage("could not find profiles/natives.1.0.2.1.json; pass --natives");
+    return o;
+}
+
+// Copies the mod into the workspace: its files and folders, without dot-folders and the tests.
+void copy_mod(const Options& o, const fs::path& workspace)
+{
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(o.mod, ec)) {
+        const auto name = entry.path().filename();
+        const auto text = utf8(name);
+        if (text.empty() || text.front() == '.' || fs::equivalent(entry.path(), o.tests, ec))
+            continue;
+        ec.clear();
+        if (entry.is_directory(ec)) {
+            fs::copy(entry.path(), workspace / name, fs::copy_options::recursive, ec);
+        } else if (entry.is_regular_file(ec)) {
+            fs::copy_file(entry.path(), workspace / name, ec);
+        }
+        if (ec)
+            throw std::runtime_error("could not copy '" + utf8(entry.path()) + "': " + ec.message());
+    }
+    // VISE's own modules, unless the mod brings its own copy.
+    fs::create_directories(workspace / "lib", ec);
+    for (const auto& entry : fs::directory_iterator(o.lib, ec)) {
+        if (entry.path().extension() != ".luau" || !entry.is_regular_file())
+            continue;
+        const auto target = workspace / "lib" / entry.path().filename();
+        if (!fs::exists(target))
+            fs::copy_file(entry.path(), target, ec);
+    }
+}
+
+std::string script_stem_for(const fs::path& test_file)
+{
+    std::string stem = utf8(test_file.filename());
+    stem = stem.substr(0, stem.size() - std::string_view(".test.luau").size());
+    for (auto& c : stem) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (!ok)
+            c = '_';
+    }
+    return test_prefix + stem;
+}
+
+// Points a Luau error at the test file instead of the runner's copy.
+std::string rewrite(std::string text, const std::string& stem, const std::string& shown)
+{
+    const std::string from = stem + ".luau";
+    for (std::size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + shown.size()))
+        text.replace(at, from.size(), shown);
+    return text;
+}
+
+bool on_github_actions()
+{
+#if defined(_WIN32)
+    char value[8]{};
+    const DWORD length = GetEnvironmentVariableA("GITHUB_ACTIONS", value, static_cast<DWORD>(sizeof(value)));
+    return length == 4 && std::string_view(value, length) == "true";
+#else
+    const char* value = std::getenv("GITHUB_ACTIONS");
+    return value != nullptr && std::string_view(value) == "true";
+#endif
+}
+
+// `file` is the test file as GitHub wants it (from the workspace); `shown` is how messages name it.
+void annotate(const std::string& file, const std::string& shown, const std::string& message)
+{
+    if (!on_github_actions())
+        return;
+    std::string line;
+    const auto at = message.find(shown + ":");
+    if (at != std::string::npos) {
+        const auto start = at + shown.size() + 1;
+        const auto end = message.find(':', start);
+        if (end != std::string::npos)
+            line = message.substr(start, end - start);
+    }
+    std::string escaped;
+    for (const char c : message) {
+        if (c == '%')
+            escaped += "%25";
+        else if (c == '\r')
+            escaped += "%0D";
+        else if (c == '\n')
+            escaped += "%0A";
+        else
+            escaped += c;
+    }
+    if (!line.empty() && line.find_first_not_of("0123456789") == std::string::npos)
+        std::printf("::error file=%s,line=%s::%s\n", file.c_str(), line.c_str(), escaped.c_str());
+    else
+        std::printf("::error file=%s::%s\n", file.c_str(), escaped.c_str());
+}
+
+struct FileOutcome {
+    unsigned passed = 0;
+    unsigned failed = 0;
+};
+
+FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEntry>& map,
+                     const fs::path& test_file, const std::string& shown, const std::string& annotated)
+{
+    FileOutcome outcome;
+    const auto fail_file = [&](const std::string& why) {
+        ++outcome.failed;
+        std::printf("FAIL %s: %s\n", shown.c_str(), why.c_str());
+        annotate(annotated, shown, why);
+    };
+
+    std::string source;
+    if (!read_text(test_file, source)) {
+        fail_file("could not read the file");
+        return outcome;
+    }
+
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+#if defined(_WIN32)
+    const auto pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const auto pid = static_cast<unsigned long>(getpid());
+#endif
+    const fs::path workspace =
+        fs::temp_directory_path() / ("vise-mod-test-" + std::to_string(pid) + "-" + std::to_string(nonce));
+    std::error_code ec;
+    if (!fs::create_directories(workspace, ec)) {
+        fail_file("could not make a workspace: " + ec.message());
+        return outcome;
+    }
+    struct Cleanup {
+        fs::path path;
+        bool keep;
+        ~Cleanup()
+        {
+            std::error_code ignored;
+            if (keep)
+                std::printf("  (kept the workspace at %s)\n", utf8(path).c_str());
+            else
+                fs::remove_all(path, ignored);
+        }
+    } cleanup{workspace, o.keep};
+
+    const auto stem = script_stem_for(test_file);
+    try {
+        copy_mod(o, workspace);
+    } catch (const std::exception& e) {
+        fail_file(e.what());
+        return outcome;
+    }
+    if (!write_text(workspace / (stem + ".luau"), source)) {
+        fail_file("could not write the test into the workspace");
+        return outcome;
+    }
+
+    Game game;
+    game.verbose = o.verbose;
+    vise::core::NativeRegistry registry;
+    game.natives.reserve(map.size());
+    for (const auto& entry : map) {
+        auto native = std::make_unique<FakeNative>();
+        native->hash = entry.hash;
+        native->name = entry.name;
+        if (registry.register_native(entry.hash, fake_native, native.get(), entry.name) != VISE_OK)
+            continue;
+        game.by_name.emplace(native->name, native.get());
+        game.natives.push_back(std::move(native));
+    }
+
+    vise::offline::Core core(log_sink, &game, true);
+    core.set_native_registry(&registry);
+    OfflineModule module(o.plugin);
+    vise::offline::Core::Plugin luau(core);
+    const auto diagnostic = vise::offline::start_offline_plugin(module, luau);
+    if (diagnostic.error != vise::offline::PluginLoadError::none) {
+        fail_file(diagnostic.message);
+        return outcome;
+    }
+    active_game = &game;
+    vise::offline::Core::Plugin fake(core);
+    if (fake.start(fake_game_init, fake_game_shutdown) != VISE_OK) {
+        active_game = nullptr;
+        luau.stop();
+        fail_file("could not start the fake game");
+        return outcome;
+    }
+    const auto watch = module.symbol<vise_luau_watch_directory_fn>("vise_luau_watch_directory");
+    const auto folder = utf8(workspace);
+    if (watch == nullptr || watch(vise::view(folder)) != VISE_OK) {
+        fake.stop();
+        luau.stop();
+        active_game = nullptr;
+        fail_file("the Luau plugin could not load the mod's folder");
+        return outcome;
+    }
+
+    double elapsed = 0.0;
+    while (!game.done && elapsed < o.seconds) {
+        if (core.dispatch(o.tick) != VISE_OK)
+            break;
+        elapsed += o.tick;
+    }
+    fake.stop();
+    luau.stop();
+    active_game = nullptr;
+
+    for (const auto& r : game.results) {
+        if (!o.filter.empty() && r.name.find(o.filter) == std::string::npos)
+            continue;
+        if (r.ok) {
+            ++outcome.passed;
+            std::printf("PASS %s > %s\n", shown.c_str(), r.name.c_str());
+        } else {
+            ++outcome.failed;
+            const auto message = rewrite(r.message, stem, shown);
+            std::printf("FAIL %s > %s\n     %s\n", shown.c_str(), r.name.c_str(), message.c_str());
+            annotate(annotated, shown, r.name + ": " + message);
+        }
+    }
+    if (!game.done) {
+        fail_file(game.results.empty() && elapsed < o.seconds
+                      ? std::string("the tests did not start (does the file require(\"vise_test\")?)")
+                      : "the tests did not finish within " + std::to_string(static_cast<int>(o.seconds)) +
+                            " seconds of game time (raise --seconds)");
+    } else if (game.results.empty()) {
+        fail_file("no tests: add some with T.test(name, function() ... end)");
+    }
+    for (const auto& e : game.script_errors)
+        fail_file(rewrite(e, stem, shown));
+    return outcome;
+}
+
+int run(const std::vector<std::string>& args)
+{
+    const Options o = parse_options(args);
+
+    std::string map_text;
+    if (!read_text(o.natives, map_text))
+        throw std::runtime_error("could not read '" + utf8(o.natives) + "'");
+    const auto map = vise::core::parse_native_map_json(map_text);
+    if (!map)
+        throw std::runtime_error("could not read the natives map: " + map.message);
+
+    std::vector<fs::path> files;
+    std::error_code ec;
+    if (fs::is_directory(o.tests, ec)) {
+        for (const auto& entry : fs::recursive_directory_iterator(o.tests, ec)) {
+            const auto name = utf8(entry.path().filename());
+            if (entry.is_regular_file() && name.size() > 10 && name.ends_with(".test.luau"))
+                files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    if (files.empty())
+        throw std::invalid_argument("no tests found: put files named <name>.test.luau in '" + utf8(o.tests) + "'");
+
+    unsigned passed = 0, failed = 0;
+    for (const auto& file : files) {
+        const auto rel = fs::relative(file, o.mod, ec);
+        const auto shown = utf8(!ec && !rel.empty() && *rel.begin() != ".." ? rel : file);
+        const auto from_cwd = fs::relative(file, fs::current_path(ec), ec);
+        const auto annotated = utf8(!ec && !from_cwd.empty() && *from_cwd.begin() != ".." ? from_cwd : file);
+        const auto outcome = run_file(o, map.entries, file, shown, annotated);
+        passed += outcome.passed;
+        failed += outcome.failed;
+    }
+    std::printf("\n%u passed, %u failed (%zu file%s)\n", passed, failed, files.size(), files.size() == 1 ? "" : "s");
+    return failed == 0 ? 0 : 1;
+}
+
+} // namespace
+
+#if defined(_WIN32)
+int wmain(int argc, wchar_t** argv)
+{
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; ++i) {
+        const auto text = fs::path(argv[i]).u8string();
+        args.emplace_back(text.begin(), text.end());
+    }
+#else
+int main(int argc, char** argv)
+{
+    std::vector<std::string> args(argv + 1, argv + argc);
+#endif
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    try {
+        return run(args);
+    } catch (const std::invalid_argument& e) {
+        std::fprintf(stderr, "vise-mod-test: %s\n", e.what());
+        return 2;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "vise-mod-test: %s\n", e.what());
+        return 2;
+    }
+}

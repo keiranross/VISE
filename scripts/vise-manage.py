@@ -5792,6 +5792,67 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# test Subcommand (runs a Luau mod's tests offline with vise-mod-test)
+# ---------------------------------------------------------------------------
+
+MOD_TEST_EXE = "vise-mod-test.exe" if os.name == "nt" else "vise-mod-test"
+
+
+def find_mod_test_runner(repo_root: Path, explicit: Optional[str] = None) -> Path:
+    """Locate vise-mod-test: --runner, $VISE_MOD_TEST, a bundle's bin/, or the newest build."""
+    chosen = explicit or os.environ.get("VISE_MOD_TEST")
+    if chosen:
+        path = Path(chosen).expanduser().resolve()
+        if not path.is_file():
+            raise CliError(f"vise-mod-test not found at '{path}'.")
+        return path
+    bundled = repo_root / "bin" / MOD_TEST_EXE
+    if bundled.is_file():
+        return bundled
+    built = [
+        p
+        for pattern in (f"*/hosts/mod-test/{MOD_TEST_EXE}", f"*/hosts/mod-test/*/{MOD_TEST_EXE}")
+        for p in repo_root.glob(pattern)
+        if p.is_file()
+    ]
+    if built:
+        return max(built, key=lambda p: p.stat().st_mtime)
+    raise CliError(
+        "vise-mod-test was not found. Build VISE with -DVISE_BUILD_LUAU_PLUGIN=ON "
+        "(it is built next to the Luau plugin), or pass --runner <path>."
+    )
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    repo_root = discover_repo_root(args.repo)
+    runner = find_mod_test_runner(repo_root, args.runner)
+    mod_dir = Path(args.path).resolve()
+    if not mod_dir.is_dir():
+        raise CliError(f"Mod folder does not exist: '{mod_dir}'")
+
+    cmd = [str(runner), str(mod_dir)]
+    lib_dir = repo_root / "scripts" / "lib"
+    if (lib_dir / "vise_test.luau").is_file():
+        cmd.extend(["--lib", str(lib_dir)])
+    natives = repo_root / "profiles" / "natives.1.0.2.1.json"
+    if natives.is_file():
+        cmd.extend(["--natives", str(natives)])
+    if args.tests:
+        cmd.extend(["--tests", str(Path(args.tests).resolve())])
+    if args.filter:
+        cmd.extend(["--filter", args.filter])
+    if args.seconds is not None:
+        cmd.extend(["--seconds", str(args.seconds)])
+    if args.verbose:
+        cmd.append("--verbose")
+    if args.keep:
+        cmd.append("--keep")
+
+    proc = subprocess.run(cmd, check=False)
+    return int(proc.returncode)
+
+
+# ---------------------------------------------------------------------------
 # diff Subcommand (delegates to scripts/profile-diff.py)
 # ---------------------------------------------------------------------------
 
@@ -6872,6 +6933,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_validate.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_validate.set_defaults(func=cmd_validate)
+
+    # test
+    p_test = sub.add_parser(
+        "test",
+        help="Run a Luau mod's tests (tests/*.test.luau) offline against a fake game.",
+    )
+    p_test.add_argument("path", nargs="?", default=".", help="The mod's scripts folder (default: current folder).")
+    p_test.add_argument("--tests", default=None, help="Folder with the *.test.luau files (default: <path>/tests).")
+    p_test.add_argument("--filter", default=None, help="Only report tests whose name contains this text.")
+    p_test.add_argument(
+        "--seconds",
+        type=float,
+        default=None,
+        help="Game seconds each test file may run before it counts as stuck (default: 120).",
+    )
+    p_test.add_argument("--verbose", action="store_true", help="Also print the scripts' vise.log lines.")
+    p_test.add_argument("--keep", action="store_true", help="Keep each test's temporary copy of the mod.")
+    p_test.add_argument("--runner", default=None, help="Path to vise-mod-test (default: found in the VISE build).")
+    p_test.add_argument("--repo", default=None, help="Optional path to the VISE repository or bundle root.")
+    p_test.set_defaults(func=cmd_test)
 
     # diff
     p_diff = sub.add_parser(

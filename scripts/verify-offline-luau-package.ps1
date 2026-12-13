@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Archive,
     [Parameter(Mandatory = $true)][string]$BuiltPlugin,
     [Parameter(Mandatory = $true)][string]$BuiltDemo,
-    [Parameter(Mandatory = $true)][string]$BuiltSdkHost
+    [Parameter(Mandatory = $true)][string]$BuiltSdkHost,
+    [string]$BuiltModTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,6 +52,7 @@ $expected = @(
     'bin/vise-luau.asi'
     'bin/vise-offline-demo.exe'
     'bin/vise-sdk-host.exe'
+    'bin/vise-mod-test.exe'
     'include/compat/shvi/shvi.h'
     'include/compat/shvi/shvi.hpp'
     'include/compat/shvi/version.h'
@@ -77,7 +79,12 @@ $expected = @(
     'lib/cmake/VISE/VISEConfig.cmake'
     'lib/cmake/VISE/VISEConfigVersion.cmake'
     'lib/cmake/VISE/VISETargets.cmake'
+    'profiles/natives.1.0.2.1.json'
 )
+# vise-mod-test's modules: every shared Luau module in this checkout's scripts/lib.
+$expected += @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'lib') -Filter '*.luau' -File |
+    Where-Object { $_.Name -ne 'ui_kit_font_game.luau' } |
+    ForEach-Object { 'scripts/lib/' + $_.Name })
 $zip = [System.IO.Compression.ZipFile]::OpenRead($archiveFile.FullName)
 try {
     $entries = @($zip.Entries | Where-Object Name)
@@ -89,6 +96,9 @@ try {
     Confirm-PackagedX64Binary -Entry ($zip.GetEntry($prefix + 'bin/vise-luau.asi')) -BuiltPath $BuiltPlugin
     Confirm-PackagedX64Binary -Entry ($zip.GetEntry($prefix + 'bin/vise-offline-demo.exe')) -BuiltPath $BuiltDemo
     Confirm-PackagedX64Binary -Entry ($zip.GetEntry($prefix + 'bin/vise-sdk-host.exe')) -BuiltPath $BuiltSdkHost
+    if ($BuiltModTest) {
+        Confirm-PackagedX64Binary -Entry ($zip.GetEntry($prefix + 'bin/vise-mod-test.exe')) -BuiltPath $BuiltModTest
+    }
 } finally {
     $zip.Dispose()
 }

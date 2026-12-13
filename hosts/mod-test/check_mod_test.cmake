@@ -1,0 +1,56 @@
+# Runs vise-mod-test on the sample mods: one whose tests pass, one with failing tests and a
+# script error, and one without tests.
+foreach(var RUNNER SAMPLES LIB NATIVES)
+    if(NOT DEFINED ${var})
+        message(FATAL_ERROR "${var} is required")
+    endif()
+endforeach()
+
+function(run_sample name expected_exit)
+    execute_process(
+        COMMAND "${RUNNER}" "${SAMPLES}/${name}" --lib "${LIB}" --natives "${NATIVES}"
+        RESULT_VARIABLE exit_code
+        OUTPUT_VARIABLE out
+        ERROR_VARIABLE err
+    )
+    set(output "${out}${err}" PARENT_SCOPE)
+    if(NOT exit_code STREQUAL "${expected_exit}")
+        message(FATAL_ERROR "${name}: exited with ${exit_code}, expected ${expected_exit}\n${out}\n${err}")
+    endif()
+endfunction()
+
+function(expect name text)
+    string(FIND "${output}" "${text}" at)
+    if(at EQUAL -1)
+        message(FATAL_ERROR "${name}: the output has no '${text}'\n${output}")
+    endif()
+endfunction()
+
+function(expect_not name text)
+    string(FIND "${output}" "${text}" at)
+    if(NOT at EQUAL -1)
+        message(FATAL_ERROR "${name}: the output should not have '${text}'\n${output}")
+    endif()
+endfunction()
+
+run_sample(passing 0)
+expect(passing "PASS tests/greeter.test.luau > greets by name")
+expect(passing "PASS tests/greeter.test.luau > warps the player with a faked handle")
+expect(passing "PASS tests/greeter.test.luau > reports where the player is once a second")
+expect(passing "3 passed, 0 failed (1 file)")
+expect_not(passing "vise_test__")
+
+run_sample(failing 1)
+expect(failing "PASS tests/counter.test.luau > counts once")
+expect(failing "FAIL tests/counter.test.luau > counts twice")
+expect(failing "tests/counter.test.luau:11: expected a log line containing \"count 2\"")
+expect(failing "FAIL tests/counter.test.luau > fakes only known natives")
+expect(failing "unknown native 'NOT_A::REAL_NATIVE'")
+expect(failing "PASS tests/counter.test.luau > a script error fails the file")
+expect(failing "FAIL tests/counter.test.luau: Luau event handler failed")
+expect(failing "counter.luau:15: attempt to index nil with 'field'")
+expect(failing "2 passed, 3 failed (1 file)")
+expect_not(failing "vise_test__")
+
+run_sample(empty 2)
+expect(empty "no tests found")

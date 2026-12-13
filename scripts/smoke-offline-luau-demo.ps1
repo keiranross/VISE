@@ -43,7 +43,8 @@ $demo = Join-Path $package 'bin/vise-offline-demo.exe'
 if ($VerifyStaticRuntime) {
     $plugin = Join-Path $package 'bin/vise-luau.asi'
     $sdkHost = Join-Path $package 'bin/vise-sdk-host.exe'
-    Confirm-StaticRuntime -Binaries $demo, $plugin, $sdkHost
+    $modTest = Join-Path $package 'bin/vise-mod-test.exe'
+    Confirm-StaticRuntime -Binaries $demo, $plugin, $sdkHost, $modTest
 }
 
 Push-Location -LiteralPath $parent.FullName

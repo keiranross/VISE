@@ -1,0 +1,24 @@
+# A ready-made GitHub check for a Luau mod's repository: copy this file to
+# .github/workflows/mod-tests.yml. It runs the tests in tests/*.test.luau on every push and pull
+# request with `vise-mod-test` (see docs/mod-testing.md in the VISE repository).
+name: Mod tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Pin @main to a VISE release tag or commit to keep the fake game the same between runs.
+      - uses: letilav0/VISE/.github/actions/mod-test@main
+        with:
+          path: . # the folder with the mod's .luau scripts

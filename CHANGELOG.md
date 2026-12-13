@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Mod test kit (`vise-manage test`):** runs a Luau mod's `tests/*.test.luau` offline with the new
+  `vise-mod-test` runner. Each file gets a fresh copy of the mod loaded by the Luau plugin against a
+  fake game: every native answers with zeros unless a test fakes it, and the mod's calls are recorded.
+  `require("vise_test")` (`scripts/lib/vise_test.luau`) gives `T.test`, `T.fake`, `T.calls`,
+  `T.logged`, `T.wait` and checks; failures name the test line. A ready-made GitHub check for mod
+  repositories (`.github/actions/mod-test`, template `sdk/github/mod-tests.yml`) builds the runner,
+  caches it and annotates failing lines. The offline Luau package now ships `bin/vise-mod-test.exe`,
+  `scripts/lib` and the natives map. See [docs/mod-testing.md](docs/mod-testing.md).
+
 ---
 
 ## [0.5.0] - 2026-12-13

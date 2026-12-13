@@ -70,6 +70,10 @@ python scripts/vise-manage.py lookup SET_PLAYER_WANTED_LEVEL
 
 The validator catches unknown/hallucinated 64-bit native hashes, typoed `NAMESPACE::NAME` identifiers (with suggestions), known crash/overflow ABI hazards and NOOP stubs, dead `PLAYER::SET_PLAYER_MODEL` calls, Wave 4/5 scale & misnaming traps (`SET_VEHICLE_ENGINE_HEALTH`/`DIRT_LEVEL` > `1.0`, `SET_PED_ARMOUR` timer trap, `NEW_LOAD_SCENE_STOP`, `SET_RAIN`/`SET_WIND_DIRECTION`), and degree-vs-radian conversion mistakes on `GET_ENTITY_HEADING` / `GET_GAMEPLAY_CAM_ROT`.
 
+### Testing a Mod Without the Game (`vise-manage test`)
+
+Put tests in `tests/<name>.test.luau` next to the mod's scripts and run `python scripts/vise-manage.py test ./my-luau-mod`. Each file runs the mod against a fake game where natives answer with zeros unless a test fakes them, and every call the mod makes can be checked. See [Testing a Luau Mod Offline](mod-testing.md), which also has a ready-made GitHub check for mod repositories.
+
 ### 18 Strict-Validated `.luau` Scripts (`scripts/examples/` & `scripts/lib/`)
 
 VISE ships [`scripts/lib/vise_helpers.luau`](../scripts/lib/vise_helpers.luau) (entity/vehicle/world/input helpers + bit-for-bit MurmurHash3_x64_128 `model_hash64()`) and **17** strict-validated `.luau` example scripts in [`scripts/examples/`](../scripts/examples/) (**18** total strict-validated `.luau` files; see [`scripts/examples/README.md`](../scripts/examples/README.md) for the complete hotkey matrix):

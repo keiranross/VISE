@@ -550,6 +550,23 @@ end)
 
 ---
 
+## Testing Your Mod Without the Game
+
+`vise-manage test <mod folder>` runs the mod's `tests/*.test.luau` files against a fake game, where natives answer with zeros unless a test fakes them and every call the mod makes can be checked:
+
+```luau
+local T = require("vise_test")
+
+T.test("greets by name", function()
+    vise.events.emit("greeter:hello", { name = "Lucia" })
+    T.logged("hello Lucia")
+end)
+```
+
+See [Testing a Luau Mod Offline](mod-testing.md) for the whole API and the ready-made GitHub check.
+
+---
+
 ## Images on the Overlay
 
 Inside `vise.ui.on_hud` / `vise.ui.on_menu` callbacks, `vise.ui.draw_image` loads a PNG, JPEG, BMP or GIF once, caches the texture, and draws it into the HUD foreground:

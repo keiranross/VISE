@@ -1,0 +1,195 @@
+--!strict
+-- VISE mod tests (`scripts/lib/vise_test.luau`)
+--
+-- Writes tests for a Luau mod that `vise-manage test` (the vise-mod-test runner) runs offline,
+-- with the mod's own scripts loaded against a fake game. Put test files in the mod's `tests`
+-- folder, named `<anything>.test.luau`:
+--
+--   local T = require("vise_test")
+--
+--   T.fake("PLAYER::PLAYER_PED_ID", "h", 1)
+--   T.fake("ENTITY::GET_ENTITY_COORDS", "v3", 100, 200, 30)
+--
+--   T.test("warps the player to the garage", function()
+--       vise.events.emit("garage:warp")
+--       T.wait(500)
+--       local calls = T.calls("ENTITY::SET_ENTITY_COORDS", "h,v3,b,b,b,b")
+--       T.equal(#calls, 1)
+--       T.near(calls[1][2].x, -42.5)
+--       T.logged("warped")
+--   end)
+--
+-- The fake game: every known native answers, with zeros (false, 0, an empty handle) unless a
+-- test fakes it. T.fake's types follow native signatures: i32, u32, i64, u64, f32, b, h (a
+-- handle, given as a number), v3 (x, y, z). Natives that write into a buffer leave it as it is.
+--
+-- Each test file gets a fresh game with the mod loaded. Its tests run one after another in a
+-- tick handler, so T.wait() lets game time pass; the mod's scripts share the game between the
+-- tests of one file. A test passes unless it raises an error (T.* checks raise one with the
+-- line); a script error in the mod while the tests run fails the file.
+
+local T = {}
+
+type Case = { name: string, fn: () -> () }
+
+local cases: { Case } = {}
+local reply: any = nil
+local started = false
+
+local function ask(name: string, payload: any): any
+    reply = nil
+    vise.events.emit(name, payload)
+    local answer = reply
+    reply = nil
+    if answer == nil then
+        error("vise_test: no answer from the test runner (run tests with `vise-manage test`)", 3)
+    end
+    if answer.error ~= nil then
+        error("vise_test: " .. tostring(answer.error), 3)
+    end
+    return answer
+end
+
+vise.events.on("vise_test:reply", function(payload: any)
+    reply = payload
+end)
+
+local function describe(v: any): string
+    if type(v) == "string" then
+        return string.format("%q", v)
+    elseif type(v) == "table" then
+        local x, y, z = v.x or v[1], v.y or v[2], v.z or v[3]
+        if type(x) == "number" and type(y) == "number" and type(z) == "number" then
+            return string.format("(%g, %g, %g)", x, y, z)
+        end
+    end
+    return tostring(v)
+end
+
+local function values(...: any): { any }
+    return table.pack(...) :: any
+end
+
+-- Makes `native` answer with the given values from now on. `kind` is the native's return
+-- types, as in its signature after `->` ("b", "i32", "v3", "h", or several: "b,f32").
+function T.fake(native: string, kind: string, ...: any)
+    local list = values(...)
+    local packed: { any } = {}
+    for i = 1, (list :: any).n do
+        local v = list[i]
+        if type(v) == "table" then
+            -- A position as one value: { x, y, z } or { x =, y =, z = }.
+            table.insert(packed, v.x or v[1])
+            table.insert(packed, v.y or v[2])
+            table.insert(packed, v.z or v[3])
+        else
+            table.insert(packed, v)
+        end
+    end
+    ask("vise_test:fake", { native = native, kind = kind, values = packed })
+end
+
+-- Back to answering with zeros.
+function T.unfake(native: string)
+    ask("vise_test:unfake", { native = native })
+end
+
+-- Forgets every fake and every recorded call.
+function T.reset()
+    ask("vise_test:reset", {})
+end
+
+-- The calls the mod made to `native` since the last reset, oldest first (at most the last 64).
+-- Each call is a list of its arguments read with `signature` (the argument types, as in the
+-- signature before `->`): numbers, booleans, a handle as its number, v3 as { x, y, z }.
+function T.calls(native: string, signature: string?): { { any } }
+    local answer = ask("vise_test:calls", { native = native, signature = signature or "" })
+    return answer.calls or {}
+end
+
+-- How many times the scripts' vise.log output contained `text` (plain text, not a pattern).
+function T.log_count(text: string): number
+    return ask("vise_test:logged", { text = text }).count or 0
+end
+
+-- Checks that some script logged `text`.
+function T.logged(text: string, message: string?)
+    if T.log_count(text) == 0 then
+        error(message or ("expected a log line containing " .. describe(text)), 2)
+    end
+end
+
+-- A handle as natives return it (for comparing with what a script stored).
+function T.handle(id: number): string
+    local b = buffer.create(16)
+    buffer.writeu32(b, 0, id % 4294967296)
+    buffer.writeu32(b, 4, id // 4294967296)
+    return buffer.tostring(b)
+end
+
+-- Lets `ms` milliseconds of game time pass (the mod's scripts keep ticking).
+function T.wait(ms: number)
+    local left = math.max(0, ms)
+    repeat
+        local step = math.min(left, 60000)
+        vise.wait(step)
+        left -= step
+    until left <= 0
+end
+
+function T.equal(actual: any, expected: any, message: string?)
+    if actual ~= expected then
+        error(string.format("%sexpected %s, got %s", if message then message .. ": " else "",
+            describe(expected), describe(actual)), 2)
+    end
+end
+
+function T.near(actual: number, expected: number, tolerance: number?, message: string?)
+    local tol = tolerance or 1e-3
+    if type(actual) ~= "number" or math.abs(actual - expected) > tol then
+        error(string.format("%sexpected %s (within %g), got %s", if message then message .. ": " else "",
+            describe(expected), tol, describe(actual)), 2)
+    end
+end
+
+function T.truthy(value: any, message: string?)
+    if not value then
+        error(message or ("expected a true value, got " .. describe(value)), 2)
+    end
+end
+
+function T.fail(message: string)
+    error(message, 2)
+end
+
+-- Adds a test. Tests run in the order they were added, starting on the first tick.
+function T.test(name: string, fn: () -> ())
+    if started then
+        error("vise_test: add tests when the file loads, not while they run", 2)
+    end
+    table.insert(cases, { name = tostring(name), fn = fn })
+end
+
+vise.on_tick(function()
+    if started then
+        return
+    end
+    started = true
+    local passed, failed = 0, 0
+    for _, case in cases do
+        local ok, err = pcall(case.fn)
+        if ok then
+            passed += 1
+        else
+            failed += 1
+        end
+        vise.events.emit("vise_test:result", {
+            name = case.name,
+            ok = ok,
+            message = if ok then nil else tostring(err),
+        })
+    end
+    vise.events.emit("vise_test:done", { passed = passed, failed = failed })
+end)
+
+return T

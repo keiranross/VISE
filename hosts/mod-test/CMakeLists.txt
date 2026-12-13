@@ -1,0 +1,42 @@
+# vise-mod-test: runs a Luau mod's tests offline against a fake game (`vise-manage test`).
+add_executable(vise_mod_test
+    main.cpp
+    "${PROJECT_SOURCE_DIR}/plugins/luau/src/storage.cpp"
+)
+target_compile_features(vise_mod_test PRIVATE cxx_std_20)
+target_link_libraries(vise_mod_test PRIVATE vise::offline_core vise_luau_host_api ${CMAKE_DL_LIBS})
+set_target_properties(vise_mod_test PROPERTIES OUTPUT_NAME "vise-mod-test")
+if(MSVC)
+    target_compile_options(vise_mod_test PRIVATE /W4 /permissive- /utf-8)
+elseif(MINGW)
+    target_link_options(vise_mod_test PRIVATE -municode)
+else()
+    target_compile_options(vise_mod_test PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+# The runner loads the Luau plugin from its own folder, so put a copy there in the build tree too.
+if(TARGET vise_luau_plugin)
+    add_dependencies(vise_mod_test vise_luau_plugin)
+    add_custom_command(TARGET vise_mod_test POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:vise_luau_plugin>" "$<TARGET_FILE_DIR:vise_mod_test>"
+        VERBATIM)
+endif()
+
+install(TARGETS vise_mod_test RUNTIME DESTINATION bin)
+file(GLOB _vise_mod_test_libs CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/scripts/lib/*.luau")
+list(FILTER _vise_mod_test_libs EXCLUDE REGEX "/ui_kit_font_game\\.luau$")
+install(FILES ${_vise_mod_test_libs} DESTINATION scripts/lib)
+install(FILES "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json" DESTINATION profiles)
+
+if(BUILD_TESTING AND TARGET vise_luau_plugin)
+    add_test(
+        NAME vise.offline.mod_test.runner
+        COMMAND "${CMAKE_COMMAND}"
+            "-DRUNNER=$<TARGET_FILE:vise_mod_test>"
+            "-DSAMPLES=${CMAKE_CURRENT_SOURCE_DIR}/samples"
+            "-DLIB=${PROJECT_SOURCE_DIR}/scripts/lib"
+            "-DNATIVES=${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/check_mod_test.cmake"
+    )
+    set_tests_properties(vise.offline.mod_test.runner PROPERTIES TIMEOUT 60)
+endif()

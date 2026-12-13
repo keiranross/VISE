@@ -38,7 +38,8 @@ jobs:
 
           $offlinePackages = @(Get-ChildItem -LiteralPath 'build/dist' -Filter 'VISE-Offline-Luau-*-windows-x64.zip' -File)
           if ($offlinePackages.Count -ne 1) { throw 'Expected one Windows x64 offline Luau ZIP' }
-          ./scripts/verify-offline-luau-package.ps1 -Archive $offlinePackages[0].FullName -BuiltPlugin build/plugins/luau/Release/vise-luau.asi -BuiltDemo build/hosts/offline-demo/Release/vise-offline-demo.exe -BuiltSdkHost build/hosts/offline-demo/Release/vise-sdk-host.exe
+          ./scripts/verify-offline-luau-package.ps1 -Archive $offlinePackages[0].FullName -BuiltPlugin build/plugins/luau/Release/vise-luau.asi -BuiltDemo build/hosts/offline-demo/Release/vise-offline-demo.exe -BuiltSdkHost build/hosts/offline-demo/Release/vise-sdk-host.exe -BuiltModTest build/hosts/mod-test/Release/vise-mod-test.exe
+          ./scripts/smoke-offline-mod-test.ps1 -Archive $offlinePackages[0].FullName -ExtractionParent build/dist
           ./scripts/smoke-offline-luau-demo.ps1 -Archive $offlinePackages[0].FullName -ExtractionParent build/dist -VerifyStaticRuntime
           ./scripts/smoke-offline-sdk-consumer.ps1 -Archive $offlinePackages[0].FullName -ExtractionParent (Split-Path -Parent $env:GITHUB_WORKSPACE)
           ./scripts/smoke-offline-luau-starter.ps1 -Archive $offlinePackages[0].FullName -ExtractionParent build/dist
