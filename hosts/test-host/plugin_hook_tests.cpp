@@ -104,6 +104,20 @@ struct HookTestImage {
     }
 };
 
+bool g_failed_start_hooked = false;
+
+// Hooks from its init, the usual place, and then reports that it cannot start.
+vise_status_t VISE_CALL init_hook_then_fail(const vise_host_api_v1* host,
+                                            vise_plugin_info_v1* info)
+{
+    (void)vise::fill_info(info, "fails", "1", "test");
+    vise_handle_t handle{};
+    g_failed_start_hooked =
+        vise::Host(host).register_hook(HookTestImage::sum_rva, &hook_detour, &g_hook_original,
+                                       &handle) == VISE_OK;
+    return VISE_ERR_UNAVAILABLE;
+}
+
 struct HookShutdownState {
     vise_handle_t handle{};
     HookSumFn* fn = nullptr;
@@ -159,6 +173,10 @@ bool hooks_on_windows()
         desc.target_rva = sum_rva;
         desc.detour = hook_test::fn_ptr_to_void(&hook_detour);
         CHECK(api.register_hook(&desc, nullptr) == VISE_ERR_INVALID_ARG);
+        // Otherwise complete, but from a struct smaller than this ABI's.
+        desc.size = sizeof(desc) - 1u;
+        CHECK(api.register_hook(&desc, &h) == VISE_ERR_INVALID_ARG);
+        desc.size = sizeof(desc);
         desc.flags = 1u;
         CHECK(api.register_hook(&desc, &h) == VISE_ERR_INVALID_ARG);
         desc.flags = 0u;
@@ -364,6 +382,46 @@ bool hooks_on_windows()
         plugin.stop();
         CHECK(core.hook_count() == 0u && image.untouched());
         g_hook_original_second = nullptr;
+    }
+
+    // 6. A larger descriptor, as a later ABI may send, is read as this one.
+    {
+        HookTestImage image;
+        CHECK(image.build());
+        Core core;
+        image.attach(core);
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        struct {
+            vise_hook_desc_v1 desc;
+            uint64_t later[2];
+        } bigger{};
+        bigger.desc.size = sizeof(bigger);
+        bigger.desc.target_rva = sum_rva;
+        bigger.desc.detour = hook_test::fn_ptr_to_void(&hook_detour);
+        bigger.desc.original = reinterpret_cast<void**>(&g_hook_original);
+        vise_handle_t h{};
+        CHECK(api.register_hook(&bigger.desc, &h) == VISE_OK);
+        CHECK(image.fn(sum_rva)(1, 2, 3) == 106);
+        plugin.stop();
+        CHECK(core.hook_count() == 0u && image.untouched());
+        g_hook_original = nullptr;
+    }
+
+    // 7. A plugin that hooks from its init and then fails to start leaves no hook.
+    {
+        HookTestImage image;
+        CHECK(image.build());
+        Core core;
+        image.attach(core);
+        Core::Plugin plugin(core);
+        g_failed_start_hooked = false;
+        CHECK(plugin.start(init_hook_then_fail) == VISE_ERR_UNAVAILABLE);
+        CHECK(g_failed_start_hooked && plugin.used_hooks());
+        CHECK(core.hook_count() == 0u && image.untouched());
+        CHECK(image.fn(sum_rva)(1, 2, 3) == 6);
+        g_hook_original = nullptr;
     }
     return true;
 }
