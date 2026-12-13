@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Debug drawing for scripts (`scripts/lib/debug_draw.luau`):** `require("debug_draw")` gives one-line
+  world lines, boxes, spheres, points and labels (at a place or following an entity, for one frame or a
+  number of seconds) and a panel of live values (`Debug.watch(name, value)`), drawn on the VISE overlay.
+  Lines are split into pieces so a line that leaves the screen is drawn up to the edge, and the panel
+  says when more was queued than fits in a tick. New `vise.offline.luau_ecosystem_debug_draw` scenario
+  and a cookbook section.
+
 ---
 
 ## [0.5.0] - 2026-12-13

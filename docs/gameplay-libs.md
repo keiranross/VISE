@@ -1,11 +1,12 @@
 # VISE Gameplay Framework Libraries
 
-Three `--!strict` MIT Luau modules in [`scripts/lib/`](../scripts/lib/) designed for missions, contracts, deliveries, street jobs, police/duty systems, and races on GTA VI `1.0.2.1`:
+`--!strict` MIT Luau modules in [`scripts/lib/`](../scripts/lib/) designed for missions, contracts, deliveries, street jobs, police/duty systems, and races on GTA VI `1.0.2.1`:
 
 | Module | Require | Purpose |
 | :--- | :--- | :--- |
 | [`scripts/lib/world_nav.luau`](../scripts/lib/world_nav.luau) | `require("world_nav")` | 2D/3D math, radian headings, hysteresis zones, ground-Z probing, and leak-free blips/waypoints/GPS routes |
 | [`scripts/lib/mission_flow.luau`](../scripts/lib/mission_flow.luau) | `require("mission_flow")` | Fault-isolated multi-stage state machine with scoped resource cleanup, stage timers, and player/abandon guards |
+| [`scripts/lib/debug_draw.luau`](../scripts/lib/debug_draw.luau) | `require("debug_draw")` | One-line world lines, boxes, spheres, points and labels, plus a panel of live values, for seeing what a mod is doing while you build it (see the [cookbook](luau-cookbook.md#seeing-what-your-mod-is-doing-debug_draw)) |
 | [`scripts/lib/npc_director.luau`](../scripts/lib/npc_director.luau) | `require("npc_director")` | Model streaming hygiene, living NPC spawning (`VISE::_CREATE_PED`), guarded behavior presets, and group lifecycle cleanup |
 
 Full working example: [`scripts/examples/delivery_flow_demo.luau`](../scripts/examples/delivery_flow_demo.luau).

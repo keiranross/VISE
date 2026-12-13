@@ -550,6 +550,45 @@ end)
 
 ---
 
+## Seeing What Your Mod Is Doing (`debug_draw`)
+
+[`scripts/lib/debug_draw.luau`](../scripts/lib/debug_draw.luau) draws lines, boxes, spheres, points and labels in the game world, and keeps a panel of live values in the top-left corner. Each is one line, so it is quick to add while you work on something and quick to take out again:
+
+```luau
+local Debug = require("debug_draw") -- at the top of the script, not inside a callback
+
+vise.on_tick(function()
+    Debug.sphere(drop_off, 3.0)                                 -- this frame only
+    Debug.line(car, drop_off, { color = "yellow" })             -- a handle follows the entity
+    Debug.box(gate, { 4, 1, 3 }, { heading = 90, seconds = 5 }) -- stays for 5 seconds
+    Debug.text(suspect, "fleeing", { lift = 1.2 })
+    Debug.watch("speed", speed)                                 -- a row in the values panel
+    Debug.watch("target", target_pos)                           -- { x, y, z } reads as (x, y, z)
+end)
+```
+
+| Function | Draws |
+| :--- | :--- |
+| `Debug.line(from, to, opts?)` | A line. Long lines are split into 2 m pieces, so a line that leaves the screen or passes the camera is drawn up to the edge. |
+| `Debug.box(center, size, opts?)` | A wire box; `size` is one number (a cube) or `{ x, y, z }` in metres, `opts.heading` turns it in degrees. |
+| `Debug.sphere(center, radius, opts?)` | Three wire circles. |
+| `Debug.point(at, opts?)` | A three-axis cross, `opts.size` metres across (0.5). |
+| `Debug.text(at, text, opts?)` | Words centred on a place, on a dark box. Over a handle it sits `opts.lift` metres up (1). |
+| `Debug.watch(name, value)` / `Debug.unwatch(name)` | A panel row. Numbers, text, `true`/`false` and `{ x, y, z }` are shown as values; a row not updated for two seconds turns grey. |
+| `Debug.clear()` / `Debug.set_enabled(on)` / `Debug.enabled()` | Remove everything, or hide everything (for a hotkey) and drop what is queued meanwhile. |
+
+A position is `{ x, y, z }`, `{ x = .., y = .., z = .. }`, or an entity handle. Options are `color` (`{ r, g, b, a }` from 0 to 1, or `"red"`, `"green"`, `"blue"`, `"yellow"`, `"white"`, `"cyan"`, `"magenta"`, `"orange"`), `seconds` (0, the default, is this frame only) and `thickness` in pixels (2).
+
+How it works and what to know:
+
+- Requiring it registers the library's own `vise.on_tick` and `vise.ui.on_hud` handlers. Each tick it turns what was queued since the last tick into screen lines with `GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD`, and the HUD draws them, so a shape appears one tick after you queue it.
+- A shape with `seconds = 0` is drawn once. Code that runs with `vise.wait()` between frames should pass `seconds` or call it every tick.
+- It projects at most 4096 points a tick. Anything over that waits for the next tick, and the panel shows how many shapes are waiting.
+- It needs the VISE overlay. Without the game (offline tests) nothing is drawn in the world, while the values panel still works.
+- Everything is the script's own: it disappears when the script unloads or reloads.
+
+---
+
 ## Images on the Overlay
 
 Inside `vise.ui.on_hud` / `vise.ui.on_menu` callbacks, `vise.ui.draw_image` loads a PNG, JPEG, BMP or GIF once, caches the texture, and draws it into the HUD foreground:

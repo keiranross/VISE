@@ -11334,6 +11334,312 @@ bool phone_call_screen_tests()
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// scripts/lib/debug_draw.luau: world lines/boxes/spheres/labels + values panel.
+// ---------------------------------------------------------------------------
+
+struct DebugDrawUi {
+    struct Line {
+        float x1, y1, x2, y2, r, g, b, a, thickness;
+    };
+    struct Text {
+        float x, y;
+        std::string s;
+        float r, g, b, a;
+    };
+    std::vector<Line> lines;
+    std::vector<Text> texts;
+    unsigned rects = 0;
+
+    void clear()
+    {
+        lines.clear();
+        texts.clear();
+        rects = 0;
+    }
+
+    const Text* find(std::string_view needle) const
+    {
+        for (const auto& t : texts) {
+            if (t.s.find(needle) != std::string::npos)
+                return &t;
+        }
+        return nullptr;
+    }
+
+    vise_luau_ui_bridge_v1 table()
+    {
+        vise_luau_ui_bridge_v1 b{};
+        b.size = sizeof(b);
+        b.ctx = this;
+        b.begin_window = [](void*, const char*, float, float, float, float, uint32_t) -> int { return 1; };
+        b.end_window = [](void*) {};
+        b.text = [](void*, const char*) {};
+        b.button = [](void*, const char*) -> int { return 0; };
+        b.checkbox = [](void*, const char*, int*) -> int { return 0; };
+        b.slider_float = [](void*, const char*, float*, float, float) -> int { return 0; };
+        b.slider_int = [](void*, const char*, int*, int, int) -> int { return 0; };
+        b.separator = [](void*) {};
+        b.same_line = [](void*) {};
+        b.push_color = [](void*, uint32_t, float, float, float, float) {};
+        b.pop_color = [](void*, int) {};
+        b.draw_rect = [](void* ctx, float, float, float, float, float, float, float, float, float) {
+            ++static_cast<DebugDrawUi*>(ctx)->rects;
+        };
+        b.draw_text = [](void* ctx, float x, float y, const char* s, float r, float g, float bl, float a) {
+            static_cast<DebugDrawUi*>(ctx)->texts.push_back({x, y, s ? s : "", r, g, bl, a});
+        };
+        b.draw_line = [](void* ctx, float x1, float y1, float x2, float y2, float r, float g, float bl, float a,
+                         float thickness) {
+            static_cast<DebugDrawUi*>(ctx)->lines.push_back({x1, y1, x2, y2, r, g, bl, a, thickness});
+        };
+        b.get_viewport_size = [](void*, float* w, float* h) {
+            *w = 1000.0f;
+            *h = 500.0f;
+        };
+        return b;
+    }
+};
+
+// A pinhole camera at the origin looking along +Y: x right, z up.
+vise_status_t mock_debug_project(void*, vise::core::NativeCallContext& ctx) noexcept
+{
+    const uint64_t xy = ctx.arg_u64(0u);
+    const float x = std::bit_cast<float>(static_cast<uint32_t>(xy));
+    const float y = std::bit_cast<float>(static_cast<uint32_t>(xy >> 32u));
+    const float z = std::bit_cast<float>(static_cast<uint32_t>(ctx.arg_u64(1u)));
+    auto* out_x = static_cast<float*>(ctx.arg_ptr(2u));
+    auto* out_y = static_cast<float*>(ctx.arg_ptr(3u));
+    bool on = false;
+    if (y > 0.1f && out_x != nullptr && out_y != nullptr) {
+        const float sx = 0.5f + (x / y) * 0.5f;
+        const float sy = 0.5f - (z / y) * 0.5f;
+        on = sx >= 0.0f && sx <= 1.0f && sy >= 0.0f && sy <= 1.0f;
+        *out_x = sx;
+        *out_y = sy;
+    }
+    ctx.set_return_u64(on ? 1u : 0u, 0u);
+    return VISE_OK;
+}
+
+vise_status_t mock_debug_entity_coords(void*, vise::core::NativeCallContext& ctx) noexcept
+{
+    const uint32_t bx = std::bit_cast<uint32_t>(2.0f);
+    const uint32_t by = std::bit_cast<uint32_t>(20.0f);
+    const uint32_t bz = std::bit_cast<uint32_t>(0.0f);
+    ctx.set_return_u64(static_cast<uint64_t>(bx) | (static_cast<uint64_t>(by) << 32u), 0u);
+    ctx.set_return_u64(static_cast<uint64_t>(bz), 1u);
+    return VISE_OK;
+}
+
+bool debug_draw_tests()
+{
+    const auto lib = std::filesystem::path(luau_examples_dir).parent_path() / "lib";
+    const auto close_to = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
+
+    // The script queues shapes on its own tick count; the library projects them on the next
+    // tick, so the HUD after tick N shows what was queued on tick N-1.
+    const char* probe = R"lua(
+        local Debug = require("debug_draw")
+        local n = 0
+        local ped = string.rep("\1", 16)
+
+        local ok, err = pcall(Debug.line, 5, { 0, 0, 0 })
+        assert(not ok and string.find(tostring(err), "debug_draw: a position", 1, true), tostring(err))
+        ok, err = pcall(Debug.sphere, { 1, 2 }, 1)
+        assert(not ok and string.find(tostring(err), "needs x, y and z", 1, true), tostring(err))
+
+        vise.on_tick(function()
+            n += 1
+            vise.log("dd:tick " .. n)
+            if n == 1 then
+                Debug.line({ -5, 10, 0 }, { 5, 10, 0 })
+                Debug.watch("speed", 12.5)
+                Debug.watch("count", 3)
+                Debug.watch("pos", { x = 1, y = 2, z = 3 })
+                Debug.watch("gone", true)
+                Debug.unwatch("gone")
+            elseif n == 3 then
+                Debug.line({ -5, 10, 0 }, { 5, 10, 0 }, { color = "red", seconds = 1, thickness = 4 })
+            elseif n == 8 then
+                Debug.box({ x = 0, y = 10, z = 0 }, 1)
+            elseif n == 9 then
+                Debug.sphere({ 0, 10, 0 }, 1, { color = { 0.1, 0.2, 0.3, 0.5 } })
+            elseif n == 10 then
+                Debug.text(ped, "suspect")
+                Debug.line(ped, { 2, 10, 0 })
+                Debug.line({ 0, -10, 0 }, { 0, 10, 0 }) -- partly behind the camera
+            elseif n == 12 then
+                for _ = 1, 300 do
+                    Debug.sphere({ 0, 10, 0 }, 1)
+                end
+            elseif n == 15 then
+                Debug.set_enabled(false)
+                Debug.line({ -5, 10, 0 }, { 5, 10, 0 })
+            elseif n == 16 then
+                assert(Debug.enabled() == false)
+                Debug.set_enabled(true)
+            elseif n == 18 then
+                Debug.point({ 0, 10, 0 })
+                Debug.clear()
+            end
+        end)
+    )lua";
+
+    {
+        TempDir dir("debug-draw");
+        CHECK(!dir.path.empty());
+        CHECK(std::filesystem::create_directories(dir.path / "lib"));
+        CHECK(std::filesystem::copy_file(lib / "debug_draw.luau", dir.path / "lib" / "debug_draw.luau"));
+        CHECK(dir.write("probe.luau", probe));
+
+        vise::core::NativeRegistry reg;
+        CHECK(reg.register_native(0x3374F13934AF2850ULL, mock_debug_project, nullptr,
+                                  "GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD") == VISE_OK);
+        CHECK(reg.register_native(0x6C660BB25792A0F9ULL, mock_debug_entity_coords, nullptr,
+                                  "ENTITY::GET_ENTITY_COORDS") == VISE_OK);
+
+        Host host;
+        host.core.set_native_registry(&reg);
+        CHECK(host.start());
+        DebugDrawUi ui;
+        const auto bridge = ui.table();
+        CHECK(host.set_ui_bridge(&bridge) == VISE_OK);
+        CHECK(host.watch(dir.path) == VISE_OK);
+
+        // Runs until the script has ticked `target` times, then draws one HUD frame.
+        const auto latest_tick = [&]() -> int {
+            for (auto it = host.logs.infos.rbegin(); it != host.logs.infos.rend(); ++it) {
+                if (it->starts_with("dd:tick "))
+                    return std::atoi(it->c_str() + 8);
+            }
+            return 0;
+        };
+        const auto frame = [&](int target) -> bool {
+            for (int guard = 0; latest_tick() < target && guard < 64; ++guard) {
+                if (host.core.dispatch(0.25) != VISE_OK)
+                    return false;
+            }
+            if (latest_tick() != target)
+                return false;
+            ui.clear();
+            return host.dispatch_ui(1) == VISE_OK;
+        };
+
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        CHECK(frame(1));
+        CHECK(ui.lines.empty());
+
+        // A 10 m line split into 2 m pieces, drawn for one frame in the default green.
+        CHECK(frame(2));
+        CHECK(ui.lines.size() == 5u);
+        CHECK(close_to(ui.lines.front().x1, 250.0f) && close_to(ui.lines.front().y1, 250.0f));
+        CHECK(close_to(ui.lines.back().x2, 750.0f) && close_to(ui.lines.back().y2, 250.0f));
+        for (std::size_t i = 1; i < ui.lines.size(); ++i)
+            CHECK(close_to(ui.lines[i].x1, ui.lines[i - 1].x2));
+        CHECK(close_to(ui.lines.front().r, 0.3f) && close_to(ui.lines.front().g, 1.0f) && close_to(ui.lines.front().thickness, 2.0f));
+        // The values panel: name and value per row, a removed row is gone.
+        CHECK(ui.find("speed") != nullptr && ui.find("12.500") != nullptr);
+        CHECK(ui.find("count") != nullptr);
+        CHECK(std::any_of(ui.texts.begin(), ui.texts.end(), [](const auto& t) { return t.s == "3"; }));
+        CHECK(ui.find("(1.00, 2.00, 3.00)") != nullptr);
+        CHECK(ui.find("gone") == nullptr);
+        CHECK(ui.find("speed")->r > 0.5f && close_to(ui.find("12.500")->r, 1.0f));
+        CHECK(ui.rects >= 1u);
+
+        CHECK(frame(3));
+        CHECK(ui.lines.empty());
+
+        // seconds = 1 at 0.25 s ticks: drawn on three frames, gone on the fourth.
+        for (int f = 4; f <= 6; ++f) {
+            CHECK(frame(f));
+            CHECK(ui.lines.size() == 5u);
+            CHECK(close_to(ui.lines.front().r, 1.0f) && close_to(ui.lines.front().g, 0.27f));
+            CHECK(close_to(ui.lines.front().thickness, 4.0f));
+        }
+        CHECK(frame(7));
+        CHECK(ui.lines.empty());
+
+        // A 1 m cube: 12 edges.
+        CHECK(frame(9));
+        CHECK(ui.lines.size() == 12u);
+        // A sphere: three circles of 24 pieces, in the colour asked for.
+        CHECK(frame(10));
+        CHECK(ui.lines.size() == 72u);
+        CHECK(close_to(ui.lines.front().b, 0.3f) && close_to(ui.lines.front().a, 0.5f));
+
+        // A label over an entity (at 2, 20, 0, lifted 1 m), a line from the entity, and a line
+        // that starts behind the camera (only its 4 pieces in front are drawn).
+        CHECK(frame(11));
+        const auto* label = ui.find("suspect");
+        CHECK(label != nullptr);
+        CHECK(label->x < 550.0f && label->x > 450.0f);
+        CHECK(label->y < 237.5f && label->y > 200.0f);
+        CHECK(ui.lines.size() == 9u);
+        CHECK(close_to(ui.lines.front().x1, 550.0f) && close_to(ui.lines.front().y1, 250.0f));
+
+        // Old rows turn grey after two seconds without an update.
+        CHECK(close_to(ui.find("12.500")->r, 0.55f));
+
+        // 300 spheres: 28 fit in one tick's 4096 points, the rest wait and the panel says so.
+        CHECK(frame(13));
+        CHECK(ui.lines.size() == 28u * 72u);
+        CHECK(ui.find("272 shapes waiting") != nullptr);
+        CHECK(frame(14));
+        CHECK(ui.lines.size() == 28u * 72u);
+        CHECK(ui.find("244 shapes waiting") != nullptr);
+
+        // Turned off on tick 15: nothing drawn; back on at tick 16, the waiting shapes are gone.
+        CHECK(frame(15));
+        CHECK(ui.lines.empty() && ui.texts.empty() && ui.rects == 0u);
+        CHECK(frame(16));
+        CHECK(ui.lines.empty());
+        CHECK(ui.find("speed") != nullptr);
+        CHECK(ui.find("shapes waiting") == nullptr);
+
+        // clear() removes queued shapes and the panel rows.
+        CHECK(frame(19));
+        CHECK(ui.lines.empty() && ui.texts.empty());
+
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0 && host.logs.ui_failures == 0);
+        host.plugin.stop();
+    }
+
+    // Without the game (no natives): nothing is drawn in the world, the panel still works.
+    {
+        TempDir dir("debug-draw-offline");
+        CHECK(!dir.path.empty());
+        CHECK(std::filesystem::create_directories(dir.path / "lib"));
+        CHECK(std::filesystem::copy_file(lib / "debug_draw.luau", dir.path / "lib" / "debug_draw.luau"));
+        CHECK(dir.write("probe.luau", R"lua(
+            local Debug = require("debug_draw")
+            vise.on_tick(function()
+                Debug.sphere({ 0, 10, 0 }, 1)
+                Debug.text(string.rep("\1", 16), "x")
+                Debug.watch("state", "idle")
+            end)
+        )lua"));
+
+        Host host;
+        CHECK(host.start());
+        DebugDrawUi ui;
+        const auto bridge = ui.table();
+        CHECK(host.set_ui_bridge(&bridge) == VISE_OK);
+        CHECK(host.watch(dir.path) == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
+        for (int i = 0; i < 3; ++i)
+            CHECK(host.core.dispatch(0.25) == VISE_OK);
+        ui.clear();
+        CHECK(host.dispatch_ui(1) == VISE_OK);
+        CHECK(ui.lines.empty());
+        CHECK(ui.find("state") != nullptr && ui.find("idle") != nullptr);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0 && host.logs.ui_failures == 0);
+        host.plugin.stop();
+    }
+    return true;
+}
+
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -11405,8 +11711,10 @@ int main(int argc, char** argv)
         return game_ui_map_tests() ? 0 : 1;
     if (scenario == "modder_dx")
         return modder_dx_tests() ? 0 : 1;
+    if (scenario == "debug_draw")
+        return debug_draw_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, or game_ui_map\n",
+        "Expected unit, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, or game_ui_map\n",
         stderr);
     return 2;
 }
