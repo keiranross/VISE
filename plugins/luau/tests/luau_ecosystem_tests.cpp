@@ -7889,6 +7889,24 @@ bool ui_kit_tests()
             }, { save = "kit_test" })
             assert(again:value("flag") == true and again:value("level") == 6 and again:value("mode") == "C")
         end)
+        -- A choice index that is not a whole number is put right (rounded down, NaN counts as the
+        -- first option), so the row always shows one of its options and presses stay whole.
+        run(function()
+            local odd = UI.menu("Odd", {
+                UI.choice("Nan", { "A", "B", "C" }, 0 / 0, nil, { id = "nan" }),
+                UI.choice("Half", { "A", "B", "C" }, 2.5, nil, { id = "half" }),
+            })
+            local text, index = odd:value("nan")
+            assert(text == "A" and index == 1, "NaN index: " .. tostring(text) .. " " .. tostring(index))
+            text, index = odd:value("half")
+            assert(text == "B" and index == 2, "2.5 index: " .. tostring(text) .. " " .. tostring(index))
+            odd:set_value("half", 2.75)
+            text, index = odd:value("half")
+            assert(text == "B" and index == 2, "set 2.75: " .. tostring(text) .. " " .. tostring(index))
+            odd:set_value("half", 0 / 0)
+            text, index = odd:value("half")
+            assert(text == "A" and index == 1, "set NaN: " .. tostring(text) .. " " .. tostring(index))
+        end)
         -- A row on_open hides gives up the highlight, and A does not run it.
         local hid, ran_hidden, ran_shown = nil, false, false
         run(function()

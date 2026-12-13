@@ -52,6 +52,15 @@ local function log_error(where: string, err: any)
 end
 
 -- Turns a short row table into a full one.
+-- A choice row's index as a whole number from 1 to the option count: rounded down, and the first
+-- option for anything that is not a number (or is NaN), so the row always shows an option.
+local function choice_index(r: Row, v: any): number
+    if type(v) ~= "number" or v ~= v then
+        return 1
+    end
+    return math.clamp(math.floor(v), 1, math.max(1, #r.options))
+end
+
 function Pause.row(spec: any): Row
     if type(spec) ~= "table" then
         return { kind = "info", label = tostring(spec) }
@@ -81,7 +90,7 @@ function Pause.row(spec: any): Row
     r.label = tostring(r.label or "")
     if r.kind == "choice" then
         r.options = r.options or {}
-        r.index = math.clamp(r.index or 1, 1, math.max(1, #r.options))
+        r.index = choice_index(r, r.index)
     elseif r.kind == "slider" then
         r.min = r.min or 0
         r.max = r.max or 1
@@ -165,7 +174,7 @@ function Pause:_load(r: Row)
     elseif r.kind == "slider" and type(v) == "number" then
         r.value = math.clamp(v, r.min, r.max)
     elseif r.kind == "choice" and type(v) == "number" then
-        r.index = math.clamp(math.floor(v), 1, math.max(1, #r.options))
+        r.index = choice_index(r, v)
     end
 end
 
@@ -251,7 +260,7 @@ function Pause:set_value(id: any, v: any)
     end
     if r.kind == "choice" then
         if type(v) == "number" then
-            r.index = math.clamp(v, 1, math.max(1, #r.options))
+            r.index = choice_index(r, v)
         else
             r.index = table.find(r.options, v) or r.index
         end
