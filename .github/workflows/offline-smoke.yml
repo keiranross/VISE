@@ -16,7 +16,9 @@ concurrency:
 jobs:
   windows-x64:
     runs-on: windows-2022
-    timeout-minutes: 10
+    # The Release build alone takes about 7 minutes; with the tests and installer checks a
+    # passing run needs close to 10, so a slightly slow runner was cancelled mid-test.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
