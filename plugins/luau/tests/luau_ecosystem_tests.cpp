@@ -8741,6 +8741,48 @@ bool ui_kit_tests()
                                              "unavailable): the kit's own font and buttons for now"));
     CHECK(told >= 1 && told <= 16);
     host.plugin.stop();
+
+    // On the overlay backend a piece with a number the overlay refuses (NaN, or too big for a
+    // float) must be left out: the overlay raises, and VISE then stops calling the kit's HUD
+    // function for good, so nothing the kit draws would show again.
+    {
+        TempDir odir("ui-kit-overlay");
+        CHECK(!odir.path.empty());
+        CHECK(std::filesystem::create_directories(odir.path / "lib", ec) && !ec);
+        for (const char* name : {"ui_kit_draw.luau", "ui_kit_font.luau"})
+            CHECK(std::filesystem::copy_file(lib_src_dir / name, odir.path / "lib" / name, ec) && !ec);
+        CHECK(odir.write("overlay_probe.luau", R"(
+            local Draw = require("ui_kit_draw")
+            Draw.use("overlay")
+            vise.on_tick(function()
+                Draw.begin_frame(1 / 60)
+                Draw.rect(0 / 0, 10, 50, 50)
+                Draw.rect(10, 10, 50, 50, { 0 / 0, 255, 255, 1 })
+                Draw.rect(10, 10, 50, 50, { 1e39, 255, 255, 1 })
+                Draw.text("after the bad pieces", 0 / 0, 40, { size = 20 })
+                Draw.rect(10, 10, 50, 50, { 255, 0, 0, 1 })
+                Draw.text("still drawn", 20, 40, { size = 20 })
+                Draw.end_frame()
+            end)
+        )"));
+        Host ohost;
+        CHECK(ohost.start());
+        SimpleUiBridge ui;
+        const auto bridge = ui.table();
+        CHECK(ohost.set_ui_bridge(&bridge) == VISE_OK);
+        CHECK(ohost.watch(odir.path) == VISE_OK);
+        CHECK(ohost.core.dispatch(0.0) == VISE_OK);
+        CHECK(ohost.core.dispatch(0.25) == VISE_OK);
+        CHECK(ohost.core.dispatch(0.016) == VISE_OK);
+        CHECK(ohost.dispatch_ui(1) == VISE_OK);
+        CHECK(ohost.core.dispatch(0.016) == VISE_OK);
+        CHECK(ohost.dispatch_ui(1) == VISE_OK);
+        CHECK(ohost.logs.reload_failures == 0u && ohost.logs.tick_failures == 0u);
+        CHECK(ohost.logs.ui_failures == 0u);
+        CHECK(std::count(ui.hud_texts.begin(), ui.hud_texts.end(), std::string("still drawn")) == 2);
+        CHECK(std::count(ui.hud_texts.begin(), ui.hud_texts.end(), std::string("after the bad pieces")) == 0);
+        ohost.plugin.stop();
+    }
     return true;
 }
 

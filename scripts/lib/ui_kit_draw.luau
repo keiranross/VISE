@@ -503,6 +503,13 @@ function Draw.fade_x(x1: number?, x2: number?, len: number?)
     state.fade = if x1 ~= nil and x2 ~= nil then { x1, x2, math.max(1, len or 1) } else nil
 end
 
+-- True when the overlay takes the number: not NaN, and within a float's range. It raises on
+-- anything else, and VISE then stops calling the HUD function for good.
+local FLOAT_MAX = 3.4e38
+local function drawable(v: number): boolean
+    return v > -FLOAT_MAX and v < FLOAT_MAX
+end
+
 local function color_parts(c: Color?): (number, number, number, number)
     if c == nil then
         return 255, 255, 255, state.alpha
@@ -587,8 +594,12 @@ local function piece(key: string, hash: number, x: number, y: number, w: number,
             return -- the overlay draws text with its own font
         end
         local sx, sy = state.screen_w / state.width, state.screen_h / UI_H
-        table.insert(state.overlay, { "rect", x * sx, y * sy, w * sx, h * sy, r / 255, g / 255,
-            b / 255, a, 0 })
+        local px, py, pw, ph = x * sx, y * sy, w * sx, h * sy
+        if not (drawable(px) and drawable(py) and drawable(pw) and drawable(ph) and drawable(r)
+            and drawable(g) and drawable(b) and drawable(a)) then
+            return
+        end
+        table.insert(state.overlay, { "rect", px, py, pw, ph, r / 255, g / 255, b / 255, a, 0 })
     else
         table.insert(state.record, { kind or "piece", x, y, w, h, r, g, b, a, key, hash, u1, v1, u2, v2,
             heading or 0 })
@@ -1123,11 +1134,14 @@ function Draw.text(text: string, x: number, y: number, opts: TextOpts?): (number
         elseif state.backend == "overlay" then
             local sx, sy = state.screen_w / state.width, state.screen_h / UI_H
             local r, g, b, a = color_parts(o.color)
-            local s = {}
-            for _, code in ipairs(cs) do
-                table.insert(s, utf8_char(code))
+            local px, py = lx * sx, ly * sy
+            if drawable(px) and drawable(py) and drawable(r) and drawable(g) and drawable(b) and drawable(a) then
+                local s = {}
+                for _, code in ipairs(cs) do
+                    table.insert(s, utf8_char(code))
+                end
+                table.insert(state.overlay, { "text", px, py, table.concat(s), r / 255, g / 255, b / 255, a })
             end
-            table.insert(state.overlay, { "text", lx * sx, ly * sy, table.concat(s), r / 255, g / 255, b / 255, a })
         else
             if o.shadow and state.backend ~= "game" then
                 draw_codes(cs, fi, font, lx + scale * 1.5, ly + scale * 1.5, scale, { 0, 0, 0, 0.6 }, o.tracking)
