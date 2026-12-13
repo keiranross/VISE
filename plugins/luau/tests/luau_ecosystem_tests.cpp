@@ -11369,6 +11369,10 @@ bool exports_tests()
         vise.exports.provide("counter.raises_table", function() error({code = 7}) end)
         vise.exports.provide("counter.reenter", function() return vise.exports.call("user.ping") end)
         vise.exports.provide("counter.version", function() return VERSION end)
+        vise.exports.provide("counter.ping_native", function() return vise.native.call("TEST::PING_NATIVE", "->i32") end)
+        vise.exports.provide("counter.many", function(n) return table.unpack(table.create(n, 1)) end)
+        vise.exports.provide("counter.twice", function(n) local t = table.create(n, 1) return t, t end)
+        assert(not pcall(vise.exports.call, "counter.ping_native")) -- no natives while loading
         vise.exports.provide("counter.temp", function() return 1 end)
         assert(vise.exports.revoke("counter.temp") == true)
         assert(vise.exports.revoke("counter.temp") == false)
@@ -11426,6 +11430,22 @@ bool exports_tests()
             assert(not ok and string.find(err, "it raised a table instead of a message", 1, true), err)
             assert(vise.exports.call("counter.add", 1) == 8) -- the provider still works
 
+            -- A tick handler may call natives, so the function it calls may too.
+            assert(vise.exports.call("counter.ping_native") == 99)
+            -- At most 16 results, and 1,024 values in all for the arguments and for the
+            -- results: a table passed or returned twice counts twice.
+            assert(select("#", vise.exports.call("counter.many", 16)) == 16)
+            ok, err = pcall(vise.exports.call, "counter.many", 17)
+            assert(not ok and string.find(err, "more than 16 values", 1, true), err)
+            local t1, t2 = vise.exports.call("counter.twice", 400)
+            assert(#t1 == 400 and #t2 == 400)
+            ok, err = pcall(vise.exports.call, "counter.twice", 600)
+            assert(not ok and string.find(err, "node limit", 1, true), err)
+            local big = table.create(600, 1)
+            assert(#vise.exports.call("counter.echo", big) == 600)
+            ok, err = pcall(vise.exports.call, "counter.echo", big, big)
+            assert(not ok and string.find(err, "node limit", 1, true), err)
+
             local names = vise.exports.list()
             assert(table.find(names, "counter.add") and table.find(names, "user.ping"))
             assert(not table.find(names, "counter.temp"))
@@ -11434,12 +11454,25 @@ bool exports_tests()
         end)
     )"));
 
+    int native_calls = 0;
+    const auto ping = [](void* user, vise::core::NativeCallContext& ctx) noexcept {
+        ++*static_cast<int*>(user);
+        ctx.return_count = 1u;
+        ctx.returns[0] = 99u;
+        return VISE_OK;
+    };
+    vise::core::NativeRegistry registry;
+    CHECK(registry.register_native(0x1122334455667788ULL, ping, &native_calls,
+                                   "TEST::PING_NATIVE") == VISE_OK);
+
     Host host;
+    host.core.set_native_registry(&registry);
     CHECK(host.start());
     CHECK(host.watch(dir.path) == VISE_OK);
     auto poll = [&] { return host.core.dispatch(0.25) == VISE_OK; };
     CHECK(poll() && poll());
     CHECK(has_info(host.logs, "exports_ok"));
+    CHECK(native_calls == 1);
     CHECK(host.logs.tick_failures == 0 && host.logs.reload_failures == 0);
 
     // A different script cannot take a name another script provides.

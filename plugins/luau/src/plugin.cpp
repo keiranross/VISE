@@ -92,6 +92,7 @@ constexpr std::size_t max_event_subs_per_script = 64;
 constexpr std::size_t max_exports_per_script = 64;
 constexpr std::size_t max_export_name_bytes = 128;
 constexpr std::size_t max_export_args = 16;
+constexpr std::size_t max_export_results = 16;
 constexpr std::size_t max_export_call_depth = 8;
 constexpr std::size_t max_export_error_bytes = 512;
 constexpr std::size_t max_event_emit_depth = 8;
@@ -3024,9 +3025,10 @@ int Script::exports_call(lua_State* vm)
     const int arg_count = lua_gettop(vm) - 1;
     if (arg_count > static_cast<int>(max_export_args))
         luaL_errorL(vm, "vise.exports.call: at most %d arguments", static_cast<int>(max_export_args));
+    // One value limit for all the arguments together: a table passed twice is copied twice.
     std::vector<vise::luau::DataValue> args(static_cast<std::size_t>(arg_count));
+    std::size_t nodes = 0;
     for (int i = 0; i < arg_count; ++i) {
-        std::size_t nodes = 0;
         const char* err_msg = nullptr;
         if (!lua_to_data_value(vm, i + 2, args[static_cast<std::size_t>(i)], 0u, nodes,
                                vise::luau::max_storage_value_nodes,
@@ -3044,7 +3046,11 @@ int Script::exports_call(lua_State* vm)
             explicit DepthGuard(std::size_t& d) noexcept : depth(d) { ++depth; }
             ~DepthGuard() noexcept { --depth; }
         } guard(self.event_bus_->export_call_depth());
-        ok = callee->invoke_export(fn_ref, args, results, error, self.in_tick_event_,
+        // Natives work in the provided function when they would work for the caller: in a
+        // tick handler, timer or event callback, not during init or from a UI callback.
+        const bool allow_natives = (self.ui_bridge_active_ == nullptr) &&
+                                   (self.current_ != nullptr || self.in_tick_event_);
+        ok = callee->invoke_export(fn_ref, args, results, error, allow_natives,
                                    callee == &self);
     }
     if (!ok) {
@@ -3071,9 +3077,14 @@ int Script::call_export_trampoline(lua_State* vm)
         push_data_value(vm, arg);
     lua_call(vm, static_cast<int>(ctx.args->size()), LUA_MULTRET);
     const int count = lua_gettop(vm) - base;
+    if (count > static_cast<int>(max_export_results)) {
+        ctx.error = "it returned more than " + std::to_string(max_export_results) + " values";
+        return 0;
+    }
+    // One value limit for all the results together: a table returned twice is copied twice.
     ctx.results->assign(static_cast<std::size_t>(count), vise::luau::DataValue(nullptr));
+    std::size_t nodes = 0;
     for (int i = 0; i < count; ++i) {
-        std::size_t nodes = 0;
         const char* err_msg = nullptr;
         if (!lua_to_data_value(vm, base + 1 + i, (*ctx.results)[static_cast<std::size_t>(i)], 0u,
                                nodes, vise::luau::max_storage_value_nodes,

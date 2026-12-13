@@ -7559,7 +7559,8 @@ type ViseExportsApi = {
     -- True when some running script provides `name`.
     has: (name: string) -> boolean,
     -- Calls the function provided under `name` and returns its results. Arguments and results
-    -- are copied like vise.events payloads (nil, booleans, numbers, strings, plain tables).
+    -- are copied like vise.events payloads (nil, booleans, numbers, strings, plain tables),
+    -- up to 16 of each and 1,024 values in all for the arguments and for the results.
     -- Raises "vise.exports.call('<name>') failed: ..." when it errors; catch with pcall.
     call: (name: string, ...any) -> ...any,
     -- Every provided name, sorted.
