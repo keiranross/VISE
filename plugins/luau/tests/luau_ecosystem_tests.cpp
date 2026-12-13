@@ -1248,6 +1248,15 @@ bool input_offline_and_invalid_keys()
     CHECK(host.core.dispatch(0.016) == VISE_OK);
     CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
     CHECK(host.logs.last_info() == "input_ok");
+    // An unknown name answers false, and says so once (a typo would otherwise fail silently).
+    const auto warned = [](const Logs& logs, std::string_view text) {
+        return std::count_if(logs.warns.begin(), logs.warns.end(),
+                             [&](const std::string& w) { return w.find(text) != std::string::npos; });
+    };
+    CHECK(warned(host.logs, "vise.input does not know the key name 'NO_SUCH_KEY'") == 1);
+    CHECK(warned(host.logs, "the key name 'INVALID'") == 1);
+    CHECK(warned(host.logs, "the key name ''") == 1);
+    CHECK(warned(host.logs, "the key name 'F7'") == 0 && warned(host.logs, "the key name 'f7'") == 0);
     host.plugin.stop();
 
     // Gamepad, no XInput module loaded: everything answers "no pad" without an error.
@@ -1294,6 +1303,9 @@ bool input_offline_and_invalid_keys()
         CHECK(pad_host.core.dispatch(0.016) == VISE_OK);
         CHECK(pad_host.logs.reload_failures == 0 && pad_host.logs.tick_failures == 0);
         CHECK(pad_host.logs.last_info() == "pad_offline_ok");
+        CHECK(warned(pad_host.logs, "does not know the button name 'NO_SUCH_BUTTON'") == 1);
+        CHECK(warned(pad_host.logs, "the button name 'LX'") == 1 && warned(pad_host.logs, "the axis name 'A'") == 1);
+        CHECK(warned(pad_host.logs, "the button name 'A'") == 0 && warned(pad_host.logs, "the axis name 'LX'") == 0);
         pad_host.plugin.stop();
     }
 

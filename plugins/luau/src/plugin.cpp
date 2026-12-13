@@ -33,6 +33,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -455,6 +456,13 @@ using vise::luau::parse_hex_u64;
 using vise::luau::parse_i64_string;
 using vise::luau::parse_signature;
 using vise::luau::parse_u64_string;
+
+std::string_view lua_string_arg(lua_State* vm, int idx)
+{
+    std::size_t len = 0;
+    const char* text = lua_tolstring(vm, idx, &len);
+    return text != nullptr ? std::string_view(text, len) : std::string_view{};
+}
 
 int resolve_lua_vk_arg(lua_State* vm, int idx)
 {
@@ -1438,6 +1446,9 @@ private:
     std::array<uint8_t, 256> input_prev_{};
     std::array<uint8_t, 256> input_curr_{};
     bool pad_watched_ = false;
+    // Unknown key / button / axis names this script was told about (a few, once each).
+    std::set<std::string, std::less<>> warned_input_names_;
+    void warn_unknown_input_name(std::string_view kind, std::string_view name) noexcept;
     uint32_t pad_prev_ = 0;
     uint32_t pad_curr_ = 0;
     std::vector<QueuedEvent> init_events_;
@@ -2686,6 +2697,32 @@ int Script::memory_read_string(lua_State* vm)
     return 1;
 }
 
+// An unknown name reads as not pressed (or 0), as documented. Say so once per name so a
+// typo in a key name does not fail silently; a handful of names per script at most.
+void Script::warn_unknown_input_name(std::string_view kind, std::string_view name) noexcept
+{
+    constexpr std::size_t max_warned_names = 16u;
+    constexpr std::size_t max_shown_bytes = 32u;
+    try {
+        std::string key(kind);
+        key += ':';
+        key.append(name.substr(0, max_shown_bytes));
+        if (warned_input_names_.size() >= max_warned_names || warned_input_names_.contains(key))
+            return;
+        warned_input_names_.insert(key);
+        std::string shown;
+        for (const char ch : name.substr(0, max_shown_bytes))
+            shown += (ch >= 0x20 && ch < 0x7F) ? ch : '?';
+        if (name.size() > max_shown_bytes)
+            shown += "...";
+        const bool axis = kind == "axis";
+        host_.log(VISE_LOG_WARN, std::string(display_name()) + ": vise.input does not know the " + std::string(kind) +
+                                     " name '" + shown + "'; it always reads as " +
+                                     (axis ? "0" : "not pressed") + " (see the names in docs/modding-guide.md)");
+    } catch (...) {
+    }
+}
+
 int Script::input_is_key_down(lua_State* vm)
 {
     const double vk = luaL_checknumber(vm, 1);
@@ -2701,6 +2738,8 @@ int Script::input_is_down(lua_State* vm)
 {
     const int vk = resolve_lua_vk_arg(vm, 1);
     if (vk < 0) {
+        if (lua_type(vm, 1) == LUA_TSTRING)
+            script(vm).warn_unknown_input_name("key", lua_string_arg(vm, 1));
         lua_pushboolean(vm, 0);
         return 1;
     }
@@ -2712,6 +2751,8 @@ int Script::input_just_pressed(lua_State* vm)
 {
     auto& self = script(vm);
     const int vk = resolve_lua_vk_arg(vm, 1);
+    if (vk < 0 && lua_type(vm, 1) == LUA_TSTRING)
+        self.warn_unknown_input_name("key", lua_string_arg(vm, 1));
     if (vk < 0 || self.loading_) {
         lua_pushboolean(vm, 0);
         return 1;
@@ -2736,7 +2777,10 @@ int Script::input_pad_connected(lua_State* vm)
 
 int Script::input_pad_is_down(lua_State* vm)
 {
-    const uint32_t mask = vise::luau::resolve_pad_button(check_lua_pad_name(vm, 1));
+    const std::string_view name = check_lua_pad_name(vm, 1);
+    const uint32_t mask = vise::luau::resolve_pad_button(name);
+    if (mask == 0u)
+        script(vm).warn_unknown_input_name("button", name);
     vise::luau::request_pad_polling();
     lua_pushboolean(vm, (vise::luau::current_pad_state().buttons & mask) != 0u ? 1 : 0);
     return 1;
@@ -2745,7 +2789,10 @@ int Script::input_pad_is_down(lua_State* vm)
 int Script::input_pad_just_pressed(lua_State* vm)
 {
     auto& self = script(vm);
-    const uint32_t mask = vise::luau::resolve_pad_button(check_lua_pad_name(vm, 1));
+    const std::string_view name = check_lua_pad_name(vm, 1);
+    const uint32_t mask = vise::luau::resolve_pad_button(name);
+    if (mask == 0u)
+        self.warn_unknown_input_name("button", name);
     vise::luau::request_pad_polling();
     if (mask == 0u || self.loading_) {
         lua_pushboolean(vm, 0);
@@ -2765,7 +2812,10 @@ int Script::input_pad_just_pressed(lua_State* vm)
 
 int Script::input_pad_axis(lua_State* vm)
 {
-    const int axis = vise::luau::resolve_pad_axis(check_lua_pad_name(vm, 1));
+    const std::string_view name = check_lua_pad_name(vm, 1);
+    const int axis = vise::luau::resolve_pad_axis(name);
+    if (axis < 0)
+        script(vm).warn_unknown_input_name("axis", name);
     vise::luau::request_pad_polling();
     const double value =
         axis < 0 ? 0.0

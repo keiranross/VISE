@@ -13,6 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`vise.storage` no longer writes a file it cannot read back (`plugins/luau`):** a string holding a NUL byte (a value, or a key inside a table) was saved as `\u0000`, which the storage loader refuses, so on the next start the whole file failed to load and the script's storage stayed read-only every session after. `vise.storage.set` now refuses such strings with an error. Covered by `vise.offline.luau_ecosystem_unit` and `vise.offline.luau_ecosystem_storage`.
 - **`require()` gave a second copy of a module for a differently cased name (`plugins/luau`):** on Windows, `require("Counter")` finds `lib/counter.luau`, but the module cache was keyed by the name as written, so the file ran again and the script got a separate table with its own state. Modules are now also cached by their file (its canonical path), so every spelling returns the same module, and a circular require through another spelling is reported as circular. Covered by `vise.offline.luau_ecosystem_require_and_config`.
 
+### Changed
+- **`vise.input` says when it does not know a key, button or axis name (`plugins/luau`):** an unknown name still reads as not pressed (or `0`), but the first use of each one now logs a warning naming the script and the name, so a typo like `just_pressed("F13x")` no longer fails silently. At most 16 names per script are reported; numbers out of range stay silent. Covered by `vise.offline.luau_ecosystem_input`.
+
 ---
 
 ## [0.5.0] - 2026-12-13
