@@ -3027,15 +3027,18 @@ bool test_pause_parser_other_arrays()
     game_ui_pause_parse_array(nullptr, stray.data(), nullptr);
     CHECK(g_ps.pause_parse_calls == ++parsed);
 
-    // Seven child nodes whose own links do not point at nodes.
+    // A chain of child nodes that leaves the nodes part way: the fourth child's sibling
+    // link does not point at a node. Counting the children has to follow that link.
     alignas(8) std::array<uint8_t, 0x68> source{};
-    std::array<std::array<uint8_t, 0x68>, 7> children{};
+    std::array<std::array<uint8_t, 0x68>, 4> children{};
+    std::array<std::array<uint8_t, 0x40>, 4> leaves{};
     for (std::size_t i = 0; i < children.size(); ++i) {
+        putptr(children[i].data(), 0x48u, leaves[i].data());
         if (i + 1u < children.size())
             putptr(children[i].data(), 0x30u, children[i + 1u].data());
-        putptr(children[i].data(), 0x48u,
-               reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u)));
     }
+    putptr(children.back().data(), 0x30u,
+           reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u)));
     putptr(source.data(), 0x48u, children[0].data());
     game_ui_pause_parse_array(nullptr, source.data(), nullptr);
     CHECK(g_ps.pause_parse_calls == ++parsed);
