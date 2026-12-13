@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **vise-menu model hashes:** the menu kept its own copy of the 64-bit model-name hash that folded only A-Z, not `\` to `/` like the game, the SDK (`vise::game::model_hash64`) and Luau (`vise.mm3_64`), so a name typed with a backslash in Spawn by Name hashed to a model that does not exist. The menu now uses the SDK function. Covered by `vise.offline.menu_portable_unit`.
+
 ---
 
 ## [0.5.0] - 2026-12-13

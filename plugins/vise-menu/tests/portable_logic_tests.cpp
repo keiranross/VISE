@@ -366,6 +366,13 @@ void test_vehicle_catalog() {
     CHECK(first != nullptr && std::string_view(first->model) == kVehicleCatalog[0].model);
     CHECK(find_catalog_vehicle_by_hash(natives::model_hash64(kVehicleCatalog[0].model)) == first);
 
+    // The game's model-name table (and vise::game::model_hash64, and Luau's vise.mm3_64) folds
+    // A-Z to a-z and '\\' to '/'.
+    CHECK(natives::model_hash64("a") == 0x85555565F6597889ULL);
+    CHECK(natives::model_hash64("BANSHEE") == 0x4892BE1F9E76DE37ULL);
+    CHECK(natives::model_hash64("props\\Crate") == natives::model_hash64("props/crate"));
+    CHECK(natives::model_hash64("a_long_folder\\name_past_16") == natives::model_hash64("a_long_folder/name_past_16"));
+
     // resolve_vehicle_spawn_input (Vehicle Spawner "Spawn by Name / 0xHash")
     {
         VehicleSpawnInput in{};

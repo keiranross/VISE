@@ -1,6 +1,7 @@
 #pragma once
 
 #include <vise.hpp>
+#include <vise_game.hpp>
 
 #include <array>
 #include <cctype>
@@ -666,80 +667,9 @@ inline constexpr uint32_t COLOR_RED        = 0x333FC632u; // COLOR_RED (.rdata:0
 
 // Case-insensitive 64-bit MurmurHash3_x64_128 (seed 0, low 64 bits) used by
 // GTA VI 1.0.2.1 CModelInfo::GetBaseModelInfoFromHashKey for vehicles/peds/objects.
-[[nodiscard]] inline uint64_t model_hash64(std::string_view text) noexcept {
-    constexpr uint64_t c1 = 0x87c37b91114253d5ULL;
-    constexpr uint64_t c2 = 0x4cf5ad432745937fULL;
-
-    auto rotl64 = [](uint64_t x, int8_t r) noexcept -> uint64_t {
-        return (x << r) | (x >> (64 - r));
-    };
-    auto fmix64 = [](uint64_t k) noexcept -> uint64_t {
-        k ^= k >> 33;
-        k *= 0xff51afd7ed558ccdULL;
-        k ^= k >> 33;
-        k *= 0xc4ceb9fe1a85ec53ULL;
-        k ^= k >> 33;
-        return k;
-    };
-    auto lower_byte = [&](size_t idx) noexcept -> uint8_t {
-        unsigned char c = static_cast<unsigned char>(text[idx]);
-        if (c >= 'A' && c <= 'Z') {
-            c = static_cast<unsigned char>(c + ('a' - 'A'));
-        }
-        return static_cast<uint8_t>(c);
-    };
-
-    const size_t len = text.size();
-    const size_t nblocks = len / 16u;
-    uint64_t h1 = 0u;
-    uint64_t h2 = 0u;
-
-    for (size_t i = 0u; i < nblocks; ++i) {
-        uint64_t k1 = 0u;
-        uint64_t k2 = 0u;
-        for (size_t b = 0u; b < 8u; ++b) {
-            k1 |= static_cast<uint64_t>(lower_byte(i * 16u + b)) << (b * 8u);
-            k2 |= static_cast<uint64_t>(lower_byte(i * 16u + 8u + b)) << (b * 8u);
-        }
-        k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1;
-        h1 = rotl64(h1, 27); h1 += h2; h1 = h1 * 5u + 0x52dce729u;
-        k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2;
-        h2 = rotl64(h2, 31); h2 += h1; h2 = h2 * 5u + 0x38495ab5u;
-    }
-
-    const size_t tail = nblocks * 16u;
-    uint64_t k1 = 0u;
-    uint64_t k2 = 0u;
-    switch (len & 15u) {
-        case 15: k2 ^= static_cast<uint64_t>(lower_byte(tail + 14)) << 48; [[fallthrough]];
-        case 14: k2 ^= static_cast<uint64_t>(lower_byte(tail + 13)) << 40; [[fallthrough]];
-        case 13: k2 ^= static_cast<uint64_t>(lower_byte(tail + 12)) << 32; [[fallthrough]];
-        case 12: k2 ^= static_cast<uint64_t>(lower_byte(tail + 11)) << 24; [[fallthrough]];
-        case 11: k2 ^= static_cast<uint64_t>(lower_byte(tail + 10)) << 16; [[fallthrough]];
-        case 10: k2 ^= static_cast<uint64_t>(lower_byte(tail + 9))  << 8;  [[fallthrough]];
-        case 9:  k2 ^= static_cast<uint64_t>(lower_byte(tail + 8))  << 0;
-                 k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2;        [[fallthrough]];
-        case 8:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 7))  << 56; [[fallthrough]];
-        case 7:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 6))  << 48; [[fallthrough]];
-        case 6:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 5))  << 40; [[fallthrough]];
-        case 5:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 4))  << 32; [[fallthrough]];
-        case 4:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 3))  << 24; [[fallthrough]];
-        case 3:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 2))  << 16; [[fallthrough]];
-        case 2:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 1))  << 8;  [[fallthrough]];
-        case 1:  k1 ^= static_cast<uint64_t>(lower_byte(tail + 0))  << 0;
-                 k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1;
-                 break;
-        default: break;
-    }
-
-    h1 ^= static_cast<uint64_t>(len);
-    h2 ^= static_cast<uint64_t>(len);
-    h1 += h2;
-    h2 += h1;
-    h1 = fmix64(h1);
-    h2 = fmix64(h2);
-    h1 += h2;
-    return h1;
+// The SDK's copy, so the menu folds names like the game does (A-Z to a-z and '\\' to '/').
+[[nodiscard]] constexpr uint64_t model_hash64(std::string_view text) noexcept {
+    return vise::game::model_hash64(text);
 }
 
 // 16-byte aligned vector buffer required by native out-pointers that store via vmovaps
