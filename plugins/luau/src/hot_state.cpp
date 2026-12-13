@@ -75,16 +75,20 @@ bool HotState::add_bytes(std::size_t count, const std::string& path, std::string
 bool HotState::capture(lua_State* vm, int idx, std::string& error)
 {
     tables_.clear();
-    blobs_.clear();
+    strings_.clear();
+    buffers_.clear();
     seen_.clear();
+    seen_buffers_.clear();
     bytes_ = 0;
     values_ = 0;
     std::string path = "state";
     const bool ok = copy(vm, idx, root_, 0u, path, error);
     seen_.clear();
+    seen_buffers_.clear();
     if (!ok) {
         tables_.clear();
-        blobs_.clear();
+        strings_.clear();
+        buffers_.clear();
         root_ = Value{};
     }
     return ok;
@@ -112,16 +116,30 @@ bool HotState::copy(lua_State* vm, int idx, Value& out, std::size_t depth, std::
         out.kind = Kind::number;
         out.number = lua_tonumber(vm, idx);
         return true;
-    case LUA_TSTRING:
-    case LUA_TBUFFER: {
+    case LUA_TSTRING: {
         std::size_t len = 0;
-        const void* data = type == LUA_TSTRING ? static_cast<const void*>(lua_tolstring(vm, idx, &len))
-                                               : lua_tobuffer(vm, idx, &len);
+        const char* data = lua_tolstring(vm, idx, &len);
         if (!add_bytes(len, path, error))
             return false;
-        out.kind = type == LUA_TSTRING ? Kind::string : Kind::buffer;
-        out.index = static_cast<std::uint32_t>(blobs_.size());
-        blobs_.emplace_back(static_cast<const char*>(data), len);
+        out.kind = Kind::string;
+        out.index = static_cast<std::uint32_t>(strings_.size());
+        strings_.emplace_back(data, len);
+        return true;
+    }
+    case LUA_TBUFFER: {
+        // A buffer is an object, like a table: one used in several places is copied once,
+        // so it is still the same buffer (and still finds itself as a key) after the reload.
+        out.kind = Kind::buffer;
+        const auto [it, inserted] = seen_buffers_.try_emplace(
+            lua_topointer(vm, idx), static_cast<std::uint32_t>(buffers_.size()));
+        out.index = it->second;
+        if (!inserted)
+            return true;
+        std::size_t len = 0;
+        const void* data = lua_tobuffer(vm, idx, &len);
+        if (!add_bytes(len, path, error))
+            return false;
+        buffers_.emplace_back(static_cast<const char*>(data), len);
         return true;
     }
     case LUA_TTABLE: {
@@ -165,7 +183,7 @@ bool HotState::copy(lua_State* vm, int idx, Value& out, std::size_t depth, std::
     }
 }
 
-void HotState::push_value(lua_State* vm, const Value& value, int all) const
+void HotState::push_value(lua_State* vm, const Value& value, int all, int bufs) const
 {
     switch (value.kind) {
     case Kind::nil:
@@ -178,17 +196,13 @@ void HotState::push_value(lua_State* vm, const Value& value, int all) const
         lua_pushnumber(vm, value.number);
         return;
     case Kind::string: {
-        const auto& blob = blobs_[value.index];
-        lua_pushlstring(vm, blob.data(), blob.size());
+        const auto& text = strings_[value.index];
+        lua_pushlstring(vm, text.data(), text.size());
         return;
     }
-    case Kind::buffer: {
-        const auto& blob = blobs_[value.index];
-        void* data = lua_newbuffer(vm, blob.size());
-        if (!blob.empty())
-            std::memcpy(data, blob.data(), blob.size());
+    case Kind::buffer:
+        lua_rawgeti(vm, bufs, static_cast<int>(value.index) + 1);
         return;
-    }
     case Kind::table:
         lua_rawgeti(vm, all, static_cast<int>(value.index) + 1);
         return;
@@ -197,7 +211,16 @@ void HotState::push_value(lua_State* vm, const Value& value, int all) const
 
 void HotState::push(lua_State* vm) const
 {
-    luaL_checkstack(vm, 4, "hot state");
+    luaL_checkstack(vm, 5, "hot state");
+    // Every buffer and table is made first, so each place that uses one gets the same one.
+    lua_createtable(vm, static_cast<int>(buffers_.size()), 0);
+    const int bufs = lua_gettop(vm);
+    for (std::size_t i = 0; i < buffers_.size(); ++i) {
+        void* data = lua_newbuffer(vm, buffers_[i].size());
+        if (!buffers_[i].empty())
+            std::memcpy(data, buffers_[i].data(), buffers_[i].size());
+        lua_rawseti(vm, bufs, static_cast<int>(i) + 1);
+    }
     lua_createtable(vm, static_cast<int>(tables_.size()), 0);
     const int all = lua_gettop(vm);
     for (std::size_t i = 0; i < tables_.size(); ++i) {
@@ -207,14 +230,15 @@ void HotState::push(lua_State* vm) const
     for (std::size_t i = 0; i < tables_.size(); ++i) {
         lua_rawgeti(vm, all, static_cast<int>(i) + 1);
         for (const auto& [key, value] : tables_[i].entries) {
-            push_value(vm, key, all);
-            push_value(vm, value, all);
+            push_value(vm, key, all, bufs);
+            push_value(vm, value, all, bufs);
             lua_rawset(vm, -3);
         }
         lua_pop(vm, 1);
     }
-    push_value(vm, root_, all);
+    push_value(vm, root_, all, bufs);
     lua_remove(vm, all);
+    lua_remove(vm, bufs);
 }
 
 } // namespace vise::luau

@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
-- **Keep a script's state across a hot reload (`vise.hot.keep` / `vise.hot.take`, `plugins/luau/src/hot_state.cpp`):** the running version's keep function is called when an edit is saved, before the new version's top level runs; its result is copied between the two VMs (nil, booleans, numbers, strings, buffers and tables, with shared tables and cycles kept, up to 4 MiB) and `take()` returns it once during init. Failures are logged with the path of the value that could not be kept. Covered by `vise.offline.luau_ecosystem_hot_reload`; documented in `docs/luau-cookbook.md`.
+- **Keep a script's state across a hot reload (`vise.hot.keep` / `vise.hot.take`, `plugins/luau/src/hot_state.cpp`):** the running version's keep function is called when an edit is saved, before the new version's top level runs; its result is copied between the two VMs (nil, booleans, numbers, strings, buffers and tables, with shared tables, shared buffers and cycles kept, up to 4 MiB) and `take()` returns it once during init. Failures are logged with the path of the value that could not be kept. Covered by `vise.offline.luau_ecosystem_hot_reload`; documented in `docs/luau-cookbook.md`.
 
 ---
 

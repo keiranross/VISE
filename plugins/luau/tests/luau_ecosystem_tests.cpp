@@ -11396,11 +11396,14 @@ bool hot_reload_tests()
                 nested = { deeper = { deepest = { value = 7 } } },
                 a = shared, b = shared,
                 buf = buffer.fromstring("ab\0c"),
+                twin = buffer.fromstring("ab\0c"),
                 [true] = "yes", [10] = "ten", [0.5] = "half",
                 ["two words"] = 2,
             }
             state.self = state
             state[shared] = "table key"
+            state.buf_again = state.buf
+            state.by_buf = { [state.buf] = 7 }
             vise.hot.keep(function() return state end)
             vise.on_tick(function() state.list[1] = 100 end)
         )") == VISE_OK);
@@ -11417,6 +11420,10 @@ bool hot_reload_tests()
             assert(rawequal(s.self, s))
             assert(s[s.a] == "table key")
             assert(buffer.tostring(s.buf) == "ab\0c")
+            -- One buffer used twice stays one buffer (so it still finds itself as a key);
+            -- two buffers with the same bytes stay two.
+            assert(rawequal(s.buf_again, s.buf) and s.by_buf[s.buf] == 7)
+            assert(not rawequal(s.twin, s.buf) and buffer.tostring(s.twin) == "ab\0c")
             assert(s[true] == "yes" and s[10] == "ten" and s[0.5] == "half")
             assert(s["two words"] == 2)
             assert(getmetatable(s) == nil)
@@ -11498,16 +11505,46 @@ bool hot_reload_tests()
         CHECK(host.core.dispatch(0.016) == VISE_OK);
         CHECK(host.logs.last_info() == "big_refused");
         CHECK(has_error(host.logs, "kept state is over 4 MiB (at state.big)"));
+        host.plugin.stop();
+    }
+
+    // Part 5b: a native that a tick handler calls fine is still refused to the keep function
+    // (the native is really there, so only the keep rule can refuse it).
+    {
+        int calls = 0;
+        const auto ping = [](void* user, vise::core::NativeCallContext& ctx) noexcept {
+            ++*static_cast<int*>(user);
+            ctx.return_count = 1u;
+            ctx.returns[0] = 99u;
+            return VISE_OK;
+        };
+        vise::core::NativeRegistry registry;
+        CHECK(registry.register_native(0x1122334455667788ULL, ping, &calls, "TEST::PING_NATIVE") ==
+              VISE_OK);
+        Host host;
+        host.core.set_native_registry(&registry);
+        CHECK(host.start());
         CHECK(host.queue(R"(
+            local done = false
+            vise.on_tick(function()
+                if done then return end
+                done = true
+                assert(vise.native.call("TEST::PING_NATIVE", "->i32") == 99)
+                vise.log("tick_native_ok")
+            end)
             vise.hot.keep(function()
-                local ok = pcall(vise.native.call, "PLAYER::PLAYER_PED_ID", "->i32")
+                local ok = pcall(vise.native.call, "TEST::PING_NATIVE", "->i32")
                 return ok
             end)
         )") == VISE_OK);
+        CHECK(host.core.dispatch(0.0) == VISE_OK);
         CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.last_info() == "tick_native_ok");
+        CHECK(calls == 1);
         CHECK(host.queue("assert(vise.hot.take() == false)\nvise.log(\"no_natives\")\n") == VISE_OK);
         CHECK(host.core.dispatch(0.016) == VISE_OK);
         CHECK(host.logs.last_info() == "no_natives");
+        CHECK(calls == 1);
         host.plugin.stop();
     }
 

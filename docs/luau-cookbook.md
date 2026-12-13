@@ -564,7 +564,7 @@ end)
 
 On the first load `take()` returns `nil` and the script starts fresh. When an edit is saved, VISE calls the running version's `keep` function **before** the new version's top level runs, copies what it returns, and the new version's `take()` gets that copy.
 
-- What is copied: `nil`, booleans, numbers, strings (any bytes, so entity handles too), buffers, and tables of them with any of those as keys. Tables shared between fields stay shared and cycles stay cycles. Metatables are not copied. Functions, threads and userdata are refused.
+- What is copied: `nil`, booleans, numbers, strings (any bytes, so entity handles too), buffers, and tables of them with any of those as keys. Tables and buffers shared between fields stay shared (a buffer used as a key still finds itself) and cycles stay cycles. Metatables are not copied. Functions, threads and userdata are refused.
 - The whole copy is at most 4 MiB, 262,144 values and 64 tables deep. Anything else is logged as `Luau hot state not kept` with the reason and where it was (`cannot keep a function (at state.ui.on_click)`), and the new version starts with `nil`.
 - `keep` runs once for every edit, including edits that then fail to load, so keep it free of side effects. Natives are unavailable inside it.
 - `take()` works only during top-level init and returns the state once. `vise.hot.keep(nil)` stops handing state over.

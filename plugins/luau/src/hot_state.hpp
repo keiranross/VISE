@@ -18,7 +18,7 @@ inline constexpr std::size_t max_hot_state_depth = 64u;
 
 // A copy of a Luau value built from nil, booleans, numbers, strings, buffers and tables,
 // that can be rebuilt in another VM. Tables keep any key type those values allow, shared
-// tables stay shared and cycles stay cycles; metatables are not copied.
+// tables and buffers stay shared and cycles stay cycles; metatables are not copied.
 class HotState {
 public:
     // Copies the value at `idx` of `vm`. Returns false with `error` naming the first value that
@@ -38,7 +38,7 @@ private:
         Kind kind = Kind::nil;
         bool boolean = false;
         double number = 0.0;
-        std::uint32_t index = 0; // into blobs_ (string, buffer) or tables_ (table)
+        std::uint32_t index = 0; // into strings_, buffers_ or tables_
     };
 
     struct Table {
@@ -48,11 +48,13 @@ private:
     bool copy(lua_State* vm, int idx, Value& out, std::size_t depth, std::string& path,
               std::string& error);
     bool add_bytes(std::size_t count, const std::string& path, std::string& error);
-    void push_value(lua_State* vm, const Value& value, int all) const;
+    void push_value(lua_State* vm, const Value& value, int all, int bufs) const;
 
     std::vector<Table> tables_;
-    std::vector<std::string> blobs_;
-    std::unordered_map<const void*, std::uint32_t> seen_;
+    std::vector<std::string> strings_;
+    std::vector<std::string> buffers_;
+    std::unordered_map<const void*, std::uint32_t> seen_;         // tables
+    std::unordered_map<const void*, std::uint32_t> seen_buffers_; // buffers
     Value root_;
     std::size_t bytes_ = 0;
     std::size_t values_ = 0;

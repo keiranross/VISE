@@ -7552,7 +7552,7 @@ type ViseHotApi = {
     -- Registers the function that returns this script's state when a saved edit replaces it
     -- (nil clears it). It runs once per edit, without natives; keep it free of side effects.
     -- What it returns is copied: nil, booleans, numbers, strings, buffers and tables of them,
-    -- shared tables and cycles included, metatables dropped, up to 4 MiB.
+    -- shared tables, shared buffers and cycles included, metatables dropped, up to 4 MiB.
     keep: (provider: (() -> any)?) -> (),
     -- At top level, after a reload: the copy of what the previous version's keep function
     -- returned. Nil on a fresh load, after the first take(), and outside top-level init.
