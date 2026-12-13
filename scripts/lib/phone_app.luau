@@ -306,6 +306,16 @@ local DEFAULT_THEME = {
     border = { 0.24, 0.27, 0.36, 0.90 },
 }
 
+-- The 1-based index a choice row shows: its value, or the first choice when the value is not
+-- a finite number (NaN or infinite values would index nothing and stop the drawing).
+local function choice_index(row: AppRow): number
+    local value = row.value
+    if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
+        return 1
+    end
+    return math.clamp(math.floor(value), 1, #(row.choices :: { string }))
+end
+
 local function row_is_selectable(row: AppRow): boolean
     return row.kind ~= "header" and row.kind ~= "info"
 end
@@ -384,8 +394,7 @@ function AppMt:adjust_selected(delta: number)
             row.on_change(row.value, row)
         end
     elseif row.kind == "choice" and row.choices ~= nil and #row.choices > 0 then
-        local current = if type(row.value) == "number" and row.value == row.value then math.floor(row.value) else 1
-        local next_idx = ((current - 1 + step) % #row.choices) + 1
+        local next_idx = ((choice_index(row) - 1 + step) % #row.choices) + 1
         row.value = next_idx
         if row.on_change ~= nil then
             row.on_change(next_idx, row)
@@ -552,8 +561,7 @@ function AppMt:draw(custom_body: ((x: number, y: number, w: number, h: number) -
                 if row.kind == "toggle" then
                     right_text = if row.value == true then "ON" else "OFF"
                 elseif row.kind == "choice" and row.choices ~= nil and #row.choices > 0 then
-                    local idx = if type(row.value) == "number" then math.clamp(math.floor(row.value), 1, #row.choices) else 1
-                    right_text = "< " .. row.choices[idx] .. " >"
+                    right_text = "< " .. row.choices[choice_index(row)] .. " >"
                 end
 
                 if right_text ~= nil and right_text ~= "" then

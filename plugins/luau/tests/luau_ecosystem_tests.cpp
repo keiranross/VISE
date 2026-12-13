@@ -10712,6 +10712,26 @@ bool phone_canvas_tests()
                 choice_app:adjust_selected(1)
                 assert(choice_app.rows[1].value == 2)
 
+                -- A choice value that is NaN or infinite counts as the first choice: it draws
+                -- as that choice, and pressing it moves on from there instead of storing NaN.
+                local odd_app = PhoneApp.create_app({
+                    id = "odd",
+                    title = "Odd values",
+                    rows = {
+                        { kind = "choice", label = "Nan", choices = { "A", "B" }, value = nan },
+                        { kind = "choice", label = "Huge", choices = { "A", "B" }, value = math.huge },
+                    },
+                })
+                odd_app.visible = true
+                odd_app:move_selection(1)
+                odd_app:adjust_selected(1)
+                assert(odd_app.rows[2].value == 2, "pressed huge value: " .. tostring(odd_app.rows[2].value))
+                odd_app.rows[2].value = -math.huge
+                vise.ui.on_hud(function()
+                    odd_app:draw()
+                    vise.log("odd_app_drawn")
+                end)
+
                 assert(c:destroy() == true)
                 vise.log("phone_app_hardening_ok")
             )lua"));
@@ -10725,6 +10745,12 @@ bool phone_canvas_tests()
             CHECK(host.logs.reload_failures == 0u && host.logs.tick_failures == 0u);
             CHECK(host.logs.last_info() == "phone_app_hardening_ok");
             CHECK(ui.canvases.empty());
+            // Drawing the rows with odd values neither raises nor leaves a clip rect pushed.
+            ui.clip_depth = 0;
+            CHECK(host.dispatch_ui(0) == VISE_OK);
+            CHECK(host.logs.ui_failures == 0u);
+            CHECK(host.logs.last_info() == "odd_app_drawn");
+            CHECK(ui.clip_depth == 0);
             host.plugin.stop();
         }
     }
