@@ -55,10 +55,10 @@ VISE's first-party Luau `0.748` runtime (`vise-luau.asi` with a **`KERNEL32.dll`
 
 ### Static Luau Script Validator & Offline Catalog Lookup (`validate-luau-scripts.py` / `vise-manage`)
 
-Before dropping a script into GTA VI, validate it statically against `profiles/natives.1.0.2.1.json` and `docs/ragetools-pr-patches.json` (backed by **31** unit tests in `scripts/test-validate-luau.py`), or query natives/assets offline via `vise-manage lookup`:
+Before dropping a script into GTA VI, validate it statically against `profiles/natives.1.0.2.1.json` and `docs/ragetools-pr-patches.json` (backed by the unit tests in `scripts/test-validate-luau.py`), or query natives/assets offline via `vise-manage lookup`:
 
 ```bash
-# Validate all 18 bundled scripts (runs in CI) — or via `vise-manage validate --strict --check`
+# Validate every bundled script (runs in CI) — or via `vise-manage validate --strict --check`
 python scripts/validate-luau-scripts.py --strict --check
 
 # Validate a single custom script or directory
@@ -186,7 +186,7 @@ end)
 
 ### Sandbox Limits
 
-The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `coroutine`, `utf8`, `require`, `loadfile`, `dofile` are unavailable). `print` raises `print is not available in VISE Luau; use vise.log(message)`, and [`sdk/vscode/settings.recommended.json`](../sdk/vscode/settings.recommended.json) hides these globals from luau-lsp. Safe pure libraries (`math`, `string`, `table`, `bit32`, `buffer`) alongside the read-only `vise` table, `WAIT`, and `pcall` are exposed.
+The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `coroutine`, `utf8`, `loadfile`, `dofile` are unavailable; `require` is VISE's own and loads modules from `scripts/lib/`). `print` raises `print is not available in VISE Luau; use vise.log(message)`, and [`sdk/vscode/settings.recommended.json`](../sdk/vscode/settings.recommended.json) hides these globals from luau-lsp. Safe pure libraries (`math`, `string`, `table`, `bit32`, `buffer`) alongside the read-only `vise` table, `WAIT`, and `pcall` are exposed.
 
 | Resource | Limit |
 | :--- | :--- |
