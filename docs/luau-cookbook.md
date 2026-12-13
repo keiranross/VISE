@@ -574,7 +574,7 @@ end)
 | `Debug.sphere(center, radius, opts?)` | Three wire circles. |
 | `Debug.point(at, opts?)` | A three-axis cross, `opts.size` metres across (0.5). |
 | `Debug.text(at, text, opts?)` | Words centred on a place, on a dark box. Over a handle it sits `opts.lift` metres up (1). |
-| `Debug.watch(name, value)` / `Debug.unwatch(name)` | A panel row. Numbers, text, `true`/`false` and `{ x, y, z }` are shown as values; a row not updated for two seconds turns grey. |
+| `Debug.watch(name, value)` / `Debug.unwatch(name)` | A panel row. Numbers, text, `true`/`false` and `{ x, y, z }` are shown as values; a row not updated for two seconds turns grey. The panel holds 32 rows: a new name when it is full replaces the row updated longest ago, so watching one name per entity cannot grow it without end. Names and values past 48 characters are cut. |
 | `Debug.clear()` / `Debug.set_enabled(on)` / `Debug.enabled()` | Remove everything, or hide everything (for a hotkey) and drop what is queued meanwhile. |
 
 A position is `{ x, y, z }`, `{ x = .., y = .., z = .. }`, or an entity handle. Options are `color` (`{ r, g, b, a }` from 0 to 1, or `"red"`, `"green"`, `"blue"`, `"yellow"`, `"white"`, `"cyan"`, `"magenta"`, `"orange"`), `seconds` (0, the default, is this frame only) and `thickness` in pixels (2).

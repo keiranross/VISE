@@ -52,6 +52,7 @@ local MAX_PIECES = 16
 local PIECE_METRES = 2.0
 local CIRCLE_SEGMENTS = 24
 local MAX_WATCH_CHARS = 48
+local MAX_WATCHES = 32 -- panel rows; a new name past this replaces the stalest row
 local PANEL_X, PANEL_Y = 24, 24
 local ROW_HEIGHT = 18
 local STALE_SECONDS = 2.0
@@ -273,22 +274,37 @@ local function format_value(value: any): string
     return tostring(value)
 end
 
--- Shows `value` in the panel under `name` until unwatch(name) or clear(). Rows not updated
--- for two seconds turn grey.
-function Debug.watch(name: string, value: any)
-    local key = tostring(name)
-    local text = format_value(value)
+local function cut(text: string): string
     if #text > MAX_WATCH_CHARS then
-        text = string.sub(text, 1, MAX_WATCH_CHARS - 3) .. "..."
+        return string.sub(text, 1, MAX_WATCH_CHARS - 3) .. "..."
     end
+    return text
+end
+
+-- Shows `value` in the panel under `name` until unwatch(name) or clear(). Rows not updated
+-- for two seconds turn grey. The panel holds MAX_WATCHES rows: a new name when it is full
+-- replaces the row updated longest ago, so a name per entity cannot grow it without end.
+function Debug.watch(name: string, value: any)
+    local key = cut(tostring(name))
+    local text = cut(format_value(value))
     if watches[key] == nil then
+        if #watch_order >= MAX_WATCHES then
+            local stalest = 1
+            for i = 2, #watch_order do
+                if watches[watch_order[i]].at < watches[watch_order[stalest]].at then
+                    stalest = i
+                end
+            end
+            watches[watch_order[stalest]] = nil
+            table.remove(watch_order, stalest)
+        end
         table.insert(watch_order, key)
     end
     watches[key] = { text = text, at = clock }
 end
 
 function Debug.unwatch(name: string)
-    local key = tostring(name)
+    local key = cut(tostring(name))
     if watches[key] ~= nil then
         watches[key] = nil
         local i = table.find(watch_order, key)

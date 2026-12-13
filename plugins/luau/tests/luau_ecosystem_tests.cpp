@@ -11496,6 +11496,16 @@ bool debug_draw_tests()
                 Debug.line({ -5, 10, 0 }, { 5, 10, 0 }, { thickness = 0 / 0, color = { 0 / 0, 1, 1e39 } })
                 Debug.text({ 0, 10, 0 }, "nan colour", { color = { 1, 0 / 0, 1 } })
                 Debug.line({ -5, 10, 0 }, { 5, 10, 0 }, { color = { 2, -1, 0.5, 9 } })
+            elseif n == 22 then
+                Debug.watch("keep", "x")
+            elseif n == 23 then
+                -- A new name per entity: the panel keeps 32 rows, the stalest giving way.
+                for i = 1, 200 do
+                    Debug.watch("e" .. i, i)
+                end
+            elseif n == 25 then
+                Debug.clear()
+                Debug.watch(string.rep("k", 300), 1)
             end
         end)
     )lua";
@@ -11631,7 +11641,23 @@ bool debug_draw_tests()
         CHECK(close_to(ui.lines.front().thickness, 2.0f) && close_to(ui.lines.front().r, 0.3f));
         CHECK(close_to(ui.lines.back().r, 1.0f) && close_to(ui.lines.back().g, 0.0f) && close_to(ui.lines.back().a, 1.0f));
         CHECK(ui.find("nan colour") != nullptr);
+
+        // The values panel holds 32 rows: a new name when it is full replaces the row updated
+        // longest ago (the oldest of those on a tie), so a name per entity cannot grow it forever.
+        const auto has_text = [&](std::string_view s) {
+            return std::any_of(ui.texts.begin(), ui.texts.end(), [&](const auto& t) { return t.s == s; });
+        };
         CHECK(frame(22));
+        CHECK(has_text("keep"));
+        CHECK(frame(23));
+        const auto entity_rows = std::count_if(ui.texts.begin(), ui.texts.end(), [](const auto& t) {
+            return t.s.size() > 1 && t.s[0] == 'e' && t.s.find_first_not_of("0123456789", 1) == std::string::npos;
+        });
+        CHECK(entity_rows == 32);
+        CHECK(has_text("e200") && has_text("e169") && !has_text("e168") && !has_text("keep"));
+        // A long name is cut like a long value.
+        CHECK(frame(25));
+        CHECK(has_text(std::string(45, 'k') + "..."));
 
         CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0 && host.logs.ui_failures == 0);
         host.plugin.stop();
