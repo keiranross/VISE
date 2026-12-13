@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **`vise-manage install` refuses bundle entries Windows cannot store:** a name ending in a dot or space (`vise_core.dll.`, which Windows writes over `vise_core.dll`) or a device name (`CON`, `nul.txt`, `COM1.log`) in a ZIP, tar or bundle folder is now an error, like path traversal.
+
 ---
 
 ## [0.5.0] - 2026-12-13

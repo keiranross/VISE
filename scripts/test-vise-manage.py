@@ -591,6 +591,48 @@ class ViseManageTests(unittest.TestCase):
             self.assertNotEqual(res_tar.returncode, 0)
             self.assertIn("traversal", res_tar.stderr.lower())
 
+    def test_install_rejects_names_windows_cannot_store(self) -> None:
+        # Windows drops a trailing dot or space and opens a device for CON, NUL, AUX.txt, ...,
+        # so such an entry would write over another file or go nowhere.
+        cases = [
+            "vise_core.dll.",
+            "vise_core.dll ",
+            "plugins/readme.txt.",
+            "CON",
+            "nul.txt",
+            "plugins/Aux.dll",
+            "com1",
+            "lpt9.log",
+            "scripts/con .luau",
+        ]
+        for bad in cases:
+            with self.subTest(name=bad), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bundle = root / "odd.zip"
+                with zipfile.ZipFile(bundle, "w") as zf:
+                    zf.writestr("vise_core.dll", build_minimal_pe64(["vise_core_bootstrap"]))
+                    zf.writestr(bad, b"evil")
+                target = root / "runner"
+                target.mkdir()
+                res = run_cli("install", "--target", str(target), "--bundle", str(bundle))
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("windows cannot store", res.stderr.lower())
+                self.assertFalse((target / "vise_core.dll").exists())
+
+        # Names that only look close stay allowed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "fine.zip"
+            with zipfile.ZipFile(bundle, "w") as zf:
+                zf.writestr("vise_core.dll", build_minimal_pe64(["vise_core_bootstrap"]))
+                zf.writestr("scripts/console.luau", b"-- ok")
+                zf.writestr("scripts/lib/null_helpers.luau", b"-- ok")
+                zf.writestr("docs/com10.txt", b"ok")
+            target = root / "runner"
+            target.mkdir()
+            res = run_cli("install", "--target", str(target), "--bundle", str(bundle))
+            self.assertNotIn("windows cannot store", (res.stdout + res.stderr).lower())
+
     def test_doctor_healthy_windows_and_linux_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
