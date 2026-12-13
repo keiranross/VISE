@@ -15,7 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   number of seconds) and a panel of live values (`Debug.watch(name, value)`), drawn on the VISE overlay.
   Lines are split into pieces so a line that leaves the screen is drawn up to the edge, and the panel
   says when more was queued than fits in a tick (one-frame shapes over the budget are left out rather than
-  drawn late, and at most 2048 shapes are kept). New `vise.offline.luau_ecosystem_debug_draw` scenario
+  drawn late, and at most 2048 shapes are kept). Positions that are NaN or infinite raise an error at the
+  call, and other numbers that are not finite fall back to their defaults, so one bad value cannot stop the
+  overlay drawing. New `vise.offline.luau_ecosystem_debug_draw` scenario
   and a cookbook section.
 
 ---

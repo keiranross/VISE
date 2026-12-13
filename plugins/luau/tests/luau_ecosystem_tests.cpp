@@ -11448,6 +11448,11 @@ bool debug_draw_tests()
         assert(not ok and string.find(tostring(err), "debug_draw: a position", 1, true), tostring(err))
         ok, err = pcall(Debug.sphere, { 1, 2 }, 1)
         assert(not ok and string.find(tostring(err), "needs x, y and z", 1, true), tostring(err))
+        -- NaN or infinite positions are refused at the call, not passed on to the HUD.
+        for _, bad in { { 0 / 0, 0, 0 }, { x = 1, y = math.huge, z = 0 } } do
+            ok, err = pcall(Debug.text, bad, "x")
+            assert(not ok and string.find(tostring(err), "finite", 1, true), tostring(err))
+        end
 
         vise.on_tick(function()
             n += 1
@@ -11485,6 +11490,12 @@ bool debug_draw_tests()
             elseif n == 18 then
                 Debug.point({ 0, 10, 0 })
                 Debug.clear()
+            elseif n == 20 then
+                -- Options that are not finite fall back to the defaults instead of reaching the
+                -- HUD, where one bad value would stop all drawing.
+                Debug.line({ -5, 10, 0 }, { 5, 10, 0 }, { thickness = 0 / 0, color = { 0 / 0, 1, 1e39 } })
+                Debug.text({ 0, 10, 0 }, "nan colour", { color = { 1, 0 / 0, 1 } })
+                Debug.line({ -5, 10, 0 }, { 5, 10, 0 }, { color = { 2, -1, 0.5, 9 } })
             end
         end)
     )lua";
@@ -11612,6 +11623,15 @@ bool debug_draw_tests()
         // clear() removes queued shapes and the panel rows.
         CHECK(frame(19));
         CHECK(ui.lines.empty() && ui.texts.empty());
+
+        // Bad thickness and colours: drawn with the defaults, and the HUD keeps drawing.
+        CHECK(frame(21));
+        CHECK(host.logs.ui_failures == 0);
+        CHECK(ui.lines.size() == 10u);
+        CHECK(close_to(ui.lines.front().thickness, 2.0f) && close_to(ui.lines.front().r, 0.3f));
+        CHECK(close_to(ui.lines.back().r, 1.0f) && close_to(ui.lines.back().g, 0.0f) && close_to(ui.lines.back().a, 1.0f));
+        CHECK(ui.find("nan colour") != nullptr);
+        CHECK(frame(22));
 
         CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0 && host.logs.ui_failures == 0);
         host.plugin.stop();

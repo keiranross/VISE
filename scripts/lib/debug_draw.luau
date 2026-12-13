@@ -79,13 +79,27 @@ local skipped = 0 -- shapes left out last tick: one-frame shapes over MAX_POINTS
 local refused = 0 -- adds past MAX_QUEUED since the last tick
 local bx, by = buffer.create(8), buffer.create(8)
 
+-- A number that is not NaN or infinite, else nil. The HUD refuses such numbers with an error,
+-- and VISE then stops calling the HUD function, so they must never get that far.
+-- (x - x is 0 for every finite number, NaN for NaN and the infinities.)
+local function finite(v: any): number?
+    if v == nil then
+        return nil
+    end
+    local n = tonumber(v)
+    if n ~= nil and n - n == 0 then
+        return n
+    end
+    return nil
+end
+
 local function color_of(c: any): Color
     if type(c) == "string" then
         return NAMED[string.lower(c)] or DEFAULT_COLOR
     elseif type(c) == "table" then
-        local r, g, b = tonumber(c[1]), tonumber(c[2]), tonumber(c[3])
+        local r, g, b = finite(c[1]), finite(c[2]), finite(c[3])
         if r and g and b then
-            return { r, g, b, tonumber(c[4]) or 1 }
+            return { math.clamp(r, 0, 1), math.clamp(g, 0, 1), math.clamp(b, 0, 1), math.clamp(finite(c[4]) or 1, 0, 1) }
         end
     end
     return DEFAULT_COLOR
@@ -105,6 +119,9 @@ local function where(p: any): (any, number, number, number)
     if not (x and y and z) then
         error("debug_draw: a position needs x, y and z numbers", 3)
     end
+    if x - x ~= 0 or y - y ~= 0 or z - z ~= 0 then
+        error("debug_draw: a position needs finite x, y and z (not NaN or infinite)", 3)
+    end
     return nil, x, y, z
 end
 
@@ -114,7 +131,7 @@ local function add(kind: string, anchor: any, points: { number }, opts: Options?
         return
     end
     local o: any = opts or {}
-    local seconds = tonumber(o.seconds) or 0
+    local seconds = finite(o.seconds) or 0
     table.insert(queue, {
         kind = kind,
         anchor = anchor,
@@ -122,7 +139,7 @@ local function add(kind: string, anchor: any, points: { number }, opts: Options?
         points = points,
         text = text,
         color = color_of(o.color),
-        thickness = math.clamp(tonumber(o.thickness) or 2, 0.5, 16),
+        thickness = math.clamp(finite(o.thickness) or 2, 0.5, 16),
         expires = if seconds > 0 then clock + seconds else nil,
     })
 end
@@ -163,12 +180,12 @@ function Debug.box(center: any, size: number | { number }, opts: (Options & { he
     local anchor, cx, cy, cz = where(center)
     local sx, sy, sz
     if type(size) == "table" then
-        sx, sy, sz = tonumber(size[1]) or 1, tonumber(size[2]) or 1, tonumber(size[3]) or 1
+        sx, sy, sz = finite(size[1]) or 1, finite(size[2]) or 1, finite(size[3]) or 1
     else
-        local s = tonumber(size) or 1
+        local s = finite(size) or 1
         sx, sy, sz = s, s, s
     end
-    local heading = math.rad(tonumber(opts and (opts :: any).heading) or 0)
+    local heading = math.rad(finite(opts and (opts :: any).heading) or 0)
     local c, s = math.cos(heading), math.sin(heading)
     local corners = {}
     for i = 0, 7 do
@@ -178,7 +195,7 @@ function Debug.box(center: any, size: number | { number }, opts: (Options & { he
         corners[i] = { cx + lx * c - ly * s, cy + lx * s + ly * c, cz + lz }
     end
     local edges = { 0, 1, 1, 3, 3, 2, 2, 0, 4, 5, 5, 7, 7, 6, 6, 4, 0, 4, 1, 5, 2, 6, 3, 7 }
-    local points = {}
+    local points = table.create(12 * 6) -- 12 edges, usually one piece each
     for i = 1, #edges, 2 do
         local a, b = corners[edges[i]], corners[edges[i + 1]]
         push_line(points, a[1], a[2], a[3], b[1], b[2], b[3], 4)
@@ -189,8 +206,8 @@ end
 -- A wire sphere: three circles of `radius` metres around `center`.
 function Debug.sphere(center: any, radius: number, opts: Options?)
     local anchor, cx, cy, cz = where(center)
-    local r = tonumber(radius) or 1
-    local points = {}
+    local r = finite(radius) or 1
+    local points = table.create(3 * CIRCLE_SEGMENTS * 6)
     for plane = 1, 3 do
         for i = 0, CIRCLE_SEGMENTS - 1 do
             local a0 = (i / CIRCLE_SEGMENTS) * math.pi * 2
@@ -211,8 +228,8 @@ end
 -- A small three-axis cross, `size` metres across (default 0.5).
 function Debug.point(at: any, opts: (Options & { size: number? })?)
     local anchor, x, y, z = where(at)
-    local h = (tonumber(opts and (opts :: any).size) or 0.5) / 2
-    local points = {}
+    local h = (finite(opts and (opts :: any).size) or 0.5) / 2
+    local points = table.create(3 * 6)
     push_line(points, x - h, y, z, x + h, y, z, 1)
     push_line(points, x, y - h, z, x, y + h, z, 1)
     push_line(points, x, y, z - h, x, y, z + h, 1)
@@ -223,7 +240,7 @@ end
 function Debug.text(at: any, text: any, opts: (Options & { lift: number? })?)
     local anchor, x, y, z = where(at)
     if anchor ~= nil then
-        z = tonumber(opts and (opts :: any).lift) or 1
+        z = finite(opts and (opts :: any).lift) or 1
     end
     add("text", anchor, { x, y, z }, opts, tostring(text))
 end
@@ -319,7 +336,11 @@ local function project(x: number, y: number, z: number): (number?, number?)
     if not ok or on ~= true then
         return nil, nil
     end
-    return buffer.readf32(bx, 0), buffer.readf32(by, 0)
+    local sx, sy = buffer.readf32(bx, 0), buffer.readf32(by, 0)
+    if not (finite(sx) and finite(sy)) then
+        return nil, nil
+    end
+    return sx, sy
 end
 
 -- Queues one projected line for the HUD (skipped when either end is off screen).

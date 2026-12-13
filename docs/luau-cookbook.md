@@ -585,6 +585,7 @@ How it works and what to know:
 - A shape with `seconds = 0` is drawn once. Code that runs with `vise.wait()` between frames should pass `seconds` or call it every tick.
 - It projects at most 4096 points a tick. A one-frame shape over that is left out (its frame is over, so drawing it later would show an old place); a shape with `seconds` waits for the next tick. It keeps at most 2048 shapes at once. The panel shows how many shapes are waiting and how many were not drawn.
 - It needs the VISE overlay. Without the game (offline tests) nothing is drawn in the world, while the values panel still works.
+- A position that is NaN or infinite raises an error at the call. Other numbers (`thickness`, colour parts, `seconds`, sizes) that are not finite fall back to their defaults, and colour parts are clamped to `0..1`: a bad value never reaches the overlay, where one error would stop the library drawing until the script reloads.
 - Everything is the script's own: it disappears when the script unloads or reloads.
 
 ---
