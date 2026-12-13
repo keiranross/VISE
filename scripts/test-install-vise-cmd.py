@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -577,17 +578,20 @@ class InstallViseCmdTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        # Pick the detected folder by pasting its path, not by its number: on a machine with a
+        # real runner (running, or in %APPDATA% or a drive root) number 1 is that real folder.
         result = subprocess.run(
             ["cmd.exe", "/c", str(self.bundle / INSTALLER.name)],
             env=dict(os.environ, LOCALAPPDATA=str(local_app)),
-            input="1\n1\n\n\n0\n",
+            input=f"1\n{vodka_dir}\n\n\n0\n",
             text=True,
             capture_output=True,
             timeout=120,
         )
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        self.assertIn(str(vodka_dir), output)
+        # Listed among the detected folders, so found through the launcher's config.
+        self.assertRegex(output, r"\[\d+\] " + re.escape(str(vodka_dir)) + r"  \[")
         self.assertTrue((vodka_dir / "xinput1_4.dll").is_file())
 
 
