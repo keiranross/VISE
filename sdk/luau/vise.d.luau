@@ -7569,7 +7569,8 @@ type ViseTimeApi = {
     date: ((format: "*t" | "!*t", time: number?) -> ViseDateFields) & ((format: string?, time: number?) -> string),
     -- Returns CPU seconds used by the game process (for measuring work, not wall-clock time).
     clock: () -> number,
-    -- Returns `a - b` in seconds.
+    -- Returns `a - b` in seconds. Times must be finite and within 10^15 seconds of 1970, date
+    -- fields within 10^9; anything else raises an error.
     diff: (a: number, b: number) -> number,
 }
 

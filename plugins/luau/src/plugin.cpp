@@ -676,13 +676,39 @@ int call_time_library(lua_State* vm, const char* name)
     return lua_gettop(vm);
 }
 
+// Luau's os library casts these numbers to int or time_t without checking them, which is
+// undefined behaviour for NaN, infinities and values out of range: refuse those first.
+constexpr double max_time_seconds = 1e15;    // ~31 million years either side of 1970
+constexpr double max_date_field = 1e9;       // year, month, ... as Luau's int fields allow
+
+void check_time_arg(lua_State* vm, int idx)
+{
+    if (lua_isnoneornil(vm, idx))
+        return;
+    const double value = luaL_checknumber(vm, idx);
+    if (!std::isfinite(value) || std::fabs(value) > max_time_seconds)
+        luaL_argerror(vm, idx, "time out of range");
+}
+
 int time_now(lua_State* vm)
 {
+    if (lua_istable(vm, 1)) {
+        for (const char* field : {"year", "month", "day", "hour", "min", "sec"}) {
+            lua_rawgetfield(vm, 1, field);
+            if (lua_isnumber(vm, -1)) {
+                const double value = lua_tonumber(vm, -1);
+                if (!std::isfinite(value) || std::fabs(value) > max_date_field)
+                    luaL_errorL(vm, "field '%s' is out of range in date table", field);
+            }
+            lua_pop(vm, 1);
+        }
+    }
     return call_time_library(vm, "time");
 }
 
 int time_date(lua_State* vm)
 {
+    check_time_arg(vm, 2);
     return call_time_library(vm, "date");
 }
 
@@ -693,6 +719,8 @@ int time_clock(lua_State* vm)
 
 int time_diff(lua_State* vm)
 {
+    check_time_arg(vm, 1);
+    check_time_arg(vm, 2);
     return call_time_library(vm, "difftime");
 }
 

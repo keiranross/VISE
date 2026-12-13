@@ -11355,6 +11355,19 @@ bool script_basics_tests()
             assert(type(vise.time.clock()) == "number" and vise.time.clock() >= 0)
             assert(vise.time.diff(10, 4) == 6)
             assert(not pcall(vise.time.date, {}))
+            -- Numbers Luau would cast to int or time_t unchecked (undefined behaviour) are refused.
+            local function refused(f, ...)
+                local ok, err = pcall(f, ...)
+                return not ok and string.find(tostring(err), "range", 1, true) ~= nil
+            end
+            assert(refused(vise.time.now, {year = 0 / 0, month = 1, day = 1}))
+            assert(refused(vise.time.now, {year = 1e12, month = 1, day = 1}))
+            assert(refused(vise.time.now, {year = 2026, month = 1, day = 1, sec = math.huge}))
+            assert(refused(vise.time.date, "%Y", 0 / 0))
+            assert(refused(vise.time.date, "%Y", 1e300))
+            assert(refused(vise.time.diff, 0 / 0, 1))
+            assert(refused(vise.time.diff, 1, -math.huge))
+            assert(vise.time.now({year = 2026, month = 13, day = 1}) > 1700000000) -- out-of-range months still roll over
             assert(not pcall(function() vise.time.now = nil end))
             assert(not pcall(function() vise.time = nil end))
             vise.log("os_ok:" .. vise.time.date("!%Y", 0))
