@@ -278,6 +278,8 @@ struct Game {
     bool done = false;
     bool verbose = false;
     bool error_detail = false; // the last error line began a script failure
+    std::string copy_name;     // the test's file name in the workspace...
+    std::string shown_name;    // ...and as messages show it
     const vise_host_api_v1* host = nullptr;
     vise_handle_t subscriptions[7]{};
 
@@ -324,7 +326,13 @@ void log_sink(void* user, vise_log_level_t level, vise_str_view_t message) noexc
             } else if (game.error_detail && !game.script_errors.empty()) {
                 game.script_errors.back() += "\n     " + text;
             }
-            std::fprintf(stdout, "  [error] %s\n", text.c_str());
+            std::string shown = text;
+            if (!game.copy_name.empty()) {
+                for (auto at = shown.find(game.copy_name); at != std::string::npos;
+                     at = shown.find(game.copy_name, at + game.shown_name.size()))
+                    shown.replace(at, game.copy_name.size(), game.shown_name);
+            }
+            std::fprintf(stdout, "  [error] %s\n", shown.c_str());
         } else if (level == VISE_LOG_WARN) {
             game.error_detail = false;
             std::fprintf(stdout, "  [warning] %s\n", text.c_str());
@@ -740,6 +748,8 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
 
     Game game;
     game.verbose = o.verbose;
+    game.copy_name = stem + ".luau";
+    game.shown_name = shown;
     vise::core::NativeRegistry registry;
     game.natives.reserve(map.size());
     for (const auto& entry : map) {
@@ -779,8 +789,13 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
         return outcome;
     }
 
+    // A test file that does not compile (or fails outside a test) can never finish.
+    const auto test_broken = [&] {
+        return std::any_of(game.script_errors.begin(), game.script_errors.end(),
+                           [&](const std::string& e) { return e.find(game.copy_name) != std::string::npos; });
+    };
     double elapsed = 0.0;
-    while (!game.done && elapsed < o.seconds) {
+    while (!game.done && elapsed < o.seconds && !test_broken()) {
         if (core.dispatch(o.tick) != VISE_OK)
             break;
         elapsed += o.tick;
@@ -802,12 +817,12 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
             annotate(annotated, shown, r.name + ": " + message);
         }
     }
-    if (!game.done) {
+    if (!game.done && !test_broken()) {
         fail_file(game.results.empty() && elapsed < o.seconds
                       ? std::string("the tests did not start (does the file require(\"vise_test\")?)")
                       : "the tests did not finish within " + std::to_string(static_cast<int>(o.seconds)) +
                             " seconds of game time (raise --seconds)");
-    } else if (game.results.empty()) {
+    } else if (game.done && game.results.empty()) {
         fail_file("no tests: add some with T.test(name, function() ... end)");
     }
     for (const auto& e : game.script_errors)

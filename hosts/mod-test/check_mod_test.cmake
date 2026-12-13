@@ -1,5 +1,5 @@
 # Runs vise-mod-test on the sample mods: one whose tests pass, one with failing tests and a
-# script error, and one without tests. Then a new mod from the Luau scaffold, whose starter
+# script error, one without tests, and one whose test file does not compile. Then a new mod from the Luau scaffold, whose starter
 # tests must pass as generated.
 foreach(var RUNNER SAMPLES LIB NATIVES)
     if(NOT DEFINED ${var})
@@ -55,6 +55,13 @@ expect_not(failing "vise_test__")
 
 run_sample(empty 2)
 expect(empty "no tests found")
+
+run_sample(broken 1)
+expect(broken "FAIL tests/broken.test.luau: Luau reload rejected")
+expect(broken "tests/broken.test.luau:4: ")
+expect(broken "0 passed, 1 failed (1 file)")
+expect_not(broken "did not finish")
+expect_not(broken "vise_test__")
 
 if(DEFINED SCAFFOLD AND DEFINED WORK)
     find_program(POWERSHELL NAMES pwsh powershell REQUIRED)
