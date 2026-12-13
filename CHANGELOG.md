@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Verified natives table**: `OBJECT::CREATE_OBJECT` and `OBJECT::CREATE_OBJECT_NO_OFFSET` each had the other's hash, address and signature in `docs/natives-verified-1.0.2.1.md`, so a call by name with the table's signature passed the wrong number of cells. The rows now match the native map and the other documents (#224).
+
 ---
 
 ## [0.5.0] - 2026-12-13
