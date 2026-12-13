@@ -64,6 +64,18 @@ $RUNNER_PATTERNS = @(
     'vice.exe'
 )
 $RUNNER_PROCS = @($RUNNER_PATTERNS | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) })
+# Downloaded setup programs and uninstallers match the patterns above (VODKA-Setup.exe) but are
+# not runners: a folder that only holds one of them (Downloads) is not a runner folder.
+$NOT_RUNNER_PATTERNS = @('*setup*', '*install*', 'unins*')
+
+function Test-IsNotRunnerName {
+    param([string]$Name)
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($Name)
+    foreach ($pattern in $NOT_RUNNER_PATTERNS) {
+        if ($stem -like $pattern) { return $true }
+    }
+    return $false
+}
 $TRAINER_PLUGIN = 'plugins/vise-menu.asi'
 
 $MANIFEST_NAME = '.vise-install-manifest.json'
@@ -334,6 +346,7 @@ function Get-RunnerExesInDir {
     param([Parameter(Mandatory = $true)][string]$Dir)
     if (-not [System.IO.Directory]::Exists($Dir)) { return }
     foreach ($exe in Get-ChildItem -LiteralPath $Dir -Filter '*.exe' -File -ErrorAction SilentlyContinue) {
+        if (Test-IsNotRunnerName -Name $exe.Name) { continue }
         foreach ($pattern in $RUNNER_PATTERNS) {
             if ($exe.Name -like $pattern) {
                 $exe.Name
@@ -536,7 +549,8 @@ function Get-RunningRunners {
     param([switch]$IncludeGame)
     $processNames = if ($IncludeGame) { $RUNNER_PROCS + 'game_scarlett_master' } else { $RUNNER_PROCS }
     $results = [System.Collections.Generic.List[object]]::new()
-    $procs = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue | Sort-Object Id -Unique)
+    $procs = @(Get-Process -Name $processNames -ErrorAction SilentlyContinue |
+        Where-Object { -not (Test-IsNotRunnerName -Name $_.ProcessName) } | Sort-Object Id -Unique)
     foreach ($proc in $procs) {
         $exePath = $null
         try { $exePath = $proc.Path } catch {}

@@ -352,6 +352,30 @@ class ViseManageTests(unittest.TestCase):
             self.assertIn(str(release), result.stderr)
             self.assertIn(str(other), result.stderr)
 
+    def test_install_skips_setup_and_uninstall_programs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bundle = root / "bundle.zip"
+            self._create_windows_bundle_zip(bundle)
+            downloads = root / "AmericasLauncher" / "sources" / "downloads"
+            downloads.mkdir(parents=True)
+            env = dict(os.environ, LOCALAPPDATA=str(root))
+            for name in ("VODKA-Setup.exe", "larp_installer.exe", "unins000.exe"):
+                with self.subTest(name=name):
+                    exe = downloads / name
+                    exe.touch()
+                    try:
+                        result = run_cli("install", "--bundle", str(bundle), "--dry-run", "--json", env=env)
+                        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn("No runner folder was auto-detected", result.stdout + result.stderr)
+                    finally:
+                        exe.unlink()
+            (downloads / "vodka.exe").touch()
+            (downloads / "VODKA-Setup.exe").touch()
+            result = run_cli("install", "--bundle", str(bundle), "--dry-run", "--json", env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(Path(json.loads(result.stdout)["target"]), downloads)
+
     def test_install_rejects_raw_data_and_redirects_runner_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

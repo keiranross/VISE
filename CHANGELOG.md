@@ -9,8 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
-
 - **`vise-manage install` refuses bundle entries Windows cannot store:** a name ending in a dot or space (`vise_core.dll.`, which Windows writes over `vise_core.dll`) or a device name (`CON`, `nul.txt`, `COM1.log`) in a ZIP, tar or bundle folder is now an error, like path traversal.
+- **Installers no longer take setup programs for runners:** `Install-VISE.cmd` and `vise-manage install` listed a folder holding only a downloaded setup program or uninstaller (`VODKA-Setup.exe`, `unins000.exe`, e.g. in Downloads) as a runner folder, and treated a running setup program as a running runner. Names containing `setup` or `install`, and `unins*`, no longer count.
 
 ---
 

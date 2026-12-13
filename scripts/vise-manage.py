@@ -161,6 +161,9 @@ WINDOWS_RUNNER_PATTERNS: Tuple[str, ...] = (
     "xmem-win.exe",
     "vice.exe",
 )
+# Downloaded setup programs and uninstallers match the patterns above (vodka-setup.exe) but are
+# not runners: a folder that only holds one of them (Downloads) is not a runner folder.
+NOT_RUNNER_PATTERNS: Tuple[str, ...] = ("*setup*", "*install*", "unins*")
 LINUX_RUNNER_BINS: Tuple[str, ...] = (
     "xmem",
     "vesper",
@@ -2343,6 +2346,9 @@ def _find_runner_executables(directory: Path, *, primary_only: bool = False) -> 
         if not entry.is_file():
             continue
         low = entry.name.lower()
+        stem = low[:-4] if low.endswith(".exe") else low
+        if any(fnmatchcase(stem, pattern) for pattern in NOT_RUNNER_PATTERNS):
+            continue
         if low not in seen and any(fnmatchcase(low, pattern) for pattern in WINDOWS_RUNNER_PATTERNS):
             found.append(entry.name)
             seen.add(low)

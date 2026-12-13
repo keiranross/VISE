@@ -564,6 +564,36 @@ class InstallViseCmdTests(unittest.TestCase):
         self.assertEqual(self.read("ViceHook.dll"), "third foreign vicehook")
         self.assertEqual(self.read("ViceHook.dll.pre-vise.bak"), "upstream vicehook")
 
+    def test_setup_and_uninstall_programs_are_not_runners(self) -> None:
+        self.make_bundle("1")
+        sources = self.root / "local" / "AmericasLauncher" / "sources"
+        names = ("VODKA-Setup.exe", "larp_installer.exe", "unins000.exe")
+        folders = []
+        for i, name in enumerate(names):
+            folder = sources / f"download{i}"
+            folder.mkdir(parents=True)
+            (folder / name).write_bytes(b"stub")
+            folders.append(folder)
+        real = sources / "vodka"
+        real.mkdir(parents=True)
+        (real / "vodka.exe").write_bytes(b"stub")
+
+        # Open the install menu, read the detected folders, cancel at the folder prompt.
+        result = subprocess.run(
+            ["cmd.exe", "/c", str(self.bundle / INSTALLER.name)],
+            env=dict(os.environ, LOCALAPPDATA=str(self.root / "local")),
+            input="1\n0\n\n0\n",
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn(f"] {real}  [vodka.exe]", output)
+        for folder in folders:
+            self.assertNotIn(str(folder), output)
+        self.assertFalse((real / "xinput1_4.dll").exists())
+
     def test_americas_launcher_custom_runners_dir_and_direct_source_detection(self) -> None:
         self.make_bundle("1")
         local_app = self.root / "local"
