@@ -186,7 +186,8 @@ function Store:_notify_prune(entity: string, data: { [string]: any }, reason: Pr
         return
     end
     local snap = shallow_copy(data)
-    for _, fn in ipairs(self._listeners) do
+    -- A copy: a listener may unsubscribe (itself or another) while it is told.
+    for _, fn in ipairs(table.clone(self._listeners)) do
         local ok, err = pcall(fn, entity, snap, reason)
         if not ok and vise and vise.log then
             vise.log("entity_meta: on_prune callback failed: " .. tostring(err))

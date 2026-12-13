@@ -11024,6 +11024,21 @@ bool modder_dx_tests()
             assert(math.abs(restored:get(H5, "fuel") - 0.62) < 1e-6)
             assert(restored:entity_for_id("personal_banshee") == H5)
 
+            -- A listener that unsubscribes itself while it is told does not hide the next one.
+            local once_store = EntityMeta.scope("unsubscribe_in_callback")
+            local heard = {}
+            local unsubscribe_once
+            unsubscribe_once = once_store:on_prune(function()
+                table.insert(heard, "once")
+                unsubscribe_once()
+            end)
+            once_store:on_prune(function() table.insert(heard, "always") end)
+            local H6 = "ENT0000000000006"
+            assert(once_store:set(H6, "k", 1) and once_store:clear_entity(H6))
+            assert(table.concat(heard, ",") == "once,always", table.concat(heard, ","))
+            assert(once_store:set(H6, "k", 1) and once_store:clear_entity(H6))
+            assert(table.concat(heard, ",") == "once,always,always", table.concat(heard, ","))
+
             vise.log("entity_meta_ok")
         )lua"));
 

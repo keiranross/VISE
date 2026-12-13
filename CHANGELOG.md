@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **`ViseHelpers.model_hash64` (`scripts/lib/vise_helpers.luau`):** folded only A-Z, not `\` to `/` like the game, `vise.mm3_64` and the SDK, so a model name with a backslash gave a hash no model has. Covered by `vise.offline.luau_ecosystem_menu_bridge_and_libs`, which now checks the library against `vise.mm3_64`.
 - **`npc_director` (`scripts/lib/npc_director.luau`):** a `director:cleanup()` called from a spawn's `on_ready` callback (for example when a mission gives up after a spawn times out) did not cancel the other pending spawns: `tick()` put them back afterwards, so their peds could still appear in a director that was cleaned up, and their models were released twice. `tick()` now takes the pending list out before running callbacks, and a cleanup made meanwhile cancels the rest. Covered by `vise.offline.luau_ecosystem_menu_bridge_and_libs` (the first test of `npc_director`, using its offline hooks).
+- **`entity_meta` (`scripts/lib/entity_meta.luau`):** an `on_prune` listener that unsubscribed itself while it was told (a one-shot listener) made the next listener miss that prune, because the list shrank under the loop. Listeners are now told from a copy of the list. Covered by `vise.offline.luau_ecosystem_modder_dx`.
 
 ---
 
