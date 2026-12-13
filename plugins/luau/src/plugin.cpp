@@ -1524,6 +1524,7 @@ private:
     Handler* current_ = nullptr;
     bool in_tick_event_ = false;
     unsigned interrupts_ = 0;
+    unsigned export_calls_ = 0; // vise.exports functions of this script running now
     int color_stack_depth_ = 0;
     int color_stack_floor_ = 0;
     int font_stack_depth_ = 0;
@@ -2253,8 +2254,12 @@ int Script::register_unload(lua_State* vm)
 int Script::wait(lua_State* vm)
 {
     auto* handler = script(vm).current_;
-    if (!handler || handler->thread != vm)
+    if (!handler || handler->thread != vm) {
+        if (script(vm).export_calls_ > 0)
+            luaL_errorL(vm, "WAIT cannot pause a function offered with vise.exports.provide: it must "
+                            "return without waiting (use vise.timer.after for later work)");
         luaL_errorL(vm, "WAIT requires a running tick handler");
+    }
     const auto milliseconds = luaL_checknumber(vm, 1);
     if (!std::isfinite(milliseconds) || milliseconds < 0 || milliseconds > 60000)
         luaL_errorL(vm, "WAIT expects 0 to 60000 milliseconds");
@@ -3099,7 +3104,9 @@ bool Script::invoke_export(int fn_ref, const std::vector<vise::luau::DataValue>&
     in_tick_event_ = allow_natives;
 
     ExportCallContext ctx{fn_ref, &args, &results, {}};
+    ++export_calls_;
     const int status = lua_cpcall(vm, call_export_trampoline, &ctx);
+    --export_calls_;
     in_tick_event_ = prev_in_tick_event;
     if (status != LUA_OK) {
         if (allocation_denied_) {
@@ -3109,7 +3116,8 @@ bool Script::invoke_export(int fn_ref, const std::vector<vise::luau::DataValue>&
             const char* text = lua_tolstring(vm, -1, &length);
             error.assign(text, length);
         } else {
-            error = "error object is not a string";
+            error = std::string("it raised a ") + luaL_typename(vm, -1) +
+                    " instead of a message (pass a string to error())";
         }
     } else {
         error = std::move(ctx.error);

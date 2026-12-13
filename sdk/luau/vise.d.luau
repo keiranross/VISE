@@ -7552,6 +7552,7 @@ type ViseExportsApi = {
     -- Offers `fn` to every script under `name` (1..128 bytes, e.g. "inventory.add_item").
     -- Raises if another script provides the name; providing it again replaces your function.
     -- A new version of the same file takes over its names when it finishes loading.
+    -- `fn` runs at once on the caller's tick and cannot vise.wait.
     provide: (name: string, fn: (...any) -> ...any) -> (),
     -- Stops providing `name`. Returns false if this script did not provide it.
     revoke: (name: string) -> boolean,
