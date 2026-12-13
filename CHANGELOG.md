@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`entity_meta` (`scripts/lib/entity_meta.luau`):** an `on_prune` listener that unsubscribed itself while it was told (a one-shot listener) made the next listener miss that prune, because the list shrank under the loop. Listeners are now told from a copy of the list. Covered by `vise.offline.luau_ecosystem_modder_dx`.
 - **`VehicleHelpers` with numbers that are not finite (`scripts/lib/vehicle_helpers.luau`):** `format_heading` (and `format_telemetry`) printed a heading of NaN or infinity as `-9223372036854775808 deg N`; it now prints `--- deg`. `format_speed` with NaN decimals raised `invalid option '%n' to 'format'`, because the module's `clamp` let NaN through; it now treats NaN like the other helper libraries do. Covered by `vise.offline.luau_ecosystem_menu_bridge_and_libs`.
 - **`MathHelpers.round` (`scripts/lib/math_helpers.luau`):** rounded by adding 0.5 and flooring, so `round(0.49999999999999994)` gave 1 and integers past 2^52 came back changed; it now compares the fraction. Covered by `vise.offline.luau_ecosystem_menu_bridge_and_libs`.
+- **`ui_kit` HUDs (`scripts/lib/ui_kit.luau`):** a HUD that removed itself while it drew (a timed message, say) made the next HUD skip that frame, a one-frame flicker. `UI.tick` now steps through the HUDs by index and draws the one that moves into the removed one's place. Covered by `vise.offline.luau_ecosystem_ui_kit`.
 
 ---
 

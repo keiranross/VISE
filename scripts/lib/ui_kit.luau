@@ -581,13 +581,20 @@ function UI.tick(dt: number?)
     if not ok_world then
         log_error("world", err_world)
     end
-    for _, h in ipairs(huds) do
+    -- By index, without a copy each frame: a HUD may remove itself (or another) while
+    -- it draws, and the one that moves into its place still draws this frame.
+    local i = 1
+    while i <= #huds do
+        local h = huds[i]
         if h.on then
             local ok, err = pcall(h.fn, d)
             if not ok then
                 log_error("hud", err)
                 h.on = false
             end
+        end
+        if huds[i] == h then
+            i += 1
         end
     end
     local top = stack[#stack]
