@@ -67,7 +67,7 @@ What to know:
 
 - A test passes unless it raises an error. A script error in the mod while the tests run (a `Luau ... failed` line) fails the file, with the error and its line.
 - The tests of one file share one game: the mod keeps its state from test to test. Put tests that need a fresh mod in their own file.
-- Natives that write into a buffer leave the buffer as it is, and the VISE-only natives (`VISE::...`) are not faked.
+- Natives that write into a buffer leave the buffer as it is.
 - Unknown native names in `T.fake`, `T.calls` and `T.unfake` are errors, so a typo shows up at once.
 - VISE's own natives (`VISE::_SET_TEXT_LABEL`, `VISE::_CREATE_PED`, `VISE::_ADD_CASH` and the rest) are in the fake game too, answering zeros until faked, so a mod that uses them can be tested.
 - A file that does not finish within 120 seconds of game time fails; raise it with `--seconds`.
