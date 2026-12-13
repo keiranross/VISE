@@ -27,6 +27,18 @@ T.test("reports where the player is once a second", function()
     T.equal(T.handle(7), vise.native.call("PLAYER::PLAYER_PED_ID", "->h"))
 end)
 
+T.test("VISE's own natives answer offline and can be faked", function()
+    vise.events.emit("greeter:sign")
+    T.logged("sign refused")
+    T.fake("VISE::_SET_TEXT_LABEL", "b", true)
+    vise.events.emit("greeter:sign")
+    T.logged("sign shown")
+    local calls = T.calls("VISE::_SET_TEXT_LABEL", "u32,str")
+    T.equal(#calls, 2)
+    T.equal(calls[2][1], vise.joaat("GREETER_SIGN"))
+    T.equal(type(calls[2][2]), "number", "a string comes back as its address")
+end)
+
 T.test("compares tables by what they hold", function()
     local cycle = { 1 }
     cycle.self = cycle

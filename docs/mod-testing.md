@@ -55,7 +55,7 @@ end)
 | `T.test(name, fn)` | Adds a test. Tests run in order, starting on the first tick, once every script of the mod has loaded. A name used twice in a file is reported as `name (2)`. A test that raises something other than a message (`error({ code = 7 })`) fails with what it raised: `raised {code = 7}`. |
 | `T.fake(native, types, ...)` | Makes a native answer with these values from now on. `types` are its return types as in a signature after `->`: `i32`, `u32`, `i64`, `u64`, `f32`, `b`, `h` (a handle, given as a number), `v3` (three numbers or one `{ x, y, z }`), or several (`"b,f32"`). |
 | `T.unfake(native)` / `T.reset()` | Back to zeros for one native / forget every fake and recorded call. |
-| `T.calls(native, signature?)` | The mod's calls to a native since the last reset (the last 64), each a list of its arguments read with the signature's argument types: numbers, booleans, a handle as its number, `v3` as `{ x, y, z }`. |
+| `T.calls(native, signature?)` | The mod's calls to a native since the last reset (the last 64), each a list of its arguments read with the signature's argument types: numbers, booleans, a handle as its number, `v3` as `{ x, y, z }`. A `str` or `buf` argument comes back as its address only: the text lived only during the call. |
 | `T.logged(text)` / `T.log_count(text)` | Whether / how often the scripts' `vise.log` lines contained `text` (plain text). |
 | `T.wait(ms)` | Lets game time pass. |
 | `T.press(key)`, `T.hold(key)`, `T.release(key)` | Keyboard keys, by the names `vise.input` takes (`"F9"`, `"E"`, `"SHIFT"`). `T.press` holds a key for one tick, so the mod's `vise.input.just_pressed` is true once; `T.hold` keeps it down until `T.release`. Only keys the tests press are down (the real keyboard is not read), and `T.reset()` lets them all go. An unknown name is an error. |
@@ -69,6 +69,7 @@ What to know:
 - The tests of one file share one game: the mod keeps its state from test to test. Put tests that need a fresh mod in their own file.
 - Natives that write into a buffer leave the buffer as it is, and the VISE-only natives (`VISE::...`) are not faked.
 - Unknown native names in `T.fake`, `T.calls` and `T.unfake` are errors, so a typo shows up at once.
+- VISE's own natives (`VISE::_SET_TEXT_LABEL`, `VISE::_CREATE_PED`, `VISE::_ADD_CASH` and the rest) are in the fake game too, answering zeros until faked, so a mod that uses them can be tested.
 - A file that does not finish within 120 seconds of game time fails; raise it with `--seconds`.
 - `vise.storage` writes go into the temporary copy, so every file starts with empty storage.
 

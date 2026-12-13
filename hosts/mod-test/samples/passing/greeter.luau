@@ -13,6 +13,12 @@ vise.events.on("greeter:warp", function()
     vise.native.call("ENTITY::SET_ENTITY_COORDS", "h,v3,b,b,b,b->", ped, 10, 20, 30, false, false, false, true)
 end)
 
+-- VISE's own natives (VISE::_...) are there offline too, so a mod using them can be tested.
+vise.events.on("greeter:sign", function()
+    local ok, shown = pcall(vise.native.call, "VISE::_SET_TEXT_LABEL", "u32,str->b", vise.joaat("GREETER_SIGN"), "Welcome")
+    vise.log(if not ok then "sign failed: " .. tostring(shown) elseif shown then "sign shown" else "sign refused")
+end)
+
 local last_report = 0
 local clock = 0
 vise.on_tick(function(dt: number)

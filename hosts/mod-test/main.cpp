@@ -5,7 +5,20 @@
 // unless the test fakes it (scripts/lib/vise_test.luau talks to this runner over vise.events).
 // The exit code is 0 when every test passed, 1 when one failed, 2 when the run could not start.
 
+#include <vise/cash.hpp>
+#include <vise/gps_route.hpp>
+#include <vise/hud_hint.hpp>
+#include <vise/interaction_text.hpp>
+#include <vise/model_outfits.hpp>
 #include <vise/native_registry.hpp>
+#include <vise/objective_text.hpp>
+#include <vise/outfit_collections.hpp>
+#include <vise/outfit_items.hpp>
+#include <vise/ped_spawn.hpp>
+#include <vise/text_labels.hpp>
+#include <vise/text_messages.hpp>
+#include <vise/timecycle_vars.hpp>
+#include <vise/vehicle_create.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/offline_plugin.hpp>
 #include <vise.hpp>
@@ -32,6 +45,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -228,7 +242,7 @@ bool decode_args(std::string_view signature, const std::vector<uint64_t>& cells,
             out.emplace_back(static_cast<double>(static_cast<uint32_t>(take())));
         } else if (type == "i64") {
             out.emplace_back(static_cast<double>(static_cast<int64_t>(take())));
-        } else if (type == "u64" || type == "buf" || type == "ptr") {
+        } else if (type == "u64" || type == "buf" || type == "ptr" || type == "str") {
             out.emplace_back(static_cast<double>(take()));
         } else if (type == "f32" || type == "float") {
             out.emplace_back(from_f32_bits(take()));
@@ -247,7 +261,7 @@ bool decode_args(std::string_view signature, const std::vector<uint64_t>& cells,
             v["z"] = DataValue(from_f32_bits(z));
             out.emplace_back(std::move(v));
         } else {
-            error = "unknown argument type '" + type + "' (use i32, u32, i64, u64, f32, b, h, v3 or buf)";
+            error = "unknown argument type '" + type + "' (use i32, u32, i64, u64, f32, b, h, v3, str or buf)";
             return false;
         }
     }
@@ -266,6 +280,30 @@ struct Result {
     std::string name;
     bool ok = false;
     std::string message;
+};
+
+// VISE's own natives (VISE::_...). In the game the core offers each once it finds the game
+// code it needs; offline they answer zeros like every other native, so a mod that uses them
+// can be tested, and faked.
+constexpr std::pair<uint64_t, const char*> vise_builtin_natives[] = {
+    {vise::core::cash_native_hash, vise::core::cash_native_name},
+    {vise::core::gps_route_native_hash, vise::core::gps_route_native_name},
+    {vise::core::hud_hint_native_hash, vise::core::hud_hint_native_name},
+    {vise::core::interaction_text_native_hash, vise::core::interaction_text_native_name},
+    {vise::core::model_outfit_request_native_hash, vise::core::model_outfit_request_native_name},
+    {vise::core::objective_show_native_hash, vise::core::objective_show_native_name},
+    {vise::core::objective_clear_native_hash, vise::core::objective_clear_native_name},
+    {vise::core::outfit_collection_load_native_hash, vise::core::outfit_collection_load_native_name},
+    {vise::core::outfit_collection_item_native_hash, vise::core::outfit_collection_item_native_name},
+    {vise::core::ped_spawn_native_hash, vise::core::ped_spawn_native_name},
+    {vise::core::text_label_set_native_hash, vise::core::text_label_set_native_name},
+    {vise::core::text_label_clear_native_hash, vise::core::text_label_clear_native_name},
+    {vise::core::text_label_get_native_hash, vise::core::text_label_get_native_name},
+    {vise::core::text_message_add_native_hash, vise::core::text_message_add_native_name},
+    {vise::core::timecycle_var_set_native_hash, vise::core::timecycle_var_set_native_name},
+    {vise::core::timecycle_var_clear_native_hash, vise::core::timecycle_var_clear_native_name},
+    {vise::core::timecycle_var_get_native_hash, vise::core::timecycle_var_get_native_name},
+    {vise::core::vehicle_create_native_hash, vise::core::vehicle_create_native_name},
 };
 
 // The fake game and what one test file reported.
@@ -804,14 +842,20 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
     game.shown_name = shown;
     vise::core::NativeRegistry registry;
     game.natives.reserve(map.size());
-    for (const auto& entry : map) {
+    const auto add_native = [&](uint64_t hash, std::string_view name) {
         auto native = std::make_unique<FakeNative>();
-        native->hash = entry.hash;
-        native->name = entry.name;
-        if (registry.register_native(entry.hash, fake_native, native.get(), entry.name) != VISE_OK)
-            continue;
+        native->hash = hash;
+        native->name = std::string(name);
+        if (registry.register_native(hash, fake_native, native.get(), native->name) != VISE_OK)
+            return;
         game.by_name.emplace(native->name, native.get());
         game.natives.push_back(std::move(native));
+    };
+    for (const auto& entry : map)
+        add_native(entry.hash, entry.name);
+    for (const auto& [hash, name] : vise_builtin_natives) {
+        if (!registry.contains(hash))
+            add_native(hash, name);
     }
 
     vise::offline::Core core(log_sink, &game, true);
