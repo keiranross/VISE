@@ -72,6 +72,9 @@ expect(keys "PASS tests/toggle.test.luau > no controller until a test uses one")
 expect(keys "PASS tests/toggle.test.luau > controller buttons and sticks")
 expect(keys "5 passed, 0 failed (1 file)")
 
+# A run cut short names the limit as given, not rounded down to a whole second.
+run_sample(passing 1 --seconds 0.5)
+expect(passing "did not finish within 0.5 seconds of game time")
 run_sample(passing 2 --tick 1e-300)
 expect(passing "--tick needs")
 

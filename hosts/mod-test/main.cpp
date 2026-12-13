@@ -735,6 +735,14 @@ std::string rewrite(std::string text, const std::string& stem, const std::string
     return text;
 }
 
+// A number of seconds as given on the command line: 0.5, 120, 2.25 (no rounding to whole seconds).
+std::string seconds_text(double seconds)
+{
+    char text[32];
+    std::snprintf(text, sizeof(text), "%g", seconds);
+    return text;
+}
+
 bool on_github_actions()
 {
 #if defined(_WIN32)
@@ -933,7 +941,7 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
     if (!game.done && !test_broken()) {
         fail_file(game.results.empty() && elapsed < o.seconds
                       ? std::string("the tests did not start (does the file require(\"vise_test\")?)")
-                      : "the tests did not finish within " + std::to_string(static_cast<int>(o.seconds)) +
+                      : "the tests did not finish within " + seconds_text(o.seconds) +
                             " seconds of game time (raise --seconds)");
     } else if (game.done && game.results.empty()) {
         fail_file("no tests: add some with T.test(name, function() ... end)");
