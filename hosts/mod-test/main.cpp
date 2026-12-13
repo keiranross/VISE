@@ -272,7 +272,7 @@ struct Result {
 // The events vise_test sends; Game keeps one subscription for each.
 constexpr const char* test_events[] = {"vise_test:fake",   "vise_test:unfake", "vise_test:reset",
                                        "vise_test:calls",  "vise_test:logged", "vise_test:result",
-                                       "vise_test:done",   "vise_test:key"};
+                                       "vise_test:done",   "vise_test:key",    "vise_test:pad"};
 
 struct Game {
     std::vector<std::unique_ptr<FakeNative>> natives;
@@ -287,6 +287,16 @@ struct Game {
     std::string shown_name;    // ...and as messages show it
     const vise_host_api_v1* host = nullptr;
     vise_luau_set_test_key_fn set_test_key = nullptr; // null with an older plugin
+    vise_luau_set_test_pad_fn set_test_pad = nullptr;
+
+    // Every key up and the controller unplugged; afterwards only the tests press anything.
+    void reset_input() const
+    {
+        if (set_test_key != nullptr)
+            (void)set_test_key(vise::view(std::string_view{}), 0);
+        if (set_test_pad != nullptr)
+            (void)set_test_pad(vise::view(std::string_view{}), 0.0f);
+    }
     vise_handle_t subscriptions[std::size(test_events)]{};
 
     void reset_fakes()
@@ -434,10 +444,27 @@ void on_test_event(void* user, vise_str_view_t name_view, vise_str_view_t payloa
                 return;
             }
             reply(game, DataValue(DataObject{}));
+        } else if (name == "vise_test:pad") {
+            const auto control = text_field(payload, "name");
+            const auto* value = field(payload, "value");
+            if (game.set_test_pad == nullptr) {
+                reply_error(game, "this Luau plugin cannot fake a controller (build a newer VISE)");
+                return;
+            }
+            if (control.empty() || value == nullptr || !value->is_number()) {
+                reply_error(game, "a controller input needs a name and a value");
+                return;
+            }
+            const double amount = std::get<double>(value->value);
+            if (game.set_test_pad(vise::view(control), static_cast<float>(amount)) != VISE_OK) {
+                reply_error(game, "unknown controller button or axis '" + control +
+                                      "', or a value out of range (sticks -1..1, triggers 0..1)");
+                return;
+            }
+            reply(game, DataValue(DataObject{}));
         } else if (name == "vise_test:reset") {
             game.reset_fakes();
-            if (game.set_test_key != nullptr)
-                (void)game.set_test_key(vise::view(std::string_view{}), 0);
+            game.reset_input();
             reply(game, DataValue(DataObject{}));
         } else if (name == "vise_test:calls") {
             const auto native_name = text_field(payload, "native");
@@ -804,10 +831,10 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
         fail_file("could not start the fake game");
         return outcome;
     }
-    // Keys come only from the tests: every key up, and the real keyboard not read.
+    // Keys and controller input come only from the tests: the real ones are not read.
     game.set_test_key = module.symbol<vise_luau_set_test_key_fn>("vise_luau_set_test_key");
-    if (game.set_test_key != nullptr)
-        (void)game.set_test_key(vise::view(std::string_view{}), 0);
+    game.set_test_pad = module.symbol<vise_luau_set_test_pad_fn>("vise_luau_set_test_pad");
+    game.reset_input();
     const auto watch = module.symbol<vise_luau_watch_directory_fn>("vise_luau_watch_directory");
     const auto folder = utf8(workspace);
     if (watch == nullptr || watch(vise::view(folder)) != VISE_OK) {

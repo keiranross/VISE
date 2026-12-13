@@ -203,6 +203,14 @@ std::string_view current_pad_type() noexcept;
 std::string_view current_pad_name() noexcept;
 std::string_view current_pad_backend() noexcept;
 
+// Test pad (vise_luau_set_test_pad, for offline test hosts such as vise-mod-test): once on,
+// the pad reads come from it instead of any real controller. reset_test_pad turns it on,
+// unplugged with nothing pressed. set_test_pad holds a button (value != 0) or sets an axis
+// (sticks -1..1, triggers 0..1) by the names vise.input takes, and plugs the pad in; false for
+// an unknown name or a value out of range.
+void reset_test_pad() noexcept;
+bool set_test_pad(std::string_view name, float value) noexcept;
+
 // Releases any gamepad handles and forgets polled state on plugin shutdown.
 void shutdown_pad_backend() noexcept;
 

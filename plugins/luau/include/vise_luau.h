@@ -249,6 +249,17 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_test_key_fn)(vise_str_view_t nam
 #define VISE_LUAU_SET_TEST_KEY \
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_set_test_key
 
+/* For offline test hosts, like vise_luau_set_test_key for a controller: a button name ("A",
+ * "CROSS", "DPAD_UP", "R2") is held while value != 0; an axis name ("LX", "LY", "RX", "RY" in
+ * -1..1, "LT", "RT" in 0..1) is set to value. The first call switches the pad to a test pad
+ * for the rest of the process (real controllers are no longer read); it counts as connected once
+ * a button or axis is set. An empty name unplugs it and lets everything go. Returns
+ * VISE_ERR_INVALID_ARG for an unknown name or a value out of range. */
+typedef vise_status_t (VISE_CALL *vise_luau_set_test_pad_fn)(vise_str_view_t name, float value);
+
+#define VISE_LUAU_SET_TEST_PAD \
+    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_set_test_pad
+
 #ifdef __cplusplus
 }
 #endif

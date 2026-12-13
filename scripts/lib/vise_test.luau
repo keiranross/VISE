@@ -201,6 +201,29 @@ function T.press(key: string)
     ask("vise_test:key", { key = key, down = false })
 end
 
+-- Controller input, by the names vise.input takes: buttons ("A", "CROSS", "DPAD_UP", "R2")
+-- and axes ("LX", "LY", "RX", "RY" in -1..1, "LT", "RT" in 0..1). The pad counts as
+-- connected once a test uses it; T.reset() unplugs it. Real controllers are not read.
+function T.pad_hold(name: string)
+    ask("vise_test:pad", { name = name, value = 1 })
+end
+
+function T.pad_release(name: string)
+    ask("vise_test:pad", { name = name, value = 0 })
+end
+
+-- Presses a button and lets it go a tick later: vise.input.pad_just_pressed is true once.
+function T.pad_press(name: string)
+    ask("vise_test:pad", { name = name, value = 1 })
+    vise.wait(0)
+    ask("vise_test:pad", { name = name, value = 0 })
+end
+
+-- Sets a stick or trigger; it stays there until set again.
+function T.pad_axis(name: string, value: number)
+    ask("vise_test:pad", { name = name, value = value })
+end
+
 -- Lets `ms` milliseconds of game time pass (the mod's scripts keep ticking).
 function T.wait(ms: number)
     local left = math.max(0, ms)

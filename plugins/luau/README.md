@@ -121,8 +121,9 @@ bind a size-tagged `vise_luau_ui_bridge_v1` function table via
 ticks and UI dispatches internally.
 
 Offline test hosts (`vise-mod-test`) can fake keyboard keys with
-`vise_luau_set_test_key(name, down)`: from its first call `vise.input` reads only
-those keys, never the real keyboard. Game hosts never call it.
+`vise_luau_set_test_key(name, down)` and a controller with
+`vise_luau_set_test_pad(name, value)`: from the first call `vise.input` reads only
+the faked input, never the real keyboard or controllers. Game hosts never call them.
 
 ### Luau script API and limits
 

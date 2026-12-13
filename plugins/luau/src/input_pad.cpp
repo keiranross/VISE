@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 #ifdef _WIN32
@@ -296,6 +297,8 @@ struct PadBackend {
 };
 
 PadBackend g_pad;
+bool g_test_pad_on = false; // the host thread only, like g_pad
+PadState g_test_pad{};
 Sdl3GamepadApi g_sdl3_test_api_storage{};
 bool g_has_sdl3_test_api = false;
 
@@ -991,6 +994,10 @@ void poll_pad_backend() noexcept
 {
     if (!g_pad.requested)
         return;
+    if (g_test_pad_on) {
+        g_pad.state = g_test_pad;
+        return;
+    }
 
     PadState sdl_state{};
     bool sdl_is_virtual = false;
@@ -1051,6 +1058,57 @@ std::string_view current_pad_name() noexcept
 std::string_view current_pad_backend() noexcept
 {
     return pad_backend_name(g_pad.state.connected ? g_pad.state.backend : PadBackendKind::None);
+}
+
+void reset_test_pad() noexcept
+{
+    g_test_pad = PadState{};
+    g_test_pad_on = true;
+    g_pad.state = g_test_pad;
+}
+
+bool set_test_pad(std::string_view name, float value) noexcept
+{
+    if (!std::isfinite(value))
+        return false;
+    PadState next = g_test_pad_on ? g_test_pad : PadState{};
+    const auto trigger_bit = [](int axis) noexcept {
+        return axis == static_cast<int>(pad_axis_lt) ? pad_left_trigger : pad_right_trigger;
+    };
+    // A trigger counts as pressed past the same point as an XInput trigger.
+    constexpr float trigger_down = static_cast<float>(trigger_threshold) / 255.0f;
+    if (const int axis = resolve_pad_axis(name); axis >= 0) {
+        const bool trigger = axis == static_cast<int>(pad_axis_lt) || axis == static_cast<int>(pad_axis_rt);
+        if (value < (trigger ? 0.0f : -1.0f) || value > 1.0f)
+            return false;
+        next.axes[static_cast<std::size_t>(axis)] = value;
+        if (trigger) {
+            if (value > trigger_down)
+                next.buttons |= trigger_bit(axis);
+            else
+                next.buttons &= ~trigger_bit(axis);
+        }
+    } else {
+        const std::uint32_t mask = resolve_pad_button(name);
+        if (mask == 0u)
+            return false;
+        const bool down = value != 0.0f;
+        next.buttons = down ? (next.buttons | mask) : (next.buttons & ~mask);
+        // A trigger held by its button name (L2, R2) is all the way down.
+        if (mask == pad_left_trigger)
+            next.axes[pad_axis_lt] = down ? 1.0f : 0.0f;
+        if (mask == pad_right_trigger)
+            next.axes[pad_axis_rt] = down ? 1.0f : 0.0f;
+    }
+    if (!next.connected) {
+        next.connected = true;
+        next.type = PadType::Generic;
+        assign_pad_name(next, "VISE test pad");
+    }
+    g_test_pad = next;
+    g_test_pad_on = true;
+    g_pad.state = g_test_pad;
+    return true;
 }
 
 void shutdown_pad_backend() noexcept

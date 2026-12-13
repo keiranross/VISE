@@ -7891,6 +7891,16 @@ VISE_LUAU_SET_TEST_KEY(vise_str_view_t name, int down)
     return VISE_OK;
 }
 
+VISE_LUAU_SET_TEST_PAD(vise_str_view_t name, float value)
+{
+    const std::string_view control(name.data != nullptr ? name.data : "", name.data != nullptr ? name.len : 0u);
+    if (control.empty()) {
+        vise::luau::reset_test_pad();
+        return VISE_OK;
+    }
+    return vise::luau::set_test_pad(control, value) ? VISE_OK : VISE_ERR_INVALID_ARG;
+}
+
 VISE_LUAU_DISPATCH_UI(int overlay_open)
 {
     ScopedLock lock(runtime_mutex);

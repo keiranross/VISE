@@ -14,8 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `vise-mod-test` runner. Each file gets a fresh copy of the mod loaded by the Luau plugin against a
   fake game: every native answers with zeros unless a test fakes it, and the mod's calls are recorded.
   `require("vise_test")` (`scripts/lib/vise_test.luau`) gives `T.test`, `T.fake`, `T.calls`,
-  `T.logged`, `T.wait`, faked keyboard keys (`T.press`, `T.hold`, `T.release`; the Luau plugin's new
-  test-host export `vise_luau_set_test_key`) and checks; failures name the test line. A ready-made GitHub check for mod
+  `T.logged`, `T.wait`, faked keyboard keys and controller input (`T.press`, `T.hold`, `T.release`,
+  `T.pad_press`, `T.pad_axis`, ...; the Luau plugin's new test-host exports `vise_luau_set_test_key`
+  and `vise_luau_set_test_pad`) and checks; failures name the test line. A ready-made GitHub check for mod
   repositories (`.github/actions/mod-test`, template `sdk/github/mod-tests.yml`) builds the runner,
   caches it and annotates failing lines. The offline Luau package now ships `bin/vise-mod-test.exe`,
   `scripts/lib` and the natives map. See [docs/mod-testing.md](docs/mod-testing.md).
