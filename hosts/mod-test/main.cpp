@@ -789,10 +789,12 @@ FileOutcome run_file(const Options& o, const std::vector<vise::core::NativeMapEn
         return outcome;
     }
 
-    // A test file that does not compile (or fails outside a test) can never finish.
+    // A test file that does not load (a compile error, or an error at its top level) can never
+    // finish. A runtime error in one of its handlers is reported, and the other tests go on.
     const auto test_broken = [&] {
-        return std::any_of(game.script_errors.begin(), game.script_errors.end(),
-                           [&](const std::string& e) { return e.find(game.copy_name) != std::string::npos; });
+        return std::any_of(game.script_errors.begin(), game.script_errors.end(), [&](const std::string& e) {
+            return e.starts_with("Luau reload rejected") && e.find(game.copy_name) != std::string::npos;
+        });
     };
     double elapsed = 0.0;
     while (!game.done && elapsed < o.seconds && !test_broken()) {

@@ -63,6 +63,10 @@ expect(broken "0 passed, 1 failed (1 file)")
 expect_not(broken "did not finish")
 expect_not(broken "vise_test__")
 
+run_sample(handler_error 1)
+expect(handler_error "PASS tests/handler_error.test.luau > still runs afterwards")
+expect(handler_error "Luau event handler failed")
+
 if(DEFINED SCAFFOLD AND DEFINED WORK)
     find_program(POWERSHELL NAMES pwsh powershell REQUIRED)
     file(REMOVE_RECURSE "${WORK}")
