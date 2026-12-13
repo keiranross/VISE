@@ -5090,6 +5090,10 @@ bool require_and_config_limits()
                 assert(c1 == c2, "cache identity failed")
                 assert(c1.bump() == 42, "first bump failed")
                 assert(c2.value == 42, "shared cached state failed")
+                -- Windows finds lib/counter.luau for "Counter" too: it must be the same module, not a second copy.
+                if vise.platform() == "windows" then
+                    assert(require("Counter") == c1 and require("COUNTER").value == 42, "a differently cased name loaded a second copy")
+                end
 
                 local calc = require("nested/calc")
                 assert(calc.doubled(10) == 21, "nested require failed")

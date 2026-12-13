@@ -28,7 +28,7 @@ What `--with-vscode` sets up automatically in `.vscode/`:
 
 ## 2. Reuse Shared Modules via `require()`
 
-VISE's Luau runtime includes a sandboxed `require()` loader that resolves modules strictly inside `<scripts_dir>/lib/<module>.luau` (blocking `..`, absolute paths, reserved device names, and symlinks; max module nesting depth 4, max require depth 16).
+VISE's Luau runtime includes a sandboxed `require()` loader that resolves modules strictly inside `<scripts_dir>/lib/<module>.luau` (blocking `..`, absolute paths, reserved device names, and symlinks; max module nesting depth 4, max require depth 16). Each module file runs once per script and every `require()` of it returns the same table. Spell names as the files are spelled: Windows also finds `lib/counter.luau` for `require("Counter")` (and gives the same module), but Linux does not.
 
 Six shared modules ship under `scripts/lib/`:
 - `scripts/lib/math_helpers.luau` — pure-Luau math and 3D vector helpers (`clamp`, `lerp`, `inv_lerp`, `remap`, `smoothstep`, `deg_to_rad`, `rad_to_deg`, `round`, `vec3_dist`, `vec3_dist_sq`, `vec3_lerp`, `vec3_dot`, `vec3_len`, `vec3_normalize`), safe in init, tick, and UI callbacks.
