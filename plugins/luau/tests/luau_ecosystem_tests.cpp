@@ -7770,7 +7770,8 @@ bool ui_kit_tests()
     // One step a tick: a tick has an execution budget, and drawing a menu is
     // most of one.
     // A named constant: CHECK prints its argument, which would make the whole
-    // script one string literal, past MSVC's limit of 16,380 bytes a literal.
+    // script one string literal, past MSVC's limit of 16,380 bytes a literal. The script
+    // itself is two adjacent literals for the same reason.
     static const char* const ui_kit_script = R"(
         local UI = require("ui_kit")
         local Draw, Input = UI.draw, UI.input
@@ -7935,7 +7936,8 @@ bool ui_kit_tests()
             assert(UI.busy() and UI.is_open(alert), "an alert takes the controls")
             assert(alert.drawn.title == "NO NETWORK CONNECTION" and alert.drawn.lines == 1,
                 tostring(alert.drawn.title) .. " " .. tostring(alert.drawn.lines))
-            assert(alert.drawn.hints == 1, "one hint: GOT IT")
+)"
+R"(            assert(alert.drawn.hints == 1, "one hint: GOT IT")
         end)
         press("back")
         run(function() assert(UI.is_open(alert) and closed_with == nil, "B does nothing without a B hint") end)
