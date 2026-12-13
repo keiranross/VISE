@@ -3668,10 +3668,6 @@ constexpr std::size_t pause_max_rows = 4u;
 constexpr std::size_t settings_max_rows = 8u;
 constexpr std::size_t source_first_child_offset = 0x48u;
 constexpr std::size_t source_next_sibling_offset = 0x30u;
-constexpr std::size_t source_child_array_offset = 0x50u;
-constexpr std::size_t source_child_array_count_offset = 0x58u;
-constexpr std::size_t source_flags_offset = 0x1Au;
-constexpr uint8_t source_array_flags = 0x20u;
 constexpr uint32_t source_rows_before_settings = 5u;
 constexpr std::size_t widget_child_count_offset = row_children_count_offset;
 constexpr std::size_t widget_child_array_offset = row_children_array_offset;
@@ -4083,9 +4079,12 @@ vise_status_t settings_row_poll_impl(
 
 // --- Pause parser detours ---------------------------------------------------
 
-// Layout-source children: the parser walks the sibling chain at +0x48/+0x30;
-// array-backed Children keep the same children at +0x50 with the count at
-// +0x58 (the parser's own array branch). Never trust a fixed offset alone.
+// Layout-source children: the parser walks the sibling chain at +0x48/+0x30.
+// A node with no chain has no child nodes. With flag 0x20 at +0x1A it is an
+// array of plain values instead: +0x50 is the raw bytes and +0x58 their size
+// (the parser copies them with memcpy), so neither is read here as a child
+// list. Both walks follow memory the title owns: run them under the fault
+// guard.
 uint32_t source_child_count(void* node) noexcept
 {
     if (!node)
@@ -4094,31 +4093,17 @@ uint32_t source_child_count(void* node) noexcept
     for (void* child = read_pointer(node, source_first_child_offset); child && linked < 64u;
          child = read_pointer(child, source_next_sibling_offset))
         ++linked;
-    if (linked != 0u)
-        return linked;
-    if ((read_u8(node, source_flags_offset) & source_array_flags) == 0u)
-        return 0u;
-    const uint32_t count = read_u32(node, source_child_array_count_offset);
-    return count <= 64u ? count : 0u;
+    return linked;
 }
 
 void* source_child_at(void* node, uint32_t index) noexcept
 {
-    if (index >= 64u)
+    if (!node || index >= 64u)
         return nullptr;
     void* child = read_pointer(node, source_first_child_offset);
-    if (child) {
-        for (uint32_t i = 0; child && i < index; ++i)
-            child = read_pointer(child, source_next_sibling_offset);
-        return child;
-    }
-    if ((read_u8(node, source_flags_offset) & source_array_flags) == 0u)
-        return nullptr;
-    const uint32_t count = read_u32(node, source_child_array_count_offset);
-    if (index >= count || count > 64u)
-        return nullptr;
-    void* const array = read_pointer(node, source_child_array_offset);
-    return array ? static_cast<void* const*>(array)[index] : nullptr;
+    for (uint32_t i = 0; child && i < index; ++i)
+        child = read_pointer(child, source_next_sibling_offset);
+    return child;
 }
 
 struct PauseAttrCall {
@@ -4169,30 +4154,61 @@ bool pause_source_is_stack(GameUiRuntime& runtime, void* element) noexcept
     return !report.faulted && call.entry_ok && call.is_stack;
 }
 
-bool is_pause_list_shape(GameUiRuntime& runtime, void* element) noexcept
-{    // The pause list is six row items followed by the hidden stack panel. The
+// What the parser detour reads from a source element. The detour sits on the
+// title's general array reader, which is handed every array in every file
+// the title loads, so the element may be no layout source at all.
+struct PauseSourceProbe {
+    void* element = nullptr;
+    uint32_t children = 0u;
+    void* settings = nullptr; // the sixth child: the row ours are copied from
+    void* stack = nullptr;    // the seventh child, when the six before it are rows
+};
+
+void pause_source_probe_thunk(void* user) noexcept
+{
+    auto& probe = *static_cast<PauseSourceProbe*>(user);
+    // The pause list is six row items followed by the hidden stack panel. The
     // six rows are all copied from the Settings row, so they have the same
     // source child count; that homogeneity is a cheap first filter. The real
     // discriminator is the seventh child's `type` attribute: every other
     // seven-child list during boot is seven rows, this one ends in a
     // rage__fwuiStackPanel.
-    const uint32_t children = source_child_count(element);
-    if (children != 7u)
-        return false;
+    probe.children = source_child_count(probe.element);
+    if (probe.children != 7u)
+        return;
 
     // Six row children; their own child counts vary between builds (5,4,5,5,
     // 5,4,5 here), so only require a real row subtree. The stack-panel type
-    // below is the discriminator, not homogeneity.
+    // is the discriminator, not homogeneity.
+    void* row = nullptr;
     for (uint32_t i = 0; i < source_rows_before_settings + 1u; ++i) {
-        void* const row = source_child_at(element, i);
+        row = source_child_at(probe.element, i);
         if (!row || source_child_count(row) == 0u)
-            return false;
+            return;
     }
-    void* const stack = source_child_at(element, children - 1u);
-    if (!stack || source_child_count(stack) == 0u)
-        return false;
+    void* const stack = source_child_at(probe.element, probe.children - 1u);
+    if (stack && source_child_count(stack) != 0u) {
+        probe.settings = row;
+        probe.stack = stack;
+    }
+}
 
-    return pause_source_is_stack(runtime, stack);
+// A walk that faults means the element is not a layout source: no children.
+PauseSourceProbe probe_pause_source(void* element) noexcept
+{
+    PauseSourceProbe probe{};
+    probe.element = element;
+    if (invoke_guarded(pause_source_probe_thunk, &probe).faulted) {
+        probe.children = 0u;
+        probe.settings = nullptr;
+        probe.stack = nullptr;
+    }
+    return probe;
+}
+
+bool is_pause_list_shape(GameUiRuntime& runtime, const PauseSourceProbe& probe) noexcept
+{
+    return probe.stack && pause_source_is_stack(runtime, probe.stack);
 }
 
 bool widget_class_is(GameUiRuntime& runtime, void* widget, uint32_t rva) noexcept
@@ -11241,11 +11257,6 @@ void log_pause_candidate(GameUiRuntime& runtime, void* element, uint32_t childre
     (void)invoke_guarded(pause_shape_log_thunk, &call);
 }
 
-void* pause_settings_source(void* element) noexcept
-{
-    return source_child_at(element, source_rows_before_settings);
-}
-
 void pause_close_open_pages(GameUiRuntime& runtime) noexcept
 {
     std::array<uint64_t, pause_max_rows> handles{};
@@ -11439,13 +11450,14 @@ extern "C" void VISE_CALL game_ui_pause_parse_array(
     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
     const uint32_t active = runtime ? pause_active_count(*runtime) : 0u;
     const bool pause_ready = runtime && runtime->pause_ready.load(std::memory_order_acquire);
+    PauseSourceProbe probe{};
     if (pause_ready && element && active != 0u) {
-        const uint32_t children = source_child_count(element);
-        if (children >= 6u && children <= 9u)
-            log_pause_candidate(*runtime, element, children);
+        probe = probe_pause_source(element);
+        if (probe.children >= 6u && probe.children <= 9u)
+            log_pause_candidate(*runtime, element, probe.children);
     }
     if (!pause_ready || !element || active == 0u ||
-        !is_pause_list_shape(*runtime, element)) {
+        !is_pause_list_shape(*runtime, probe)) {
         original(parser, element, destination);
         return;
     }
@@ -11465,12 +11477,12 @@ extern "C" void VISE_CALL game_ui_pause_parse_array(
         char text[160] = {};
         std::snprintf(text, sizeof(text),
                       "game ui pause parser: pause list matched element=%p children=%u rows=%zu",
-                      element, source_child_count(element), wanted);
+                      element, probe.children, wanted);
         report(*runtime, text);
     }
     PauseInsertCall insert{};
     insert.runtime = runtime;
-    insert.settings = pause_settings_source(element);
+    insert.settings = probe.settings;
     insert.wanted = wanted;
     const auto insert_report = invoke_guarded(pause_insert_thunk, &insert);
     if (insert_report.faulted) {

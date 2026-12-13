@@ -2983,6 +2983,71 @@ bool test_pause_parser_detour()
     return true;
 }
 
+// The parser the detour sits on is the title's general array reader, so it is also handed
+// arrays of plain values. Those have no child nodes: +0x50 holds the raw bytes and +0x58
+// their size (flag 0x20 at +0x1A). The bytes are not node pointers, and a node that is not
+// a layout source must not be followed into unmapped memory.
+bool test_pause_parser_other_arrays()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.pause_symbols_ok = true;
+    runtime.pause_ready = true;
+    game_ui_set_override_ready(runtime, false);
+    const auto* api = make_game_ui_api(runtime);
+    uint32_t id = 0u;
+    CHECK(api->pause_row_add(api->ctx, "LARP", &id) == VISE_OK);
+    game_ui_pause_hook_install(
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_pause_parse_array)),
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_pause_attach)),
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_pause_send)),
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(&fake_pause_route)));
+    const auto putptr = [](void* base, std::size_t offset, void* v) {
+        std::memcpy(static_cast<uint8_t*>(base) + offset, &v, sizeof(v));
+    };
+
+    // An array of plain values, for each size the detour looks at (6..9; 7 is the pause
+    // list's child count).
+    alignas(8) std::array<uint8_t, 0x80> bytes{};
+    bytes.fill(0xFFu);
+    int parsed = 0;
+    for (uint32_t size = 6u; size <= 9u; ++size) {
+        alignas(8) std::array<uint8_t, 0x68> values{};
+        values[0x1Au] = 0x20u;
+        putptr(values.data(), 0x50u, bytes.data());
+        std::memcpy(values.data() + 0x58u, &size, sizeof(size));
+        game_ui_pause_parse_array(nullptr, values.data(), nullptr);
+        CHECK(g_ps.pause_parse_calls == ++parsed);
+    }
+
+    // A node whose child link does not point at a node.
+    alignas(8) std::array<uint8_t, 0x68> stray{};
+    putptr(stray.data(), 0x48u, reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u)));
+    game_ui_pause_parse_array(nullptr, stray.data(), nullptr);
+    CHECK(g_ps.pause_parse_calls == ++parsed);
+
+    // Seven child nodes whose own links do not point at nodes.
+    alignas(8) std::array<uint8_t, 0x68> source{};
+    std::array<std::array<uint8_t, 0x68>, 7> children{};
+    for (std::size_t i = 0; i < children.size(); ++i) {
+        if (i + 1u < children.size())
+            putptr(children[i].data(), 0x30u, children[i + 1u].data());
+        putptr(children[i].data(), 0x48u,
+               reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000u)));
+    }
+    putptr(source.data(), 0x48u, children[0].data());
+    game_ui_pause_parse_array(nullptr, source.data(), nullptr);
+    CHECK(g_ps.pause_parse_calls == ++parsed);
+
+    // None of them is the pause list, and the pause rows stay on.
+    CHECK(g_ps.pause_copies == 0 && g_ps.pause_inserts == 0);
+    CHECK(runtime.pause_shape_matches == 0u);
+    CHECK(runtime.pause_ready.load());
+    game_ui_pause_hook_install(nullptr, nullptr, nullptr, nullptr);
+    return true;
+}
+
 // SET_MISSION_FLAG's setter, laid out as 1.0.2.1 has it, with the flag after it.
 bool test_mission_flag_get()
 {
@@ -5253,7 +5318,8 @@ int main()
         !test_prompt() ||
         !test_prompt_without_natives() || !test_notice_refusal_frees() ||
         !test_pause_settings_validation() || !test_settings_value_change_and_section_count() ||
-        !test_pause_parser_detour() || !test_mission_flag_get() ||
+        !test_pause_parser_detour() || !test_pause_parser_other_arrays() ||
+        !test_mission_flag_get() ||
         !test_null_ctx_and_out_param_zeroing() ||
         !test_notice_seconds_and_text_bounds() || !test_notice_cancel_preserves_prompts_on_failure() ||
         !test_thread_gate_all_surfaces() || !test_group_capacity_no_prompt_leak() ||

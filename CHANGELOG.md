@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **A pause menu entry could crash the game while it loads (`core/src/game_ui.cpp`, #225):** while any pause row is registered, the pause parser detour looks at every array the title parses, and the title's array reader also handles arrays of plain values. The detour read such an array's raw bytes (`+0x50`, size at `+0x58`) as a list of child nodes, so a seven-byte array (seven is the pause list's child count) had its bytes followed as pointers: `0xc0000005` in `vise_core.dll`. A plugin that registered an entry in `vise_plugin_init` hit it during boot, when the title parses most of its files; registering later only made it rarer. Children are now read only through the node links the title's parser itself follows, and the whole look runs under the fault guard, so an element that is not a layout source is passed straight to the title. Covered by `test_pause_parser_other_arrays` in `vise.offline.core.game_ui`.
+
 ---
 
 ## [0.5.0] - 2026-12-13
