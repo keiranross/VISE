@@ -42,9 +42,16 @@ inline constexpr std::size_t save_blob_max_bytes = 4096u;
 inline constexpr std::size_t save_blob_max_names = 16u;
 inline constexpr std::size_t save_blob_max_name = 64u;
 
+// How long install_save_blob waits for the title's imports to be bound.
+inline constexpr std::uint32_t save_blob_import_wait_ms = 15000u;
+
 // Finds the runtime through the title's imports and wraps the slots. Returns
 // nullptr on success, else why not (nothing installed). Windows only.
-const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log) noexcept;
+// A runner that maps the title itself may bind the title's imports some time
+// after VISE starts: an unbound import is never called, it is waited for
+// (`import_wait_ms` at most) on the calling thread.
+const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log,
+                              std::uint32_t import_wait_ms = save_blob_import_wait_ms) noexcept;
 
 bool save_blob_installed() noexcept;
 

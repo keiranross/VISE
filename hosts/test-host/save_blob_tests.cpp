@@ -2,10 +2,24 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+
+#  include <atomic>
+#  include <thread>
+#endif
 
 using namespace vise::core;
 
@@ -360,6 +374,118 @@ bool test_not_installed()
     return true;
 }
 
+#ifdef _WIN32
+
+// A title image with one import descriptor: LoadLibraryExA and GetProcAddress.
+// Until `bind` runs the two slots hold what an unbound import holds, the
+// address (RVA) of the import's name.
+struct FakeTitle {
+    static constexpr std::uint32_t size = 0x1000u;
+    static constexpr std::uint32_t descriptors = 0x400u;
+    static constexpr std::uint32_t lookup = 0x500u;
+    static constexpr std::uint32_t slots = 0x540u;
+    static constexpr std::uint32_t dll_name = 0x600u;
+    static constexpr std::uint32_t load_name = 0x620u;
+    static constexpr std::uint32_t proc_name = 0x640u;
+
+    alignas(16) std::uint8_t bytes[size]{};
+
+    template <typename T>
+    T& at(std::uint32_t rva)
+    {
+        return *reinterpret_cast<T*>(bytes + rva);
+    }
+
+    FakeTitle()
+    {
+        auto& dos = at<IMAGE_DOS_HEADER>(0u);
+        dos.e_magic = IMAGE_DOS_SIGNATURE;
+        dos.e_lfanew = 0x80;
+        auto& nt = at<IMAGE_NT_HEADERS64>(0x80u);
+        nt.Signature = IMAGE_NT_SIGNATURE;
+        nt.OptionalHeader.SizeOfImage = size;
+        auto& dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        dir.VirtualAddress = descriptors;
+        dir.Size = 2u * sizeof(IMAGE_IMPORT_DESCRIPTOR);
+        auto& desc = at<IMAGE_IMPORT_DESCRIPTOR>(descriptors);
+        desc.OriginalFirstThunk = lookup;
+        desc.Name = dll_name;
+        desc.FirstThunk = slots;
+        std::memcpy(bytes + dll_name, "KERNEL32.dll", 13u);
+        std::memcpy(bytes + load_name + 2u, "LoadLibraryExA", 15u);
+        std::memcpy(bytes + proc_name + 2u, "GetProcAddress", 15u);
+        for (const std::uint32_t table : {lookup, slots}) {
+            at<std::uint64_t>(table) = load_name;
+            at<std::uint64_t>(table + 8u) = proc_name;
+        }
+    }
+
+    std::uint64_t base() const { return reinterpret_cast<std::uintptr_t>(bytes); }
+
+    void bind(void* load, void* proc)
+    {
+        // The slot the install reads second goes in first, so a reader that
+        // took one bound slot alone would still see the other unbound.
+        InterlockedExchangePointer(&at<void*>(slots + 8u), proc);
+        InterlockedExchangePointer(&at<void*>(slots), load);
+    }
+};
+
+std::atomic<int> g_title_loads{0};
+std::string g_title_loaded;
+
+void* __stdcall title_load(const char* name, void*, DWORD)
+{
+    ++g_title_loads;
+    g_title_loaded = name ? name : "";
+    return nullptr; // no runtime here: the install stops with a message
+}
+
+void* __stdcall title_proc(void*, const char*)
+{
+    return nullptr;
+}
+
+// An import the runner has not bound yet is waited for, never called.
+bool test_unbound_imports()
+{
+    g_title_loads = 0;
+    {
+        FakeTitle title;
+        const char* refused = install_save_blob(title.base(), nullptr, 60u);
+        CHECK(refused != nullptr);
+        CHECK(std::strstr(refused, "not bound") != nullptr);
+        CHECK(g_title_loads == 0);
+        CHECK(!save_blob_installed());
+    }
+    {
+        // Bound while the install waits: it goes on from there.
+        FakeTitle title;
+        std::thread binder([&title] {
+            Sleep(80u);
+            title.bind(reinterpret_cast<void*>(&title_load), reinterpret_cast<void*>(&title_proc));
+        });
+        const char* refused = install_save_blob(title.base(), nullptr, 10000u);
+        binder.join();
+        CHECK(refused != nullptr);
+        CHECK(std::strstr(refused, "xgameruntime.dll did not load") != nullptr);
+        CHECK(g_title_loads == 1 && g_title_loaded == "xgameruntime.dll");
+    }
+    {
+        // Bound before the install starts: no wait.
+        FakeTitle title;
+        title.bind(reinterpret_cast<void*>(&title_load), reinterpret_cast<void*>(&title_proc));
+        const ULONGLONG start = GetTickCount64();
+        const char* refused = install_save_blob(title.base(), nullptr, 10000u);
+        CHECK(refused != nullptr && std::strstr(refused, "xgameruntime.dll did not load") != nullptr);
+        CHECK(g_title_loads == 2);
+        CHECK(GetTickCount64() - start < 5000u);
+    }
+    return true;
+}
+
+#endif
+
 } // namespace
 
 int main()
@@ -382,6 +508,9 @@ int main()
         {"late_read_during_read", test_late_read_during_read},
         {"late_read_set_first", test_late_read_set_first},
         {"not_installed", test_not_installed},
+#ifdef _WIN32
+        {"unbound_imports", test_unbound_imports},
+#endif
     };
     int failed = 0;
     for (const auto& test : tests) {

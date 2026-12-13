@@ -546,46 +546,83 @@ bool plausible(const IMAGE_IMPORT_DESCRIPTOR& d, std::uint32_t image_size)
            d.OriginalFirstThunk < image_size && d.FirstThunk != 0u && d.FirstThunk < image_size;
 }
 
-void* find_in_descriptor(const std::uint8_t* base, std::uint32_t image_size,
-                         const IMAGE_IMPORT_DESCRIPTOR& desc, const char* function)
+// True when `address` is in committed memory that may be executed.
+bool executable(std::uint64_t address)
+{
+    MEMORY_BASIC_INFORMATION info{};
+    if (address == 0u ||
+        VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), &info,
+                     sizeof(info)) != sizeof(info) ||
+        info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u)
+        return false;
+    switch (info.Protect & 0xFFu) {
+    case PAGE_EXECUTE:
+    case PAGE_EXECUTE_READ:
+    case PAGE_EXECUTE_READWRITE:
+    case PAGE_EXECUTE_WRITECOPY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// An import of the title's by name: whether the import table lists it, and
+// its address once the slot is bound.
+struct Import {
+    bool listed = false;
+    void* address = nullptr; // null while the slot is unbound
+};
+
+// Until whoever maps the title binds a slot, it holds the same value as the
+// lookup table: the address (RVA) of the import's name, which is no code. A
+// slot is taken as bound only when it differs from that and points at code.
+// The slot is read as volatile: another thread binds it.
+Import find_in_descriptor(const std::uint8_t* base, std::uint32_t image_size,
+                          const IMAGE_IMPORT_DESCRIPTOR& desc, const char* function)
 {
     const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + desc.OriginalFirstThunk);
-    const auto* bound = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + desc.FirstThunk);
+    const auto* bound =
+        reinterpret_cast<const volatile IMAGE_THUNK_DATA64*>(base + desc.FirstThunk);
     for (; names->u1.AddressOfData != 0u; ++names, ++bound) {
         if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal) || names->u1.AddressOfData >= image_size)
             continue;
         const auto* by_name =
             reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
-        if (std::strcmp(reinterpret_cast<const char*>(by_name->Name), function) == 0)
-            return reinterpret_cast<void*>(static_cast<uintptr_t>(bound->u1.Function));
+        if (std::strcmp(reinterpret_cast<const char*>(by_name->Name), function) != 0)
+            continue;
+        const std::uint64_t slot = bound->u1.Function;
+        if (slot == names->u1.AddressOfData || !executable(slot))
+            return {true, nullptr};
+        return {true, reinterpret_cast<void*>(static_cast<uintptr_t>(slot))};
     }
-    return nullptr;
+    return {};
 }
 
-// The bound address of an import by name, from the title's import table.
+// An import by name, from the title's import table.
 // larp maps the title with its import directory pointing at the table's
 // empty terminator (it binds the slots itself), so an empty directory is
 // read backwards from there.
-void* find_import(std::uint64_t image_base, const char* function)
+Import find_import(std::uint64_t image_base, const char* function)
 {
     const auto* base = reinterpret_cast<const std::uint8_t*>(static_cast<uintptr_t>(image_base));
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-        return nullptr;
+        return {};
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE)
-        return nullptr;
+        return {};
     const std::uint32_t image_size = nt->OptionalHeader.SizeOfImage;
     const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (dir.VirtualAddress == 0u || dir.VirtualAddress >= image_size)
-        return nullptr;
+        return {};
     const auto* first = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
     if (first->Name != 0u) {
         for (const auto* desc = first; plausible(*desc, image_size); ++desc) {
-            if (void* found = find_in_descriptor(base, image_size, *desc, function))
+            if (const Import found = find_in_descriptor(base, image_size, *desc, function);
+                found.listed)
                 return found;
         }
-        return nullptr;
+        return {};
     }
     constexpr std::uint32_t max_descriptors = 1024u;
     for (std::uint32_t i = 1u; i <= max_descriptors &&
@@ -594,24 +631,39 @@ void* find_import(std::uint64_t image_base, const char* function)
         const auto& desc = first[-static_cast<std::ptrdiff_t>(i)];
         if (!plausible(desc, image_size))
             break;
-        if (void* found = find_in_descriptor(base, image_size, desc, function))
+        if (const Import found = find_in_descriptor(base, image_size, desc, function);
+            found.listed)
             return found;
     }
-    return nullptr;
+    return {};
 }
 
 } // namespace
 
-const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log) noexcept
+const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log,
+                              std::uint32_t import_wait_ms) noexcept
 {
     if (g_installed.load())
         return "already installed";
     g_log = log;
     g_image_base = image_base;
-    const auto load = reinterpret_cast<LoadLibraryExAFn>(find_import(image_base, "LoadLibraryExA"));
-    const auto proc = reinterpret_cast<GetProcAddressFn>(find_import(image_base, "GetProcAddress"));
-    if (!load || !proc)
+    // A runner that maps the title itself may bind its imports after VISE
+    // starts (Jaxe does, about a second later): wait for both slots rather
+    // than call into one that is not code yet.
+    Import load_import = find_import(image_base, "LoadLibraryExA");
+    Import proc_import = find_import(image_base, "GetProcAddress");
+    if (!load_import.listed || !proc_import.listed)
         return "LoadLibraryExA/GetProcAddress not in the title's imports";
+    const ULONGLONG wait_start = GetTickCount64();
+    while (!load_import.address || !proc_import.address) {
+        if (GetTickCount64() - wait_start >= import_wait_ms)
+            return "the title's LoadLibraryExA/GetProcAddress imports are not bound";
+        Sleep(10u);
+        load_import = find_import(image_base, "LoadLibraryExA");
+        proc_import = find_import(image_base, "GetProcAddress");
+    }
+    const auto load = reinterpret_cast<LoadLibraryExAFn>(load_import.address);
+    const auto proc = reinterpret_cast<GetProcAddressFn>(proc_import.address);
     void* runtime = load("xgameruntime.dll", nullptr, 0u);
     if (!runtime)
         return "xgameruntime.dll did not load through the title's loader";
@@ -674,7 +726,7 @@ bool save_blob_installed() noexcept
 
 #else
 
-const char* install_save_blob(std::uint64_t, SaveBlobLog) noexcept
+const char* install_save_blob(std::uint64_t, SaveBlobLog, std::uint32_t) noexcept
 {
     return "the game save API is Windows only";
 }

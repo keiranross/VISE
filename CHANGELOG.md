@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Startup crash when the runner binds the title's imports after VISE starts (`core/src/save_blob.cpp`, #242):** the save blob install took `LoadLibraryExA` and `GetProcAddress` from the title's import table and called them at once. A runner that maps the title itself may fill those slots later (Jaxe with Ultrawide on does, about a second in), and until then a slot holds the address (RVA) of the import's name, not code: `0xc0000005` at that RVA. A slot now counts as bound only when it differs from its lookup entry and points at executable memory; the install waits for both slots (15 s at most, usually no wait at all) and otherwise reports `save blob not installed: the title's LoadLibraryExA/GetProcAddress imports are not bound` instead of calling them. Not specific to one runner. Covered by `unbound_imports` in `vise.offline.core.save_blob` (a made-up title image whose slots are never bound, bound during the wait, and bound from the start).
+
 ---
 
 ## [0.5.0] - 2026-12-13
