@@ -52,7 +52,7 @@ end)
 
 | Function | What it does |
 | :--- | :--- |
-| `T.test(name, fn)` | Adds a test. Tests run in order, starting on the first tick, once every script of the mod has loaded. |
+| `T.test(name, fn)` | Adds a test. Tests run in order, starting on the first tick, once every script of the mod has loaded. A name used twice in a file is reported as `name (2)`. A test that raises something other than a message (`error({ code = 7 })`) fails with what it raised: `raised {code = 7}`. |
 | `T.fake(native, types, ...)` | Makes a native answer with these values from now on. `types` are its return types as in a signature after `->`: `i32`, `u32`, `i64`, `u64`, `f32`, `b`, `h` (a handle, given as a number), `v3` (three numbers or one `{ x, y, z }`), or several (`"b,f32"`). |
 | `T.unfake(native)` / `T.reset()` | Back to zeros for one native / forget every fake and recorded call. |
 | `T.calls(native, signature?)` | The mod's calls to a native since the last reset (the last 64), each a list of its arguments read with the signature's argument types: numbers, booleans, a handle as its number, `v3` as `{ x, y, z }`. |

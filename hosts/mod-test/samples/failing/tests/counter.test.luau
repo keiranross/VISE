@@ -26,3 +26,10 @@ end)
 T.test("tables that differ", function()
     T.equal({ 1, 2, { x = 3 } }, { 1, 2, { x = 4 } })
 end)
+
+T.test("raises a table", function()
+    error({ code = 7 })
+end)
+
+T.test("same name", function() end)
+T.test("same name", function() end)

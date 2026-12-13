@@ -218,12 +218,23 @@ function T.fail(message: string)
     error(message, 2)
 end
 
+local names: { [string]: boolean } = {} -- test names taken so far
+
 -- Adds a test. Tests run in the order they were added, starting on the first tick.
+-- A name used twice gets " (2)" added, so each result line is one test.
 function T.test(name: string, fn: () -> ())
     if started then
         error("vise_test: add tests when the file loads, not while they run", 2)
     end
-    table.insert(cases, { name = tostring(name), fn = fn })
+    -- Two tests with one name would give two result lines nobody can tell apart.
+    local base = tostring(name)
+    local unique, n = base, 1
+    while names[unique] do
+        n += 1
+        unique = string.format("%s (%d)", base, n)
+    end
+    names[unique] = true
+    table.insert(cases, { name = unique, fn = fn })
 end
 
 vise.on_tick(function()
@@ -242,7 +253,8 @@ vise.on_tick(function()
         vise.events.emit("vise_test:result", {
             name = case.name,
             ok = ok,
-            message = if ok then nil else tostring(err),
+            -- error({ code = 7 }) would print as "table: 0x..."; show what it held.
+            message = if ok then nil elseif type(err) == "string" then err else "raised " .. describe(err),
         })
     end
     vise.events.emit("vise_test:done", { passed = passed, failed = failed })
