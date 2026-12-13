@@ -196,7 +196,7 @@ The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `c
 | Interpreter memory quota | `8 MiB` per script VM (counts Luau's object pages, not only live data) |
 | Execution budget | `120,000` VM safepoints per tick handler resume |
 | `WAIT(ms)` / `vise.wait(ms)` range | `0` to `60,000` ms (finite number) |
-| Log budget | `16` buffered messages during init, `16` per tick, `256` bytes max per line |
+| Log budget | `16` buffered messages during init, `16` per tick, `256` bytes max per line. Lines past the budget are dropped, and the next tick logs a warning saying how many. |
 | `vise.storage` per-script JSON file | `64 KiB` max under `<scripts_dir>/.data/<script_stem>.json` |
 | Watched directory | Up to `32` direct regular `.luau` files, `128` total directory entries at the default script limit, `250 ms` debounce |
 

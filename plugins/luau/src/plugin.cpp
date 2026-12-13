@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1096,6 +1097,7 @@ public:
     bool load(const std::string& source, const char* chunk = "=offline Luau");
     void activate();
     void tick(double dt);
+    void report_dropped_logs() noexcept;
     void unload(UnloadReason reason);
     void release_owned_canvases() noexcept;
     void release_gameui_entries() noexcept;
@@ -1479,6 +1481,7 @@ private:
     std::size_t init_log_count_ = 0;
     std::size_t tick_log_count_ = 0;
     std::size_t ui_log_count_ = 0;
+    std::size_t dropped_logs_ = 0; // vise.log lines past a budget, reported on the next tick
     uint64_t perf_ticks_ = 0;
     double perf_last_ms_ = 0.0;
     double perf_max_ms_ = 0.0;
@@ -2098,15 +2101,21 @@ int Script::log(lua_State* vm)
             auto& line = self.init_logs_[self.init_log_count_++];
             std::copy_n(text, length, line.text.data());
             line.length = length;
+        } else {
+            ++self.dropped_logs_;
         }
     } else if (self.ui_bridge_active_ != nullptr) {
         if (self.ui_log_count_ < log_limit) {
             ++self.ui_log_count_;
             self.host_.log(VISE_LOG_INFO, std::string_view(text, length));
+        } else {
+            ++self.dropped_logs_;
         }
     } else if (self.tick_log_count_ < log_limit) {
         ++self.tick_log_count_;
         self.host_.log(VISE_LOG_INFO, std::string_view(text, length));
+    } else {
+        ++self.dropped_logs_;
     }
     return 0;
 }
@@ -3834,9 +3843,29 @@ void Script::unload(UnloadReason reason)
     vise::luau::spatial_stop_all(this);
 }
 
+void Script::report_dropped_logs() noexcept
+{
+    if (dropped_logs_ == 0)
+        return;
+    std::string_view name = chunk_;
+    if (!name.empty() && (name.front() == '@' || name.front() == '='))
+        name.remove_prefix(1);
+    char message[256];
+    const int written = std::snprintf(
+        message, sizeof(message),
+        "%.*s%svise.log dropped %zu line%s: a script may log %zu lines per tick (and %zu while loading, %zu per UI frame)",
+        static_cast<int>(std::min<std::size_t>(name.size(), 96)), name.data(), name.empty() ? "" : ": ",
+        dropped_logs_, dropped_logs_ == 1 ? "" : "s", log_limit, init_logs_.size(), log_limit);
+    dropped_logs_ = 0;
+    if (written > 0)
+        host_.log(VISE_LOG_WARN,
+                  std::string_view(message, std::min(static_cast<std::size_t>(written), sizeof(message) - 1)));
+}
+
 void Script::tick(double dt)
 {
     const auto perf_start = std::chrono::steady_clock::now();
+    report_dropped_logs();
     tick_log_count_ = 0;
     keep_heap_room();
     for (std::size_t vk = 0; vk < input_watched_.size(); ++vk) {

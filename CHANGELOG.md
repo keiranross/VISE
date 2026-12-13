@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **`vise.input` says when it does not know a key, button or axis name (`plugins/luau`):** an unknown name still reads as not pressed (or `0`), but the first use of each one now logs a warning naming the script and the name, so a typo like `just_pressed("F13x")` no longer fails silently. At most 16 names per script are reported; numbers out of range stay silent. Covered by `vise.offline.luau_ecosystem_input`.
+- **`vise.log` says when it drops lines (`plugins/luau`):** lines past the log budget (16 per tick, 16 while loading, 16 per UI frame) were dropped without a trace; the next tick now logs one warning naming the script and how many lines were dropped. Covered by `vise.offline.luau_ecosystem_error_messages`.
 
 ---
 

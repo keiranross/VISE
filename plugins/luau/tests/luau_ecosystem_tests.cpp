@@ -9829,6 +9829,42 @@ bool error_messages_tests()
         CHECK(calls == 1u);
         host.plugin.stop();
     }
+
+    // Part 6: lines past the vise.log budget are not dropped silently: the next tick says how many.
+    {
+        Host host;
+        CHECK(host.start());
+        CHECK(host.queue(R"(
+            for i = 1, 18 do vise.log("init " .. i) end
+            local first = true
+            vise.on_tick(function()
+                if first then
+                    first = false
+                    for i = 1, 20 do vise.log("tick " .. i) end
+                end
+            end)
+        )") == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.core.dispatch(0.016) == VISE_OK);
+        CHECK(host.logs.reload_failures == 0 && host.logs.tick_failures == 0);
+        const auto count_infos = [&](std::string_view prefix) {
+            return std::count_if(host.logs.infos.begin(), host.logs.infos.end(),
+                                 [&](const std::string& line) { return line.starts_with(prefix); });
+        };
+        CHECK(count_infos("init ") == 16);
+        CHECK(count_infos("tick ") == 16);
+        const auto warned = [&](std::string_view text) {
+            return std::count_if(host.logs.warns.begin(), host.logs.warns.end(), [&](const std::string& line) {
+                return line.find(text) != std::string::npos;
+            });
+        };
+        CHECK(warned("vise.log dropped 2 lines") == 1);
+        CHECK(warned("vise.log dropped 4 lines") == 1);
+        CHECK(warned("may log 16 lines per tick") == 2);
+        CHECK(warned("vise.log dropped") == 2); // nothing more once the script logs within budget
+        host.plugin.stop();
+    }
     return true;
 }
 
