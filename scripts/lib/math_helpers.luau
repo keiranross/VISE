@@ -63,10 +63,14 @@ end
 
 -- Rounds `v` to the nearest integer (half away from zero).
 function MathHelpers.round(v: number): number
+    -- Compare the fraction instead of adding 0.5: v + 0.5 can itself round (0.49999999999999994
+    -- becomes 1.0, and past 2^52 odd integers move to the next even one).
     if v >= 0 then
-        return math.floor(v + 0.5)
+        local whole = math.floor(v)
+        return if v - whole >= 0.5 then whole + 1 else whole
     end
-    return math.ceil(v - 0.5)
+    local whole = math.ceil(v)
+    return if whole - v >= 0.5 then whole - 1 else whole
 end
 
 -- Squared Euclidean distance between two 3D points.
