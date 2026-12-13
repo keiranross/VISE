@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string_view>
+#include <type_traits>
 
 namespace vise {
 
@@ -360,6 +362,7 @@ public:
     [[nodiscard]] bool has_overlay_draw() const noexcept { return has_capability("overlay_draw"); }
     [[nodiscard]] bool has_keyboard() const noexcept { return has_capability("keyboard"); }
     [[nodiscard]] bool has_pause_menu() const noexcept { return has_capability("pause_menu"); }
+    [[nodiscard]] bool has_hooks() const noexcept { return has_capability("hooks"); }
 
     vise_status_t register_script(vise_script_fn fn, void *user,
                                   vise_handle_t *out_handle) const noexcept
@@ -475,6 +478,48 @@ public:
             !api_->return_to_pause_entry)
             return VISE_ERR_NOT_SUPPORTED;
         return api_->return_to_pause_entry(api_->ctx, handle);
+    }
+
+    vise_status_t register_hook(const vise_hook_desc_v1 *desc,
+                                vise_handle_t *out_handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, register_hook), sizeof(api_->register_hook)) ||
+            !api_->register_hook)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->register_hook(api_->ctx, desc, out_handle);
+    }
+
+    /* Hooks the game function at target_rva (an offset from the game image
+     * base). Fn is the function's own type, for example `int64_t(void *, int)`:
+     * detour is called in its place, and *original, if given, receives the way
+     * to call the function as it was. expected optionally names the bytes the
+     * function must start with. */
+    template <typename Fn>
+    vise_status_t register_hook(uint64_t target_rva, Fn *detour,
+                                std::type_identity_t<Fn> **original,
+                                vise_handle_t *out_handle,
+                                std::span<const uint8_t> expected = {}) const noexcept
+    {
+        static_assert(std::is_function_v<Fn>, "Fn must be a function type");
+        vise_hook_desc_v1 desc{};
+        desc.size = sizeof(desc);
+        desc.target_rva = target_rva;
+        desc.detour = std::bit_cast<void *>(detour);
+        desc.original = reinterpret_cast<void **>(original);
+        desc.expected = expected.data();
+        desc.expected_len = expected.size() > VISE_HOOK_MAX_EXPECTED_BYTES
+                                ? VISE_HOOK_MAX_EXPECTED_BYTES + 1u
+                                : static_cast<uint32_t>(expected.size());
+        return register_hook(&desc, out_handle);
+    }
+
+    vise_status_t unregister_hook(vise_handle_t handle) const noexcept
+    {
+        if (!has_slot(offsetof(vise_host_api_v1, unregister_hook),
+                      sizeof(api_->unregister_hook)) ||
+            !api_->unregister_hook)
+            return VISE_ERR_NOT_SUPPORTED;
+        return api_->unregister_hook(api_->ctx, handle);
     }
 
 private:

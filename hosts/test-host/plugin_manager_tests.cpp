@@ -1,6 +1,7 @@
 #include <vise.hpp>
 
 #include "fixtures.hpp"
+#include "hook_test_page.hpp"
 #include <vise/offline_plugin_manager.hpp>
 
 #include <chrono>
@@ -450,10 +451,62 @@ int test_symlink_and_duplicate_load_rejection()
 
 int run_plugin_reload_test(std::string_view scenario);
 
+#if VISE_TEST_WIN64
+// A plugin that has hooked a game function stays loaded when it is unloaded:
+// the game may still be inside its detour. A plugin that has not is released.
+int test_hooking_plugin_stays_loaded()
+{
+    ScopedTempDir temp_dir;
+    if (!temp_dir.create("vise-plugin-manager-hook-test"))
+        return fail("could not create temporary test directory");
+    const auto hook_path = temp_dir.path() / "01-hooks.asi";
+    const auto other_path = temp_dir.path() / "02-c-abi.asi";
+    if (!copy_fixture(hook_fixture, hook_path) || !copy_fixture(c_fixture, other_path))
+        return fail("could not copy plugin fixtures into temporary directory");
+
+    // The stand-in game image: one function at its start, rax = rcx + rdx + r8.
+    static constexpr uint8_t sum_code[] = {0x48, 0x89, 0xC8, 0x48, 0x01, 0xD0,
+                                           0x4C, 0x01, 0xC0, 0xC3};
+    hook_test::CodePage image;
+    if (!image.allocate())
+        return fail("could not allocate the stand-in game image");
+    std::memcpy(image.bytes, sum_code, sizeof(sum_code));
+    if (!image.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READ))
+        return fail("could not make the stand-in game image executable");
+    using SumFn = int64_t (*)(int64_t, int64_t, int64_t);
+    const auto sum = hook_test::void_to_fn_ptr<SumFn>(image.bytes);
+
+    FixtureLogs logs;
+    Core core(capture_log, &logs);
+    core.set_target_image(reinterpret_cast<uint64_t>(image.bytes), hook_test::CodePage::size,
+                          0x1234u, "test");
+    core.set_hooks_enabled(true);
+    PluginManager manager(core);
+
+    if (manager.load_directory(temp_dir.path()).loaded != 2 || core.hook_count() != 1u)
+        return fail("the hook fixture did not load and hook the function");
+    if (sum(1, 2, 3) != 106)
+        return fail("the hook fixture's detour is not in place");
+
+    manager.unload_all();
+    if (core.hook_count() != 0u || sum(1, 2, 3) != 6)
+        return fail("unload_all left the plugin's hook in place");
+    if (!module_resident(hook_path))
+        return fail("a module that had hooked the game was unloaded");
+    if (module_resident(other_path) != loader_keeps_modules_mapped())
+        return fail("a module without hooks was not released");
+    return 0;
+}
+#endif
+
 int main(int argc, char** argv)
 {
     if (argc == 2)
         return run_plugin_reload_test(argv[1]);
+#if VISE_TEST_WIN64
+    if (const int status = test_hooking_plugin_stays_loaded(); status != 0)
+        return status;
+#endif
     if (const int status = test_directory_load_and_isolation(); status != 0)
         return status;
     if (const int status = test_non_regular_and_extension_filtering(); status != 0)

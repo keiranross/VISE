@@ -1,6 +1,7 @@
 #pragma once
 
 #include <vise.h>
+#include <vise/entry_hook.hpp>
 #include <vise/fault_guard.hpp>
 #include <vise/fiber_scheduler.hpp>
 #include <vise/native_registry.hpp>
@@ -29,6 +30,7 @@ public:
     static constexpr std::size_t hud_capacity = 16;
     static constexpr std::size_t key_capacity = 16;
     static constexpr std::size_t pause_capacity = 8;
+    static constexpr std::size_t hook_capacity = 128;
     static constexpr std::size_t max_ui_tab_name = 64;
     static constexpr std::size_t max_pause_label = VISE_PAUSE_ENTRY_MAX_LABEL_BYTES;
     static constexpr std::size_t max_event_name = VISE_EVENT_MAX_NAME_BYTES;
@@ -95,6 +97,7 @@ public:
     std::size_t hud_count() const noexcept;
     std::size_t key_count() const noexcept;
     std::size_t pause_entry_count() const noexcept;
+    std::size_t hook_count() const noexcept;
     void log(vise_log_level_t level, std::string_view message) const noexcept;
 
     // Emit a host-originated event over the ABI 1.3 event bus. Safe from any thread;
@@ -150,6 +153,13 @@ public:
     // Clears any active custom page flags when the game rebuilds the pause list.
     void notify_pause_menu_rebuilt() noexcept;
 
+    // Game function hooks (ABI 1.6, "hooks" capability). Off until the host
+    // turns them on, which only a host running inside the game should do: a
+    // hook patches the code at the target image's address in this process.
+    // hooks_enabled() also needs a target image and Windows x64.
+    void set_hooks_enabled(bool enabled) noexcept;
+    bool hooks_enabled() const noexcept;
+
     class Plugin {
     public:
         explicit Plugin(Core& core) noexcept;
@@ -167,6 +177,10 @@ public:
         const StartDiagnostic& start_diagnostic() const noexcept;
         const vise::core::FaultReport& last_fault() const noexcept;
         bool faulted() const noexcept;
+        // True once this session has hooked a game function. From then on the
+        // game may be inside one of its detours at any moment, also after the
+        // hook is removed, so its module has to stay loaded.
+        bool used_hooks() const noexcept;
 
     private:
         friend class Core;
@@ -213,6 +227,9 @@ public:
         static vise_status_t VISE_CALL set_pause_page_active(void*, vise_handle_t,
                                                              int32_t) noexcept;
         static vise_status_t VISE_CALL return_to_pause_entry(void*, vise_handle_t) noexcept;
+        static vise_status_t VISE_CALL register_hook(void*, const vise_hook_desc_v1*,
+                                                     vise_handle_t*) noexcept;
+        static vise_status_t VISE_CALL unregister_hook(void*, vise_handle_t) noexcept;
 
         Core& core_;
         const vise_host_api_v1 api_;
@@ -221,6 +238,7 @@ public:
         vise::core::FaultReport last_fault_{};
         vise_plugin_shutdown_fn shutdown_ = nullptr;
         std::atomic<State> state_{State::stopped};
+        std::atomic<bool> used_hooks_{false};
         uint32_t active_callback_depth_ = 0u;
         uint32_t async_inflight_ = 0u; // HUD/key callbacks running; guarded by async_inflight_mutex_
     };
@@ -301,6 +319,13 @@ private:
         std::size_t label_len = 0;
     };
 
+    struct HookSlot {
+        Plugin* owner = nullptr; // null with the hook still installed: its plugin is gone
+        uint32_t generation = 0;
+        uint64_t rva = 0;
+        vise::core::EntryHook hook;
+    };
+
     struct AsyncFault {
         Plugin* owner = nullptr;
         const char* prefix = nullptr;
@@ -327,6 +352,12 @@ private:
     uint32_t erase_pause_locked(PauseSlot& slot) noexcept;
     void remove_backend_rows(const std::array<uint32_t, pause_capacity>& rows,
                              std::size_t count) noexcept;
+    HookSlot* find_hook_locked(vise_handle_t handle) noexcept;
+    vise_handle_t hook_handle_for_slot(const HookSlot& slot) const noexcept;
+    vise_status_t add_hook(Plugin& owner, const vise_hook_desc_v1& desc,
+                           vise_handle_t& handle) noexcept;
+    vise_status_t remove_hook(Plugin& owner, vise_handle_t handle) noexcept;
+    void remove_hooks(Plugin& owner) noexcept;
     void record_async_fault(Plugin* owner, const char* prefix,
                             const vise::core::FaultReport& report) noexcept;
     void drain_async_faults() noexcept;
@@ -394,6 +425,10 @@ private:
     uint32_t next_synthetic_pause_row_id_ = 1u;
     bool pause_menu_enabled_ = false;
     PauseMenuBackend pause_backend_{};
+    mutable std::mutex hook_mutex_;
+    std::array<HookSlot, hook_capacity> hook_slots_{};
+    std::size_t hook_count_ = 0;
+    std::atomic<bool> hooks_enabled_{false};
     mutable std::mutex async_fault_mutex_;
     std::vector<AsyncFault> async_faults_;
     std::mutex async_inflight_mutex_;

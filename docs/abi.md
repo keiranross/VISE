@@ -2,7 +2,7 @@
 
 The public interface is `sdk/include/vise.h`. `vise.hpp` is a header-only C++20 wrapper over the same types. Nothing in the wrapper crosses a DLL boundary as a C++ object: no STL containers, no exceptions, no vtables of our own.
 
-Current version: **1.4** (`VISE_ABI_MAJOR = 1`, `VISE_ABI_MINOR = 4`). ABI 1.4 is strictly append-only and remains backward compatible with compiled ABI 1.0–1.3 plugins. The CMake SDK package version follows the project release. See the [offline release checklist](offline-release-checklist.md) for the package and export checks, and [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md) for the full native dispatch contract.
+Current version: **1.6** (`VISE_ABI_MAJOR = 1`, `VISE_ABI_MINOR = 6`). ABI 1.6 is strictly append-only and remains backward compatible with compiled ABI 1.0–1.5 plugins. The CMake SDK package version follows the project release. See the [offline release checklist](offline-release-checklist.md) for the package and export checks, and [Natives & Interface Invocation (ABI 1.1)](natives-abi-1.1.md) for the full native dispatch contract.
 
 ## Game UI bridge
 
@@ -78,10 +78,15 @@ ABI 1.5 appends native pause menu callbacks directly after `unregister_key` on `
 - `set_pause_page_active(ctx, handle, active)` — marks the entry's custom settings page active (`1`) or inactive (`0`). While active, pause menu router commands (`vise_pause_command_v1`) are delivered to `on_command` first; returning non-zero consumes the command, and returning `0` passes it through to VISE and the game as usual. Only one entry may hold active page ownership at a time.
 - `return_to_pause_entry(ctx, handle)` — closes the entry's active settings page and restores pause menu focus to the same entry without unpausing the game (when called from `on_command` on Back/B, return non-zero to consume the Back command).
 
+ABI 1.6 appends game function hooks directly after `return_to_pause_entry` on `vise_host_api_v1` (`"hooks"` capability, Windows x64 inside the game only; see [Game function hooks](hooks.md)):
+
+- `register_hook(ctx, desc, out_handle)` — puts the plugin's `detour` in front of the game function at `desc->target_rva` (`vise_hook_desc_v1`: an offset from the matched game image base, a `detour` with the function's exact signature, an optional `original` output that receives the way to call the function as it was, and optional `expected` bytes the function must start with). The host works out which instructions to move, rewrites relative branches and RIP-relative operands, and refuses a function it cannot move safely (`VISE_ERR_NOT_SUPPORTED`), one that does not start with the expected bytes (`VISE_ERR_NOT_FOUND`), and one a plugin already hooks (`VISE_ERR_ALREADY_REGISTERED`). Safe from any thread. Detours run on the game's calling thread, outside the fault guard.
+- `unregister_hook(ctx, handle)` — restores the function (`VISE_ERR_UNAVAILABLE` if it cannot be restored right now; the hook then stays in place). A plugin's hooks are removed automatically on shutdown, hot reload and fault quarantine, before `vise_plugin_shutdown` runs, and a module that has registered a hook stays loaded for the life of the process.
+
 Arguments and return values cross `invoke_native` and `invoke_interface` through the fixed-capacity, allocation-free `vise_native_ctx_v1` struct (`size`, `arg_count` up to `VISE_NATIVE_MAX_ARGS = 16`, `return_count` up to `VISE_NATIVE_MAX_RETURNS = 4`, `flags = 0`, `args[16]`, `returns[4]`). Each 64-bit slot matches an 8-byte RAGE script stack cell (16-byte entity handles and 3D vectors span 2 consecutive slots). Plugins must check `query_capability("natives")` before calling native APIs and may call `invoke_native` / `invoke_interface` only on the active script thread (`VISE_ERR_UNAVAILABLE` during init, overlay UI dispatch, and shutdown). See [docs/natives-abi-1.1.md](natives-abi-1.1.md) for slot encoding rules and error codes.
 
 `ctx` is an opaque host pointer. Pass it back as the first argument of every function in the vtable. The C++ `vise::Host` wrapper (along with `vise::NativeCall`) does this for you. The host table and its context stay valid through plugin shutdown and until all registered callbacks have been cleared.
 
 ## What does not belong here
 
-Raw pointers into the game image, engine `scrNativeCallContext` layouts, and internal engine types stay behind the host. Native and interface calls cross the boundary strictly through the explicit ABI 1.1 vtable functions and `vise_native_ctx_v1`, never as raw pointers into the game binary.
+Raw pointers into the game image, engine `scrNativeCallContext` layouts, and internal engine types stay behind the host. A hook names its function by an offset from the image base (`target_rva`), not by a pointer. Native and interface calls cross the boundary strictly through the explicit ABI 1.1 vtable functions and `vise_native_ctx_v1`, never as raw pointers into the game binary.

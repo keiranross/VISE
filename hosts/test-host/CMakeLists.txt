@@ -94,13 +94,17 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.native_abi_regression COMMAND vise_native_abi_regression_tests)
     set_tests_properties(vise.offline.core.native_abi_regression PROPERTIES TIMEOUT 20)
 
-    foreach(hook IN ITEMS call_hook jump_hook)
+    foreach(hook IN ITEMS call_hook entry_hook jump_hook plugin_hook)
         add_executable(vise_${hook}_tests ${hook}_tests.cpp)
         target_link_libraries(vise_${hook}_tests PRIVATE vise::offline_core)
         vise_offline_warnings(vise_${hook}_tests)
         add_test(NAME vise.offline.core.${hook} COMMAND vise_${hook}_tests)
         set_tests_properties(vise.offline.core.${hook} PROPERTIES TIMEOUT 15)
     endforeach()
+    # These two patch code a few hundred times, and every patch stops all the
+    # process's threads for a moment, so they need longer than the others.
+    set_tests_properties(vise.offline.core.entry_hook vise.offline.core.plugin_hook
+                         PROPERTIES TIMEOUT 60)
 
     add_executable(vise_inline_hook_tests inline_hook_tests.cpp)
     target_link_libraries(vise_inline_hook_tests PRIVATE vise::offline_core)
@@ -358,6 +362,15 @@ if(TARGET hello_asi)
     )
     vise_offline_warnings(vise_fault_tick_fixture)
 
+    add_library(vise_hook_fixture SHARED hook_fixture.cpp)
+    target_link_libraries(vise_hook_fixture PRIVATE vise::sdk_cpp)
+    set_target_properties(vise_hook_fixture PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "hook-fixture"
+        SUFFIX ".asi"
+    )
+    vise_offline_warnings(vise_hook_fixture)
+
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/fixtures.hpp" CONTENT [=[
 #pragma once
 constexpr auto hello_fixture = u8R"vise($<TARGET_FILE:hello_asi>)vise";
@@ -367,6 +380,7 @@ constexpr auto missing_export_fixture = u8R"vise($<TARGET_FILE:vise_missing_expo
 constexpr auto incompatible_abi_fixture = u8R"vise($<TARGET_FILE:vise_incompatible_abi_fixture>)vise";
 constexpr auto incompatible_minor_fixture = u8R"vise($<TARGET_FILE:vise_incompatible_minor_fixture>)vise";
 constexpr auto ui_fixture = u8R"vise($<TARGET_FILE:vise_ui_fixture>)vise";
+constexpr auto hook_fixture = u8R"vise($<TARGET_FILE:vise_hook_fixture>)vise";
 ]=])
 
     add_executable(vise_offline_smoke main.cpp)
@@ -404,6 +418,7 @@ constexpr auto ui_fixture = u8R"vise($<TARGET_FILE:vise_ui_fixture>)vise";
             vise_c_abi_fixture
             vise_missing_export_fixture
             vise_incompatible_abi_fixture
+            vise_hook_fixture
         )
         vise_offline_warnings(vise_plugin_manager_tests)
         add_test(NAME vise.offline.plugin_manager COMMAND vise_plugin_manager_tests)

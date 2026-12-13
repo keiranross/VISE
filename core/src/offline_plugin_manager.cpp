@@ -501,10 +501,11 @@ void PluginManager::poll(Clock::time_point now)
 
 void PluginManager::release_generation(std::unique_ptr<Generation> generation) noexcept
 {
-    if (!generation || !generation->session.faulted())
+    if (!generation || !(generation->session.faulted() || generation->session.used_hooks()))
         return;
 
-    // A quarantined module may have left native threads or callbacks behind.
+    // A quarantined module may have left native threads or callbacks behind,
+    // and the game may still be inside a detour of a module that hooked it.
     // Retain both its code and its stopped host API for the life of the process.
     static std::atomic<Generation*> pinned{nullptr};
     auto* entry = generation.release();

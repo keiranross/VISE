@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 5
+#define VISE_ABI_MINOR 6
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -223,6 +223,32 @@ typedef struct vise_pause_entry_desc_v1 {
     vise_pause_command_fn on_command; /* Optional: command handler while page active */
     void *user;                       /* Opaque pointer passed to callbacks */
 } vise_pause_entry_desc_v1;
+
+/* A hook on one function of the matched game image (ABI 1.6, "hooks"
+ * capability). The function is named by its offset from the image base
+ * (target_image), so no pointer into the game crosses this boundary.
+ *
+ * detour is called in place of the function, on whatever thread the game
+ * calls it from and outside the host's fault guard. It must take the
+ * function's exact arguments and calling convention. *original receives an
+ * address with that same signature that runs the function as it was; it is
+ * written before the hook goes live and stays callable for the life of the
+ * process, after unregister_hook too.
+ *
+ * expected is an optional check that the function is the one the plugin was
+ * built for: registration fails unless the function starts with those bytes. */
+#define VISE_HOOK_MAX_EXPECTED_BYTES 32u
+
+typedef struct vise_hook_desc_v1 {
+    uint32_t size;           /* Must be sizeof(vise_hook_desc_v1) */
+    uint32_t flags;          /* Reserved; must be 0 in ABI 1.6 */
+    uint64_t target_rva;     /* Function entry, relative to the game image base */
+    void *detour;            /* Required: called instead of the function */
+    void **original;         /* Optional: receives the way to call the original */
+    const uint8_t *expected; /* Optional: bytes the function must start with */
+    uint32_t expected_len;   /* 0, or 1..VISE_HOOK_MAX_EXPECTED_BYTES */
+    uint32_t reserved;       /* Must be 0 */
+} vise_hook_desc_v1;
 
 /* Fixed-capacity, allocation-free call context for ABI 1.1 native and
  * typed interface calls. Each 64-bit slot matches an 8-byte RAGE script
@@ -431,6 +457,34 @@ typedef struct vise_host_api_v1 {
      * pause menu entry without unpausing the game. Safe to call from
      * on_command (return non-zero to consume Back/B) or from a script tick. */
     vise_status_t (VISE_CALL *return_to_pause_entry)(
+        void *ctx,
+        vise_handle_t handle);
+
+    /* --- Appended in ABI 1.6 --- */
+
+    /* Hook a function of the matched game image ("hooks" capability; Windows
+     * x64 only). Safe from any thread. Removed automatically on plugin
+     * shutdown or fault quarantine, before vise_plugin_shutdown runs.
+     *
+     * VISE_ERR_INVALID_ARG: a bad descriptor, an offset outside the image, or
+     * a target or detour that is not executable memory.
+     * VISE_ERR_NOT_FOUND: the function does not start with the expected bytes.
+     * VISE_ERR_NOT_SUPPORTED: no "hooks" capability, or the function's first
+     * instructions cannot be moved (the log says why).
+     * VISE_ERR_ALREADY_REGISTERED: a plugin already hooks this function.
+     * VISE_ERR_OUT_OF_MEMORY: no free hook, or no memory near the function.
+     * VISE_ERR_UNAVAILABLE: the hook could not be written just now; retry. */
+    vise_status_t (VISE_CALL *register_hook)(
+        void *ctx,
+        const vise_hook_desc_v1 *desc,
+        vise_handle_t *out_handle);
+
+    /* Remove a hook previously created by register_hook. A call already inside
+     * the detour still finishes there. VISE_ERR_UNAVAILABLE means the function
+     * could not be restored just now (something else patched over the hook, or
+     * a thread is inside it); the hook stays in place and the handle stays
+     * valid. */
+    vise_status_t (VISE_CALL *unregister_hook)(
         void *ctx,
         vise_handle_t handle);
 } vise_host_api_v1;

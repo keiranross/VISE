@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -298,6 +299,23 @@ std::size_t Core::pause_entry_count() const noexcept
     return pause_count_;
 }
 
+std::size_t Core::hook_count() const noexcept
+{
+    std::scoped_lock lock(hook_mutex_);
+    return hook_count_;
+}
+
+void Core::set_hooks_enabled(bool enabled) noexcept
+{
+    hooks_enabled_.store(enabled, std::memory_order_release);
+}
+
+bool Core::hooks_enabled() const noexcept
+{
+    return hooks_enabled_.load(std::memory_order_acquire) && has_target_image() &&
+           vise::core::EntryHook::supported();
+}
+
 void Core::set_pause_menu_backend(const PauseMenuBackend* backend) noexcept
 {
     std::scoped_lock lock(pause_mutex_);
@@ -496,6 +514,7 @@ void Core::clear(Plugin& owner) noexcept
         }
     }
     remove_backend_rows(removed_pause_rows, removed_pause_count);
+    remove_hooks(owner);
     {
         std::scoped_lock lock(async_fault_mutex_);
         std::erase_if(async_faults_,
@@ -808,6 +827,133 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
     ++pause_count_;
     handle = pause_handle_for_slot(*available);
     return VISE_OK;
+}
+
+Core::HookSlot* Core::find_hook_locked(vise_handle_t handle) noexcept
+{
+    constexpr auto first_hook_id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity +
+        key_capacity + pause_capacity + 1);
+    if (handle.id < first_hook_id || handle.id - first_hook_id >= hook_capacity)
+        return nullptr;
+
+    auto& slot = hook_slots_[handle.id - first_hook_id];
+    if (!slot.owner || slot.generation != handle.generation)
+        return nullptr;
+    return &slot;
+}
+
+vise_handle_t Core::hook_handle_for_slot(const HookSlot& slot) const noexcept
+{
+    const auto index = static_cast<std::size_t>(&slot - hook_slots_.data());
+    const auto id = static_cast<uint32_t>(
+        tick_capacity + ui_capacity + event_capacity + script_capacity + hud_capacity +
+        key_capacity + pause_capacity + 1 + index);
+    return {id, slot.generation};
+}
+
+vise_status_t Core::add_hook(Plugin& owner, const vise_hook_desc_v1& desc,
+                             vise_handle_t& handle) noexcept
+{
+    using vise::core::EntryHookResult;
+    if (!hooks_enabled())
+        return VISE_ERR_NOT_SUPPORTED;
+    // The whole 5-byte jump has to lie inside the image.
+    if (desc.target_rva >= target_image_size_ ||
+        target_image_size_ - desc.target_rva < vise::core::EntryPlan::patch_len)
+        return VISE_ERR_INVALID_ARG;
+    void* const target =
+        reinterpret_cast<void*>(static_cast<std::uintptr_t>(target_base_address_ + desc.target_rva));
+
+    EntryHookResult result = EntryHookResult::ok;
+    const char* reason = nullptr;
+    {
+        std::scoped_lock lock(hook_mutex_);
+        // The plugin's own stop takes this lock after it leaves the running state.
+        const auto state = owner.state_.load(std::memory_order_acquire);
+        if (state != Plugin::State::starting && state != Plugin::State::running)
+            return VISE_ERR_UNAVAILABLE;
+
+        HookSlot* available = nullptr;
+        for (auto& slot : hook_slots_) {
+            if (slot.hook.installed() && slot.rva == desc.target_rva) {
+                // A hook left behind by a stopped plugin gets one more try at removal.
+                if (slot.owner || !slot.hook.uninstall())
+                    return VISE_ERR_ALREADY_REGISTERED;
+            }
+            if (!available && !slot.hook.installed() &&
+                slot.generation < std::numeric_limits<uint32_t>::max())
+                available = &slot;
+        }
+        if (!available)
+            return VISE_ERR_OUT_OF_MEMORY;
+
+        result = available->hook.install(target, desc.detour, {desc.expected, desc.expected_len},
+                                         desc.original, &reason);
+        if (result == EntryHookResult::ok) {
+            ++available->generation;
+            available->owner = &owner;
+            available->rva = desc.target_rva;
+            ++hook_count_;
+            handle = hook_handle_for_slot(*available);
+            owner.used_hooks_.store(true, std::memory_order_release);
+        }
+    }
+
+    if (reason != nullptr) {
+        char message[224];
+        std::snprintf(message, sizeof(message), "hook at image+0x%llx %s: %s",
+                      static_cast<unsigned long long>(desc.target_rva),
+                      result == EntryHookResult::ok ? "installed, but" : "refused", reason);
+        log(VISE_LOG_WARN, message);
+    }
+    switch (result) {
+    case EntryHookResult::ok:           return VISE_OK;
+    case EntryHookResult::bad_address:  return VISE_ERR_INVALID_ARG;
+    case EntryHookResult::bytes_differ: return VISE_ERR_NOT_FOUND;
+    case EntryHookResult::unsupported:  return VISE_ERR_NOT_SUPPORTED;
+    case EntryHookResult::no_memory:    return VISE_ERR_OUT_OF_MEMORY;
+    case EntryHookResult::busy:         return VISE_ERR_UNAVAILABLE;
+    }
+    return VISE_ERR_INTERNAL;
+}
+
+vise_status_t Core::remove_hook(Plugin& owner, vise_handle_t handle) noexcept
+{
+    std::scoped_lock lock(hook_mutex_);
+    auto* slot = find_hook_locked(handle);
+    if (!slot || slot->owner != &owner)
+        return VISE_ERR_NOT_FOUND;
+    if (!slot->hook.uninstall())
+        return VISE_ERR_UNAVAILABLE;
+    slot->owner = nullptr;
+    --hook_count_;
+    return VISE_OK;
+}
+
+void Core::remove_hooks(Plugin& owner) noexcept
+{
+    std::size_t left_behind = 0u;
+    {
+        std::scoped_lock lock(hook_mutex_);
+        for (auto& slot : hook_slots_) {
+            if (slot.owner != &owner)
+                continue;
+            // A hook that will not come out stays installed with no owner. Its
+            // detour stays loaded (see Plugin::used_hooks), so this is safe.
+            if (!slot.hook.uninstall())
+                ++left_behind;
+            slot.owner = nullptr;
+            --hook_count_;
+        }
+    }
+    if (left_behind != 0u) {
+        char message[128];
+        std::snprintf(message, sizeof(message),
+                      "%zu hook(s) of a stopped plugin could not be removed and stay in place",
+                      left_behind);
+        log(VISE_LOG_WARN, message);
+    }
 }
 
 vise_status_t Core::remove_pause_entry(Plugin& owner, vise_handle_t handle) noexcept
@@ -1689,6 +1835,8 @@ void Core::drain_async_callbacks(Plugin& owner) noexcept
         }
     }
     remove_backend_rows(removed_pause_rows, removed_pause_count);
+    // The game stops entering the plugin's detours before its shutdown runs.
+    remove_hooks(owner);
     // A callback of this plugin running further up this thread's stack cannot finish first.
     const uint32_t own = own_async_frames(&owner);
     std::unique_lock lock(async_inflight_mutex_);
@@ -1711,7 +1859,8 @@ Core::Plugin::Plugin(Core& core) noexcept
            register_script, unregister_script, script_wait,
            register_hud, unregister_hud, register_key, unregister_key,
            register_pause_entry, unregister_pause_entry,
-           set_pause_page_active, return_to_pause_entry}
+           set_pause_page_active, return_to_pause_entry,
+           register_hook, unregister_hook}
 {
 }
 
@@ -1889,6 +2038,11 @@ bool Core::Plugin::faulted() const noexcept
     return last_fault_.faulted;
 }
 
+bool Core::Plugin::used_hooks() const noexcept
+{
+    return used_hooks_.load(std::memory_order_acquire);
+}
+
 void VISE_CALL Core::Plugin::log(void* ctx, vise_log_level_t level, vise_str_view_t message) noexcept
 {
     if (!ctx)
@@ -1951,7 +2105,8 @@ vise_status_t VISE_CALL Core::Plugin::query(void* ctx, vise_str_view_t name, int
                        (capability == "overlay" || capability == "overlay_draw")) ||
                       (plugin.core_.native_registry_ != nullptr && capability == "natives") ||
                       (plugin.core_.has_target_image() && capability == "target_image") ||
-                      (plugin.core_.pause_menu_enabled() && capability == "pause_menu"));
+                      (plugin.core_.pause_menu_enabled() && capability == "pause_menu") ||
+                      (plugin.core_.hooks_enabled() && capability == "hooks"));
     return VISE_OK;
 }
 
@@ -2351,6 +2506,33 @@ vise_status_t VISE_CALL Core::Plugin::return_to_pause_entry(
     if (st != State::starting && st != State::running)
         return VISE_ERR_UNAVAILABLE;
     return plugin.core_.update_pause_page_state(plugin, handle, false, true);
+}
+
+vise_status_t VISE_CALL Core::Plugin::register_hook(void* ctx, const vise_hook_desc_v1* desc,
+                                                    vise_handle_t* out) noexcept
+{
+    if (out)
+        *out = {};
+    if (!ctx || !desc || !out)
+        return VISE_ERR_INVALID_ARG;
+    if (desc->size < sizeof(vise_hook_desc_v1) || desc->flags != 0u || desc->reserved != 0u ||
+        !desc->detour || desc->expected_len > VISE_HOOK_MAX_EXPECTED_BYTES ||
+        (desc->expected_len != 0u && !desc->expected))
+        return VISE_ERR_INVALID_ARG;
+
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    const auto st = plugin.state_.load(std::memory_order_acquire);
+    if (st != State::starting && st != State::running)
+        return VISE_ERR_UNAVAILABLE;
+    return plugin.core_.add_hook(plugin, *desc, *out);
+}
+
+vise_status_t VISE_CALL Core::Plugin::unregister_hook(void* ctx, vise_handle_t handle) noexcept
+{
+    if (!ctx)
+        return VISE_ERR_INVALID_ARG;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    return plugin.core_.remove_hook(plugin, handle);
 }
 
 } // namespace vise::offline

@@ -4940,6 +4940,8 @@ private:
             vise::offline::Core core(&CoreRuntime::plugin_log_sink, this, config.enable_overlay);
             core.set_target_image(matched_base, match->identity.image_size,
                                   match->identity.coff_timestamp, matched_profile->build);
+            // This core runs inside the game it matched, so plugins may hook it.
+            core.set_hooks_enabled(true);
             core.set_menu_open(g_external_menu_open.load(std::memory_order_acquire));
             struct ActiveCoreGuard {
                 explicit ActiveCoreGuard(vise::offline::Core* ptr) noexcept

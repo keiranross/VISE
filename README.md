@@ -514,6 +514,8 @@ cmake --install build/sdk --prefix "C:/path/to/VISE-SDK"
 - [Loose-File VFS & Stream Override Loader (`vise-vfs.asi`)](plugins/vise-vfs/README.md) — Layer 1 `mods/<mount>/<path>` mount overrides + Layer 2 `mods/stream/` single-file streaming overrides & add-on assets (zero `.rpf` copying)
 - [Luau Mod Starter Pack & Helper Library](scripts/examples/README.md) — [`scripts/lib/`](scripts/lib/) stdlib + all showcase `.luau` mods and hotkeys
 - [Native Game UI Reference (`vise_gameui_api_v1` / `vise.gameui`)](docs/ui/README.md) — Native HUD notices, prompts, pictures, alert pages, pause/settings rows, phone wallpaper/apps, and radio wheel integration
+- [Game Function Hooks (C ABI 1.6)](docs/hooks.md) — `register_hook` / `unregister_hook`: put a C/C++ detour in front of a game function by its image offset, with expected-byte checks and automatic removal
+- [C++20 Game Function Hook Example](examples/cpp-hook-mod/README.md) — Standalone C++20 `.asi` that hooks the `MISC::GET_GAME_TIMER` handler and counts the game's calls to it
 - [C++20 Native Mod Template](examples/cpp-native-mod/README.md) — Standalone C++20 `.asi` template with `<vise_game.hpp>` and `<vise_natives.hpp>`
 - [C++20 Telemetry HUD Example](examples/cpp-telemetry-hud/README.md) — Standalone zero-ImGui C++20 telemetry HUD with radian->compass math, Leonida regions, and unit tests
 - [C++20 Phone Messenger Example](examples/cpp-v032-messenger/README.md) — Standalone C++20 plugin demonstrating `VISE::_ADD_TEXT_MESSAGE` and `vise_menu_ext_v1` integration
