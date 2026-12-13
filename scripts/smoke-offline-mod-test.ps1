@@ -21,7 +21,9 @@ $runner = Join-Path $package 'bin/vise-mod-test.exe'
 $samples = Join-Path (Split-Path -Parent $PSScriptRoot) 'hosts/mod-test/samples'
 
 function Invoke-Sample {
-    param([string]$Name, [int]$ExpectedExit, [string]$ExpectedText)
+    # $ExpectedSummary is a regular expression for the summary line, so adding a case to a
+    # sample does not break this check: it is about the package finding its own files.
+    param([string]$Name, [int]$ExpectedExit, [string]$ExpectedSummary)
 
     $output = (& $runner (Join-Path $samples $Name) 2>&1 | Out-String)
     $exit = $LASTEXITCODE
@@ -29,14 +31,14 @@ function Invoke-Sample {
     if ($exit -ne $ExpectedExit) {
         throw "vise-mod-test on '$Name' exited with $exit, expected $ExpectedExit"
     }
-    if (-not $output.Contains($ExpectedText)) {
-        throw "vise-mod-test on '$Name' did not report: $ExpectedText"
+    if ($output -notmatch $ExpectedSummary) {
+        throw "vise-mod-test on '$Name' did not report a summary matching: $ExpectedSummary"
     }
 }
 
 try {
-    Invoke-Sample -Name 'passing' -ExpectedExit 0 -ExpectedText '3 passed, 0 failed (1 file)'
-    Invoke-Sample -Name 'failing' -ExpectedExit 1 -ExpectedText '2 passed, 3 failed (1 file)'
+    Invoke-Sample -Name 'passing' -ExpectedExit 0 -ExpectedSummary '(?m)^[1-9]\d* passed, 0 failed \(1 file\)'
+    Invoke-Sample -Name 'failing' -ExpectedExit 1 -ExpectedSummary '(?m)^\d+ passed, [1-9]\d* failed \(1 file\)'
 } finally {
     Remove-Item -LiteralPath $extraction -Recurse -Force -ErrorAction SilentlyContinue
 }
