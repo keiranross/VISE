@@ -11,6 +11,14 @@
 -- the axis order of each rotation order) is measured once with a test pin and
 -- kept in the script's storage (`vise.storage`, key `storage_key`), so a later
 -- load places the object at once.
+--
+-- VISE::_CREATE_OBJECT gives no handle, and the game may make the object long
+-- after it was asked for (its model has to load), at the place asked for then.
+-- The module keeps every request that was not answered: an object that comes
+-- for one while another is being waited for is worn, and one that comes after
+-- another is worn already (or when none is wanted any more) is deleted, for
+-- five minutes after the request. An object worn through another BodyProp of
+-- the same script is never taken or deleted.
 -- Loadable via `local BodyProp = require("body_prop")`.
 --
 --     local BodyProp = require("body_prop")
@@ -64,6 +72,8 @@ local MISSES_BEFORE_NEXT = 2
 local SETTLE_TICKS = 2
 local SETTLE_S = 0.12
 local CHECK_S = 1
+local SWEEP_S = 1
+local ASKED_S = 300
 local TEST_TURN: V = { 25, 40, 55 }
 local TEST_OFFSET: V = { 0.05, 0.10, 0.15 }
 local ORDERS = { 2, 0, 1, 3, 4, 5 }
@@ -155,6 +165,10 @@ BodyProp.hooks = {
     handle_valid = nil :: ((h: any) -> boolean)?,
 }
 
+-- The objects worn through this module (handle -> its BodyProp), so that one
+-- wearer never takes or deletes another's.
+local held: { [string]: any } = setmetatable({}, { __mode = "v" }) :: any
+
 local function handle_ok(h: any): boolean
     local hook = BodyProp.hooks.handle_valid
     if hook ~= nil then
@@ -199,7 +213,8 @@ function BodyProp.new(opts: Options)
     self.tries = 0
     self.clock = 0
     self.next_spawn = 0
-    self.spawn_at = { 0, 0, 0 }
+    self.asked = {} :: { { at: V, t: number, model: string } } -- spawn requests not answered yet
+    self.since_sweep = 0
     self.spawned_s = 0
     self.pinned_ticks = 0
     self.pinned_s = 0
@@ -295,18 +310,68 @@ function Prop:settled(): boolean
     return self.pinned_ticks >= SETTLE_TICKS and self.pinned_s >= SETTLE_S
 end
 
-function Prop:find(at: V): string?
+-- The nearest object of the model (default: the one in use) around a place
+-- that no other BodyProp wears.
+function Prop:find(at: V, model: string?): string?
+    local want = model or self.model
     for _, mission in { true, false } do
         local ok, h = self:call("OBJECT::GET_CLOSEST_OBJECT_OF_TYPE", "v3,f32,u64,u64,b->h",
-            at[1], at[2], at[3], FIND_RADIUS, self.model, 0, mission)
-        if ok and type(h) == "string" and handle_ok(h) and self:exists(h) then
-            local got, model = self:call("ENTITY::GET_ENTITY_MODEL", "h->u64", h)
-            if got and type(model) == "string" and string.upper(model) == string.upper(self.model) then
+            at[1], at[2], at[3], FIND_RADIUS, want, 0, mission)
+        if ok and type(h) == "string" and handle_ok(h) and self:exists(h) and (held[h] == nil or held[h] == self) then
+            local got, is = self:call("ENTITY::GET_ENTITY_MODEL", "h->u64", h)
+            if got and type(is) == "string" and string.upper(is) == string.upper(want) then
                 return h
             end
         end
     end
     return nil
+end
+
+-- Makes `h` the object this wearer holds (nil: none).
+function Prop:hold(h: string?)
+    local old = self.obj
+    if old ~= nil and held[old] == self then
+        held[old] = nil
+    end
+    self.obj = h
+    if h ~= nil then
+        held[h] = self
+    end
+end
+
+-- An object that came for one of the open requests, the newest request
+-- first; its request is closed.
+function Prop:find_asked(): string?
+    for i = #self.asked, 1, -1 do
+        local e = self.asked[i]
+        if e.model == self.model then
+            local h = self:find(e.at)
+            if h ~= nil then
+                table.remove(self.asked, i)
+                return h
+            end
+        end
+    end
+    return nil
+end
+
+-- Deletes objects that came for an open request after another is worn (or
+-- when none is wanted any more) and forgets requests older than ASKED_S.
+function Prop:sweep()
+    local keep = {}
+    for _, e in self.asked do
+        if self.clock - e.t < ASKED_S then
+            local h = self:find(e.at, e.model)
+            if h ~= nil and h ~= self.obj then
+                self:call("ENTITY::DETACH_ENTITY", "h,b,b->", h, false, false)
+                self:call("OBJECT::DELETE_OBJECT", "buf->", buffer.fromstring(h))
+                self.say(string.format("an object asked for %.0f s ago came after another: deleted it", self.clock - e.t))
+            else
+                table.insert(keep, e)
+            end
+        end
+    end
+    self.asked = keep
 end
 
 -- Takes the object off and deletes it. `reason` "shutdown" (the game is
@@ -320,7 +385,8 @@ function Prop:remove(reason: any?)
         end
         self.say("off (" .. tostring(reason or "asked") .. ")")
     end
-    self.obj, self.bone_m = nil, nil
+    self:hold(nil)
+    self.bone_m = nil
     if self.stage ~= "given_up" then
         self.stage = "none"
     end
@@ -398,6 +464,11 @@ function Prop:update(dt: number, want: boolean, ped: string?)
         local ok, p = self:call("PLAYER::PLAYER_PED_ID", "->h")
         who = if ok and type(p) == "string" and handle_ok(p) then p else nil
     end
+    self.since_sweep += dt
+    if #self.asked > 0 and self.since_sweep >= SWEEP_S and (self.obj ~= nil or who == nil or not want) then
+        self.since_sweep = 0
+        self:sweep()
+    end
     if who == nil or not want then
         if self.obj ~= nil then
             self:remove(if who == nil then "no ped" else "not wanted")
@@ -416,7 +487,8 @@ function Prop:update(dt: number, want: boolean, ped: string?)
             self.since_check = 0
             if not self:exists(obj) then
                 self.say("the object is gone: making another")
-                self.obj, self.stage, self.bone_m = nil, "none", nil
+                self:hold(nil)
+                self.stage, self.bone_m = "none", nil
             end
         end
         return
@@ -444,7 +516,7 @@ function Prop:update(dt: number, want: boolean, ped: string?)
         local where = self:target(body)
         local old = self:find(where)
         if old ~= nil then
-            self.obj = old
+            self:hold(old)
             self.say("found one already here: taking it")
             self:call("ENTITY::SET_ENTITY_COLLISION", "h,b,b,b->", old, false, false, false)
             self:pin({ 0, 0, 0 }, { 0, 0, 0 }, 2)
@@ -452,7 +524,8 @@ function Prop:update(dt: number, want: boolean, ped: string?)
             return
         end
         self.tries += 1
-        self.spawn_at, self.spawned_s = where, 0
+        self.spawned_s = 0
+        table.insert(self.asked, { at = where, t = self.clock, model = self.model })
         self:call("VISE::_CREATE_OBJECT", "u64,v3,b->i32", self.model, where[1], where[2], where[3], false)
         self.stage = "spawning"
         return
@@ -460,9 +533,10 @@ function Prop:update(dt: number, want: boolean, ped: string?)
 
     if self.stage == "spawning" then
         self.spawned_s += dt
-        local h = self:find(self.spawn_at)
+        local h = self:find_asked()
         if h ~= nil then
-            self.obj, self.tries = h, 0
+            self:hold(h)
+            self.tries = 0
             self:call("ENTITY::SET_ENTITY_COLLISION", "h,b,b,b->", h, false, false, false)
             self:pin({ 0, 0, 0 }, { 0, 0, 0 }, 2)
             self.stage = "zero"
@@ -479,7 +553,8 @@ function Prop:update(dt: number, want: boolean, ped: string?)
 
     local o = obj :: string
     if not self:exists(o) then
-        self.obj, self.stage, self.bone_m = nil, "none", nil
+        self:hold(nil)
+        self.stage, self.bone_m = "none", nil
         return
     end
 
