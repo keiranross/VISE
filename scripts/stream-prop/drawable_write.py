@@ -1,0 +1,260 @@
+"""Puts a new mesh into a GTA VI 1.0.2.1 drawable in place of its own, and
+writes a loose .zdr for mods/stream: vise-vfs then streams it instead of the
+game's model of that name, so every object of that model shows the new mesh.
+
+The donor keeps its structures, shaders and archetype; only the vertex and
+index data, their counts and pointers, the bounds and the level-of-detail
+distances change. In each level of detail the first geometry gets the mesh
+(with the shader chosen by --shader); the other geometries get one triangle
+of no size, so they draw nothing.
+
+Used by stream_prop.py. DONOR is the decoded drawable as `openrage extract`
+writes it (system part, then graphics part); its two resource flags are the
+numbers `openrage info` prints on its Flags line.
+"""
+import math
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zdr  # noqa: E402
+from mesh import Mesh  # noqa: E402
+
+RSC8 = 0x38435352
+CLUSTER_VERTS = 128
+CLUSTER_TRIS = 128
+CELL = 16.0  # cluster centres are stored on a grid of 1/16 m
+COLOUR = bytes((0xFF, 0xFF, 0x02, 0xFF))  # the donor's vertex colour
+
+
+def half_up(x):
+    """`x` as a half float, rounded up."""
+    h = struct.unpack('<H', struct.pack('<e', min(x, 65000.0)))[0]
+    if struct.unpack('<e', struct.pack('<H', h))[0] < x:
+        h += 1
+    return h
+
+
+def octahedral(n):
+    """A unit normal as the game's 32-bit normal: 10-bit octahedral x and y,
+    tangent bits set to the most plain value."""
+    x, y, z = n
+    s = abs(x) + abs(y) + abs(z) or 1.0
+    x, y, z = x / s, y / s, z / s
+    if z < 0:
+        x, y = (1 - abs(y)) * (1 if x >= 0 else -1), (1 - abs(x)) * (1 if y >= 0 else -1)
+    ux = max(0, min(1023, round((x * 0.5 + 0.5) * 1023)))
+    uy = max(0, min(1023, round((y * 0.5 + 0.5) * 1023)))
+    return ux | uy << 10 | 0x800 << 20
+
+
+def fnv64(data):
+    h = 0xCBF29CE484222325
+    for b in data:
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def vertex_buffer(old_vb, slots, mesh, colours):
+    """New vertex data in the donor geometry's format: (bytes, new slot offsets, vertex words)."""
+    n = len(mesh.pos)
+    order = sorted(slots, key=lambda s: s[1])
+    offsets, at = {}, 128
+    for s, off, size, enc in order:
+        offsets[s] = at
+        at += n * size
+    out = bytearray(at)
+    out[:128] = old_vb[:128]
+    # positions: fixed point, the stored parts are z, y, x (24, 24, 16 bits)
+    axis_of_part = (2, 1, 0)
+    bits = (24, 24, 16)
+    lo, scale = [], []
+    for k in range(3):
+        vals = [p[axis_of_part[k]] for p in mesh.pos]
+        mn, mx = min(vals), max(vals)
+        lo.append(mn)
+        scale.append((mx - mn) / ((1 << bits[k]) - 1) if mx > mn else 1e-9)
+    uv_scale = zdr.f32(old_vb, 124) or 4.0
+    for s, off, size, enc in order:
+        o = offsets[s]
+        for i in range(n):
+            if s == 0:
+                parts = [max(0, min((1 << bits[k]) - 1, round((mesh.pos[i][axis_of_part[k]] - lo[k]) / scale[k]))) for k in range(3)]
+                q = (parts[0] & 0xFFFFFF) << 8 | (parts[1] & 0xFF) | ((parts[1] >> 8) & 0xFFFF) << 32 | (parts[2] & 0xFFFF) << 48
+                struct.pack_into('<Q', out, o + i * 8, q)
+            elif s == 4:
+                struct.pack_into('<I', out, o + i * 4, octahedral(mesh.nrm[i]))
+            elif size == 4 and enc == 28:
+                out[o + i * 4:o + i * 4 + 4] = colours.get(s, COLOUR)
+            elif enc == 16 and size == 8:
+                struct.pack_into('<2f', out, o + i * 8, *mesh.uv[i])
+            elif enc == 38 and size == 4:
+                u, v = mesh.uv[i]
+                struct.pack_into('<2h', out, o + i * 4, *(max(-32767, min(32767, round(c / uv_scale * 32767))) for c in (u, v)))
+            else:
+                raise SystemExit(f'vertex part {s} (size {size}, encoding {enc}) is not one this tool can write')
+    # the per-part table at the start: old offset << 7 | kind
+    old_offset = {off: s for s, off, size, enc in slots}
+    for w_at in range(0, 92, 4):
+        w = zdr.u32(old_vb, w_at)
+        if w == 0:
+            continue
+        s = old_offset.get(w >> 7)
+        if s is None:
+            raise SystemExit(f'vertex header word {w:#x} names no part')
+        struct.pack_into('<I', out, w_at, offsets[s] << 7 | (w & 0x7F))
+    struct.pack_into('<3f', out, 96, *lo)
+    struct.pack_into('<I', out, 108, 0)
+    struct.pack_into('<3f', out, 112, *scale)
+    vwords = sum(size for s, off, size, enc in slots) // 4
+    return bytes(out), offsets, vwords
+
+
+def index_buffer(mesh):
+    """Clusters of at most 128 vertices and 128 triangles: (bytes, clusters, triangles, refs)."""
+    clusters = []
+    refs, local, tris = [], {}, []
+    for t in mesh.tris:
+        new = {v for v in t if v not in local}
+        if tris and (len(tris) >= CLUSTER_TRIS or len(refs) + len(new) > CLUSTER_VERTS):
+            clusters.append((refs, tris))
+            refs, local, tris = [], {}, []
+        for v in t:
+            if v not in local:
+                local[v] = len(refs)
+                refs.append(v)
+        tris.append(tuple(local[v] for v in t))
+    if tris:
+        clusters.append((refs, tris))
+    if len(clusters) >= 2048:
+        raise SystemExit('too many clusters for one geometry')
+    all_tris = sum(len(c[1]) for c in clusters)
+    all_refs = sum(len(c[0]) for c in clusters)
+    head = bytearray(struct.pack('<3I', 0x80000000 | len(clusters), all_tris, all_refs))
+    table, tri_words, ref_words = bytearray(), bytearray(), bytearray()
+    first_ref = first_tri = 0
+    for ci, (cr, ct) in enumerate(clusters):
+        pts = [mesh.pos[v] for v in cr]
+        lo = [min(p[k] for p in pts) for k in range(3)]
+        hi = [max(p[k] for p in pts) for k in range(3)]
+        cell = [math.floor((lo[k] + hi[k]) / 2 * CELL) for k in range(3)]
+        mid = [(c + 0.5) / CELL for c in cell]
+        radius = max(math.dist(p, mid) for p in pts) + math.sqrt(3) / 2 / CELL
+        stored = [(c + 2048) & 0xFFF for c in cell]
+        counts = (len(cr) - 1) | (len(ct) - 1) << 7 | half_up(radius) << 16
+        if first_ref > 0xFFFF or first_tri > 0xFFFF:
+            raise SystemExit('geometry too big for one index buffer')
+        table += struct.pack('<4I', counts, first_ref | first_tri << 16, stored[0] | stored[1] << 12, stored[2])
+        for a, b, c in ct:
+            tri_words += struct.pack('<I', a | b << 7 | c << 14 | ci << 21)
+        for v in cr:
+            ref_words += struct.pack('<H', v)
+        first_ref += len(cr)
+        first_tri += len(ct)
+    data = head + table + tri_words + ref_words
+    data += bytes(-len(data) % 4)
+    return bytes(data), len(clusters), all_tris, all_refs
+
+
+def nothing_at(mesh):
+    """One triangle of no size inside `mesh`: a geometry that draws nothing."""
+    lo, hi = mesh.bounds()
+    c = tuple((lo[k] + hi[k]) / 2 for k in range(3))
+    m = Mesh()
+    a = m.vert(c, (0, 1, 0), mesh.uv[0])
+    b = m.vert(c, (0, 1, 0), mesh.uv[0])
+    d = m.vert(c, (0, 1, 0), mesh.uv[0])
+    m.tris.append((a, b, d))
+    return m
+
+
+def write_box(sys_, at, lo, hi):
+    struct.pack_into('<8f', sys_, at, lo[0], lo[1], lo[2], lo[0], hi[0], hi[1], hi[2], hi[0])
+
+
+def transplant(data, sys_flags, gfx_flags, lod_meshes, shader, lod_dist):
+    sys_size = sys_flags & 0x7FFFFFF0
+    r = zdr.Resource(data, sys_size)
+    if len(r.gfx) != gfx_flags & 0xFFFFFFF0:
+        raise SystemExit(f'the donor is {len(r.gfx)} bytes of graphics, its flags say {gfx_flags & 0xFFFFFFF0}')
+    dr = zdr.Drawable(r)
+    sys_ = r.sys
+    new_blob = {}  # old graphics offset -> new bytes
+    old_len = {}  # old graphics offset -> old length
+    formats = {}
+    for li, lod in enumerate(dr.lods):
+        if not lod:
+            continue
+        mesh = lod_meshes[min(li, len(lod_meshes) - 1)]
+        for mi, model in enumerate(lod):
+            boxes = []
+            for gi, g in enumerate(model.geometries):
+                m = mesh if (mi == 0 and gi == 0) else nothing_at(mesh)
+                old_vb = r.gfx[g.vb.data:g.vb.data + 128]
+                colours = {}
+                for s, off, size, enc in g.slots:
+                    if enc == 28 and size == 4:
+                        colours[s] = bytes(r.gfx[g.vb.data + off:g.vb.data + off + 4])
+                vb, offsets, vwords = vertex_buffer(old_vb, g.slots, m, colours)
+                ib, nc, tris, refs = index_buffer(m)
+                # the vertex format: part offsets and the count word
+                fmt = g.format
+                if fmt in formats and formats[fmt] != (len(m.pos), offsets):
+                    raise SystemExit('two geometries share a vertex format but not a vertex count')
+                formats[fmt] = (len(m.pos), offsets)
+                for s, off in offsets.items():
+                    struct.pack_into('<I', sys_, fmt + s * 4, off)
+                old_flags = zdr.u32(sys_, fmt + 0x138)
+                struct.pack_into('<I', sys_, fmt + 0x138, len(m.pos) << 10 | vwords << 4 | (old_flags & 0xF))
+                # buffers: counts in 4-byte words
+                struct.pack_into('<I', sys_, g.vb_at + 8, len(vb) // 4)
+                struct.pack_into('<I', sys_, g.ib_at + 8, len(ib) // 4)
+                struct.pack_into('<II', sys_, g.desc + 8, nc | tris << 16, refs << 8)
+                struct.pack_into('<Q', sys_, g.at + 48, fnv64(vb + ib) & ~0xFF)
+                old_len[g.vb.data] = g.vb.count * 4
+                old_len[g.ib.data] = g.ib.count * 4
+                for old, new in ((g.vb.data, vb), (g.ib.data, ib)):
+                    if old in new_blob and new_blob[old] != new:
+                        raise SystemExit('two geometries share a buffer')
+                    new_blob[old] = new
+                boxes.append(m.bounds())
+                if mi == 0 and gi == 0:
+                    struct.pack_into('<H', sys_, r.sp(model.at + 32) + gi * 2, shader)
+            # the model's boxes: all of it, then one per geometry
+            ball = r.sp(model.at + 24)
+            if ball is not None:
+                lo = tuple(min(b[0][k] for b in boxes) for k in range(3))
+                hi = tuple(max(b[1][k] for b in boxes) for k in range(3))
+                write_box(sys_, ball, lo, hi)
+                for gi, (blo, bhi) in enumerate(boxes):
+                    write_box(sys_, ball + 32 * (gi + 1), blo, bhi)
+    # the drawable's sphere and box
+    lo, hi = lod_meshes[0].bounds()
+    centre = tuple((lo[k] + hi[k]) / 2 for k in range(3))
+    radius = max(math.dist(p, centre) for p in lod_meshes[0].pos)
+    struct.pack_into('<3ff3f', sys_, 32, *centre, radius, *lo)
+    struct.pack_into('<3f', sys_, 64, *hi)
+    if lod_dist:
+        for k, dist in enumerate(lod_dist):
+            if zdr.u32(sys_, 112 + 4 * k) != 0:
+                struct.pack_into('<f', sys_, 112 + 4 * k, dist)
+    # lay the graphics part out again
+    ptrs = [o for o in range(0, len(sys_) - 7, 8) if zdr.GFX <= zdr.u64(sys_, o) < zdr.GFX + len(r.gfx)]
+    targets = sorted({zdr.u64(sys_, o) - zdr.GFX for o in ptrs})
+    for t in targets:
+        for old in new_blob:
+            if old < t < old + old_len[old]:
+                raise SystemExit(f'a pointer leads into the middle of a buffer at {t:#x}')
+    gfx, placed = bytearray(), {}
+    for k, t in enumerate(targets):
+        gfx += bytes(-len(gfx) % 256)
+        placed[t] = len(gfx)
+        gfx += new_blob[t] if t in new_blob else r.gfx[t:targets[k + 1] if k + 1 < len(targets) else len(r.gfx)]
+    gfx += bytes(-len(gfx) % 16)
+    for o in ptrs:
+        struct.pack_into('<Q', sys_, o, zdr.GFX + placed[zdr.u64(sys_, o) - zdr.GFX])
+    version = 0x1F00 | (sys_flags & 0xF) << 4 | (gfx_flags & 0xF)
+    new_sys = (sys_flags & 0x8000000F) | len(sys_)
+    new_gfx = (gfx_flags & 0xF) | len(gfx)
+    return struct.pack('<4I', RSC8, version, new_sys, new_gfx) + bytes(sys_) + bytes(gfx)
