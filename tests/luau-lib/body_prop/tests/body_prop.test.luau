@@ -71,6 +71,12 @@ local G = {
     test_pins = 0,
     pinned_bones = {} :: { number },
     tick = 0,
+    shift = { 0, 0, 0 }, -- the chest moved against the ped (metres, ped frame)
+    shift_on_test = false, -- the chest moves 3 cm when a test pin is made
+    delay = {} :: { [string]: number }, -- ticks a model takes to come (default 2)
+    never = {} :: { [string]: boolean }, -- models that never come
+    refuse = 0, -- spawn requests the game turns down (returns 0)
+    attach_fails = false, -- pins do nothing
 }
 local CHEST = 22
 local NECK = 0.114
@@ -82,7 +88,8 @@ local function chest_axes()
     return if G.twisted then mul(rot(3, 0.17), rot(1, -0.25)) else rot(1, -0.29)
 end
 local function chest_at()
-    return if G.twisted then { 0.03, -0.03, 0.425 } else { 0, -0.035, 0.42 }
+    local at = if G.twisted then { 0.03, -0.03, 0.425 } else { 0, -0.035, 0.42 }
+    return plus(at, G.shift)
 end
 -- a bone's world place and axes
 local function bone(i: number): (any, any)
@@ -139,8 +146,14 @@ local function fake(name: string, sig: string, ...: any): ...any
     elseif name == "STREAMING::HAS_MODEL_LOADED" then
         return G.loaded[a[1]] == true
     elseif name == "VISE::_CREATE_OBJECT" then
+        if G.refuse > 0 then
+            G.refuse -= 1
+            return 0
+        end
         table.insert(G.creates, G.tick)
-        table.insert(G.queue, { model = a[1], at = { a[2], a[3], a[4] }, due = G.tick + 2 })
+        if not G.never[a[1]] then
+            table.insert(G.queue, { model = a[1], at = { a[2], a[3], a[4] }, due = G.tick + (G.delay[a[1]] or 2) })
+        end
         return 1
     elseif name == "OBJECT::GET_CLOSEST_OBJECT_OF_TYPE" then
         for h, o in G.objects do
@@ -166,12 +179,21 @@ local function fake(name: string, sig: string, ...: any): ...any
             return 0, 0, 0
         end
         return w[1], w[2], w[3]
+    elseif name == "ENTITY::IS_ENTITY_ATTACHED_TO_ENTITY" then
+        local o = G.objects[a[1]]
+        return o ~= nil and o.exists and o.pinned and a[2] == PED
     elseif name == "ENTITY::ATTACH_ENTITY_TO_ENTITY" then
+        if G.attach_fails then
+            return nil
+        end
         local o = G.objects[a[1]]
         o.pinned, o.bone, o.off, o.turn, o.order = true, a[3], { a[4], a[5], a[6] }, { a[7], a[8], a[9] }, a[14]
         table.insert(G.pinned_bones, a[3])
         if a[7] == 25 then
             G.test_pins += 1
+            if G.shift_on_test then
+                G.shift = { 0.03, 0, 0 }
+            end
         elseif (a[4] ~= 0 or a[5] ~= 0 or a[6] ~= 0) and G.untwist_after_pin then
             G.twisted = false
         end
@@ -235,6 +257,9 @@ local function run(prop, ticks: number)
         end
         G.queue = waiting
         prop:update(0.25, true)
+        if G.tick % 20 == 0 then
+            vise.wait(0) -- a game tick: the runner's time budget is per tick
+        end
     end
 end
 
@@ -273,7 +298,8 @@ T.test("wears it on the spine, then at the middle of the still looks, and keeps 
     T.truthy(said_count("cm from the first") == 1, "moved after the looks")
     first = { o = o, m = m }
     prop:remove("reload")
-    T.equal(worn(), nil, "taken off and deleted")
+    T.equal(worn(), nil, "taken off")
+    T.equal(G.objects[h].exists, false, "deleted")
 end)
 
 T.test("a later load pins it at the kept place at once, while the ped walks with its chest turned", function()
@@ -323,6 +349,97 @@ T.test("at game start the first object waits until start_wait while its model is
     T.truthy(#G.creates >= 1, "asked for after the wait")
     T.truthy(G.creates[1] - start >= 8, "not before 2 s: tick " .. tostring(G.creates[1] - start))
     prop:remove("reload")
+end)
+
+local function count_of(model: string): number
+    local n = 0
+    for _, o in G.objects do
+        if o.exists and o.model == model then
+            n += 1
+        end
+    end
+    return n
+end
+
+T.test("an object of the model near the ped that is not on it is left alone", function()
+    G.twisted, G.untwist_after_pin, G.moving = false, false, false
+    table.clear(said)
+    local near = plus(wanted(), { 0.3, 0.2, 0 })
+    local world = handle("world_cam")
+    G.objects[world] = { exists = true, model = vise.mm3_64("test_cam"), at = near, pinned = false }
+    local prop = new_prop()
+    run(prop, 40)
+    T.truthy(prop:is_worn(), "worn")
+    T.equal(said_count("found one already"), 0, "not taken over")
+    T.truthy(G.objects[world].exists and not G.objects[world].pinned, "still there, not pinned")
+    T.truthy(worn() ~= world, "its own object is worn")
+    prop:remove("reload")
+    G.objects[world].exists = false
+end)
+
+T.test("a model that comes late is worn after the module moved on to the next one", function()
+    table.clear(said)
+    local a, b = vise.mm3_64("model_a"), vise.mm3_64("model_b")
+    G.delay[a], G.never[b] = 70, true
+    local got: string? = nil
+    local prop = BodyProp.new({ models = { "model_a", "model_b" }, side = OPTS.side, forward = OPTS.forward, height = OPTS.height,
+        pitch = OPTS.pitch, lift = OPTS.lift, storage_key = "body_prop_test_fit", place_key = "body_prop_test_place_ab",
+        log = say, on_worn = function(m: string) got = m end })
+    run(prop, 200)
+    T.equal(said_count("trying the model model_b instead"), 1, "moved on to model_b")
+    T.equal(said_count("model_a came after all"), 1, "took model_a when it came")
+    T.truthy(prop:is_worn(), "worn")
+    T.equal(got, "model_a", "on_worn names the model worn")
+    T.equal(count_of(a), 1, "the second model_a that came later was deleted")
+    prop:remove("reload")
+end)
+
+T.test("giving up is said once, and a turned-down request is asked again", function()
+    table.clear(said)
+    G.never[vise.mm3_64("nothing_comes")] = true
+    local prop = BodyProp.new({ models = { "nothing_comes" }, storage_key = "body_prop_test_fit", place_key = "body_prop_test_place_n",
+        log = say })
+    run(prop, 260)
+    T.equal(said_count("giving up"), 1, "given up once")
+    T.truthy(not prop:is_worn(), "not worn")
+    prop:remove("reload")
+    table.clear(said)
+    G.refuse = 3
+    local again = new_prop({ place_key = "body_prop_test_place_r" })
+    run(again, 60)
+    T.equal(G.refuse, 0, "the game turned three down")
+    T.equal(said_count("busy with other spawns"), 1, "said once")
+    T.truthy(again:is_worn(), "worn after all")
+    again:remove("reload")
+end)
+
+T.test("pins that do not hold give the object up instead of calling it worn", function()
+    table.clear(said)
+    G.attach_fails = true
+    local got = false
+    local prop = new_prop({ place_key = "body_prop_test_place_f", on_worn = function() got = true end })
+    run(prop, 60)
+    G.attach_fails = false
+    T.equal(said_count("did not stay on the ped after 3 pins"), 1, "given up after three pins")
+    T.truthy(not prop:is_worn() and not got, "not worn, on_worn not called")
+    T.equal(count_of(vise.mm3_64("test_cam")), 0, "the object was deleted")
+    prop:remove("reload")
+end)
+
+T.test("the offset frame is read in the pose of the test pin, though the chest moved since the zero pin", function()
+    table.clear(said)
+    G.shift, G.shift_on_test = { 0, 0, 0 }, true
+    local prop = new_prop({ storage_key = "body_prop_test_fit_moved", place_key = "body_prop_test_place_m" })
+    run(prop, 80)
+    G.shift_on_test = false
+    T.equal(said_count("its offset in the bone frame"), 1, "read as the bone's frame")
+    T.truthy(prop:is_worn(), "worn")
+    local o, m = frame_of(worn() :: string)
+    local wo, wm = wanted()
+    T.truthy(dist(o, wo) < 0.002, string.format("at its place: %.4f m off", dist(o, wo)))
+    T.truthy(apart(m, wm) < 0.01, string.format("turned right: %.4f off", apart(m, wm)))
+    prop:remove("reload")
+    G.shift = { 0, 0, 0 }
 end)
 
 T.test("middle_of takes each number's median and gives a rotation back", function()

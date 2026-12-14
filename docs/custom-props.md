@@ -137,7 +137,8 @@ sits at one place on the bone, moving with the chest, and that place is kept
 in the script's storage (`place_key`, default `body_prop_place:<first model>`)
 with the ped's model, the bone and the options: the next load pins the object
 there at once, however the ped stands or moves. Change an option and it is
-measured again. `vise.log` shows `in place: the pin is 0.6 cm from bone 114`
+measured again. Two `BodyProp`s that wear the same model at different places
+need their own `place_key`s, or each keeps measuring over the other's place. `vise.log` shows `in place: the pin is 0.6 cm from bone 114`
 and later `place kept: the middle of 6 still looks, 2.3 cm from the first`.
 
 A chest slopes back toward the collar: an upright prop touches the shirt only
@@ -151,15 +152,27 @@ Models streamed by `vise-vfs` from `mods/stream`: `vise-vfs` builds before
 and an object asked for before that loaded the game's own model, which then
 stayed for the whole game (`vise.log`: `[stream:skipped_loaded]`). 0.5.2
 attaches its stream layer early, which should end that. For an older build,
-`start_wait = 30` makes the first object wait, while none of `models` is
+`start_wait = 30` makes objects wait, while the model to be asked for is not
 loaded, until the module has run 30 seconds.
 
 `VISE::_CREATE_OBJECT` gives no handle, and the game can make the object long
-after it was asked for, while its model loads. The module keeps every request
-that was not answered: a late object is worn if none is yet, and deleted if
-one is already worn or none is wanted any more (up to five minutes after the
-request), so no spare copies are left lying in the world. Two `BodyProp`s in
-one script never take each other's object.
+after it was asked for, while its model loads. Objects are asked for as static
+props, which the game makes with their origin at the very spot asked for (in
+mid-air at the chest): an object of the model within 10 cm of that spot is
+taken as the answer. The module keeps every request that was not answered: a
+late object is worn if none is yet (also one of an earlier model in `models`
+that the module had moved on from), and deleted if one is already worn or none
+is wanted any more (up to five minutes after the request), so no spare copies
+are left lying in the world. `remove` deletes the ones already there; one still
+loading when the script unloads can come after it and stay. Two `BodyProp`s in
+one script never take each other's object, and an object of the model near
+the ped is only taken over (one an earlier load of the script left) when it is
+attached to that ped.
+
+Every pin is checked with `ENTITY::IS_ENTITY_ATTACHED_TO_ENTITY` before the
+module goes on. After three pins that do not hold, four requests that bring
+nothing, or no rotation order the game's pins can be read in, the module gives
+up (`vise.log` says so once, `is_worn()` stays false) until it is made anew.
 
 ## Checking
 
