@@ -510,6 +510,7 @@ cmake --install build/sdk --prefix "C:/path/to/VISE-SDK"
 | **Players (M&K)** | [PC Mouse & Keyboard Controls](docs/mnk-controls.md) | `vise-mnk.asi` keybinds across all runners, ADS & deadzone tuning, `X` QTE fix, `plugins/vise-mnk.ini` |
 | **Asset Modders** | [Runtime VFS & Stream Modding Guide](docs/vfs-modding-guide.md) | `vise-vfs.asi` Layer 1 `mods/<mount>/` overrides & Layer 2 `mods/stream/` single-file streaming |
 | **Luau Scripters** | [Luau Modding Cookbook](docs/luau-cookbook.md) | Hot-reload recipes, safe `1.0.2.1` native calls, `menu_bridge` submenus, timers & packaging |
+| **Asset & Luau Modders** | [Custom Props](docs/custom-props.md) | `scripts/stream-prop` turns an OBJ into a prop model for `mods/stream/addon/`; `body_prop` wears it on a ped, pinned to the chest or any bone |
 | **Luau Scripters** | [Testing Your Mod](docs/mod-testing.md) | `vise-manage test` runs a mod's tests offline against a fake game; a ready-made GitHub check for mod repositories |
 | **C/C++ Plugin Devs** | [C/C++ SDK Quickstart](docs/sdk-quickstart.md) | C11/C++20 ABI `1.1`, `find_package(VISE)`, `vise-sdk-host`, `<vise_game.hpp>` & `vise_menu_ext_v1` |
 | **Launcher Authors** | [Launcher & Mod Manager Integration](docs/launcher-integration.md) | `vise-bundle.json`, `Install-VISE.cmd`, `vise-manage.py --json`, and runner folder detection |

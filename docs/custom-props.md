@@ -8,7 +8,8 @@ Two parts that work together or alone:
   `<runner>/mods/stream/addon/` and `vise-vfs` registers them before the game
   reads its archetype files; scripts then spawn the prop by name.
 - **`scripts/lib/body_prop.luau`** wears an object on a ped: pinned to a bone so
-  it moves with the body, at a place given in the ped's own frame.
+  it moves with the body, at a place given in the ped's own frame, kept there
+  however the ped stands or moves.
 
 ## 1. Get a donor from your own game
 
@@ -23,7 +24,7 @@ openrage --game <GTA VI folder> extract "levels.rpf/levels/americas/props/electr
 ```
 
 That is the default donor: a small action camera (6 x 8 x 8 cm) whose shader 3
-draws a 5 x 5 colour palette, so a model coloured from the palette needs no
+holds a 5 x 5 colour chart, so a model coloured from the chart needs no
 textures of its own. Its resource flags are built in; for another donor pass
 the two numbers `openrage info <path>` prints on its `Flags` line
 (`--dr-flags`, `--typ-flags`) and its model name (`--donor-model`).
@@ -32,7 +33,7 @@ the two numbers `openrage info <path>` prints on its `Flags` line
 
 Model in metres with +z up and +y as the prop's front; the origin is where the
 prop stands (where it is attached). Name a material per colour and pick a
-palette swatch for each (column, row from 0 to 4):
+swatch of the chart for each (column, row from 0 to 4):
 
 | row \ column | 0 | 1 | 2 | 3 | 4 |
 | :-- | :-- | :-- | :-- | :-- | :-- |
@@ -53,25 +54,29 @@ That writes `mods/stream/addon/my_cam.zdr` and `mods/stream/addon/my_cam.ztyp`.
 Without `--palette`, the OBJ's own texture coordinates are used on the shader
 given by `--shader`.
 
-Flat palette colours look like painted plastic. For real surfaces, borrow the
-donor's own: each material can take one spot of a donor shader's textures
-(its colour, gloss and metal there) or use its own texture coordinates on a
-donor shader, such as the stock camera's lens glass. The default donor's body
-shader 0 has plain spots of matte plastic, satin plastic, glossy black glass
-and bare metal:
+Chart colours are matte, like moulded plastic: the donor's body shader (shader
+0, the one its body geometry is drawn with) draws them, set to draw with the
+chart and the chart's rough finish instead of the camera's own texture and
+glossy finish. Every material on that shader then needs a swatch. Other
+materials can use their own texture coordinates on another donor shader, such
+as the stock camera's lens glass (`--textured material@shader`), or one spot of
+another shader's textures (`--spot material=u,v@shader`, its colour, gloss and
+metal there). A body camera with a glass lens:
 
 ```text
-    --palette black=4,1 yellow=1,4 red=4,3 \
-    --spot matte=0.1426,0.1426@0 satin=0.3613,0.3535@0 gloss=0.8379,0.7207@0 metal=0.5332,0.3301@0 \
+    --palette body=4,1 rubber=0,3 trim=0,2 logo=1,4 light=4,3 \
     --textured glass@1
 ```
 
 Materials on different shaders become different geometries of the donor, so a
 model can use as many shaders as the donor has geometries (three for the
-default donor). A shader with no geometry of its own (the palette, shader 3)
-takes a free geometry built like one of a shader of the same name. Give the
-glass part texture coordinates across the middle of the picture (0.27 to 0.73),
-as the stock lens has.
+default donor), and each part goes only into a geometry the donor draws with
+that shader or one of the same name. The stock camera's third geometry, its
+printed label, has the same vertex layout as the body, but the game does not
+draw a body there (the drawable keeps numbers for each geometry of its own,
+which the tool leaves as they are): with the body and the lens taken, a third
+shader is refused. Give the glass part texture coordinates across the middle of
+the picture (0.27 to 0.73), as the stock lens has.
 
 `--lod-obj far1.obj far2.obj` gives lighter models for the farther levels of
 detail (the last one serves the rest); the same material options apply.
@@ -96,8 +101,8 @@ local BodyProp = require("body_prop")
 
 local cam = BodyProp.new({
     models = { "my_cam", "prop_am_camera_action_01a" }, -- the first one the game knows
-    side = 0.08, forward = 0.136, height = 0.40,        -- metres: right, ahead, up (the ped's frame)
-    pitch = -14, roll = 0,                              -- degrees: the top leans into the chest
+    side = 0.08, forward = 0.16, height = 0.40,         -- metres: right, ahead, up (the ped's frame)
+    pitch = -7, roll = 0,                               -- degrees: the top leans into the chest
     lift = 0.038,                                       -- the model's origin below its middle
     log = function(m) vise.log("my_mod: " .. m) end,
 })
@@ -110,17 +115,44 @@ vise.on_unload(function(reason)
 end)
 ```
 
-The bone is picked for you (the bone on the body's middle line nearest the
-place) or given as `bone = <index>`. Bone axes differ from bone to bone, so the
-module pins the object at the bone once, reads where it went, and pins it again
-with the offset and turn that put it where you asked. How the game reads the
-turn of `ENTITY::ATTACH_ENTITY_TO_ENTITY` is measured once (one test pin) and
-kept in the script's storage.
+The bone is picked for you or given as `bone = <index>`. Picked, it is the
+bone nearest the place among those on the body's middle line in a run like a
+spine (each the next index and 4-20 cm above the one before): the player has
+helper bones near the middle line of the chest that do not bend with it, and
+an object pinned to one floats off the body when it leans or crouches. Bone
+axes differ from bone to bone, so the module pins the object at the bone once,
+reads where it went, and pins it again with the offset and turn that put it
+where you asked. How the game reads the turn of
+`ENTITY::ATTACH_ENTITY_TO_ENTITY` is measured once (one test pin) and kept in
+the script's storage.
+
+The place is where you asked *as the ped stands*. A ped standing still is not
+still: the idle animation sways its chest about 3 cm and turns it up to ten
+degrees against the ped's own frame, so a place worked out at one moment can
+be that far off (half inside the shirt, or round the side of the chest). The
+module puts the object on the first time the ped stands still, looks again
+once a second while it stands still, and after `looks` looks (default 6) pins
+it at the middle of them (the median of each number). From then on the object
+sits at one place on the bone, moving with the chest, and that place is kept
+in the script's storage (`place_key`, default `body_prop_place:<first model>`)
+with the ped's model, the bone and the options: the next load pins the object
+there at once, however the ped stands or moves. Change an option and it is
+measured again. `vise.log` shows `in place: the pin is 0.6 cm from bone 114`
+and later `place kept: the middle of 6 still looks, 2.3 cm from the first`.
 
 A chest slopes back toward the collar: an upright prop touches the shirt only
 at its bottom edge and looks stuck on. Lean its top in (a negative `pitch`,
-about -14 for a body camera on a uniform shirt) and bring `forward` in until
-its back rests on the clothes.
+about -7 for a body camera on a uniform shirt) and move `forward` until its
+back rests on the clothes, a centimetre at a time: the pocket flaps and the
+name tag stand out further than the shirt.
+
+Models streamed by `vise-vfs` from `mods/stream`: `vise-vfs` builds before
+0.5.2 took over the game's model streaming some seconds after scripts started,
+and an object asked for before that loaded the game's own model, which then
+stayed for the whole game (`vise.log`: `[stream:skipped_loaded]`). 0.5.2
+attaches its stream layer early, which should end that. For an older build,
+`start_wait = 30` makes the first object wait, while none of `models` is
+loaded, until the module has run 30 seconds.
 
 `VISE::_CREATE_OBJECT` gives no handle, and the game can make the object long
 after it was asked for, while its model loads. The module keeps every request
@@ -136,3 +168,6 @@ one script never take each other's object.
 - `STREAMING::IS_MODEL_VALID` (`u64->b`) with `vise.mm3_64("my_cam")` is true
   once the game knows the model.
 - `py -I scripts/test-stream-prop.py` runs the tool's tests (no game files).
+- `vise-mod-test tests/luau-lib/body_prop --lib scripts/lib --natives profiles/natives.1.0.2.1.json`
+  runs the library's tests against a fake game whose chest sways (CTest
+  `vise.offline.luau_lib.body_prop`).
