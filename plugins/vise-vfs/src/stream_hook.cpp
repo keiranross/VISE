@@ -1,5 +1,7 @@
 #include "stream_hook.hpp"
 
+#include "readable_regions.hpp"
+
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 #  define VISE_VFS_STREAM_WIN64 1
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -182,19 +184,22 @@ Fn addr_to_fn(uintptr_t addr) noexcept {
     return fn;
 }
 
-bool is_readable_region(uintptr_t addr, size_t bytes) noexcept {
-    if (addr == 0u || bytes == 0u || addr > std::numeric_limits<uintptr_t>::max() - bytes) {
-        return false;
-    }
+// The detour reads from the same few game structures for every file the game
+// registers; see ReadableRegions for why their regions are remembered.
+ReadableRegions g_readable_regions;
+
+RegionAnswer query_region(uintptr_t addr) noexcept {
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) {
-        return false;
+        return {};
     }
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-        return false;
-    }
-    const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return (addr + bytes) <= region_end;
+    const auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    return {mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u, base,
+            base + mbi.RegionSize};
+}
+
+bool is_readable_region(uintptr_t addr, size_t bytes) noexcept {
+    return g_readable_regions.check(addr, bytes, GetTickCount64(), query_region);
 }
 
 bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
@@ -206,12 +211,17 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
         std::memcpy(dst, reinterpret_cast<const void*>(addr), len);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_readable_regions.forget();
         return false;
     }
 #else
     SIZE_T got = 0;
-    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), dst, len, &got) != 0 &&
-           got == len;
+    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), dst, len, &got) != 0 &&
+        got == len) {
+        return true;
+    }
+    g_readable_regions.forget();
+    return false;
 #endif
 }
 

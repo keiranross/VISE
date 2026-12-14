@@ -1,3 +1,4 @@
+#include "readable_regions.hpp"
 #include "runtime_shutdown.hpp"
 #include "stream_index.hpp"
 #include "vfs_config.hpp"
@@ -2046,6 +2047,64 @@ void test_shutdown_runtime_leaks_on_drain_timeout() {
     delete thrown;
 }
 
+// The stream detour reads a few words from the same game structures for every
+// file the game registers. Asking the OS about each read costs milliseconds in
+// a block of a gigabyte, so a region found readable is asked about again only
+// after kRecheckMs, after forget(), or for a read that leaves it.
+void test_readable_regions_cache() {
+    using vise_vfs::ReadableRegions;
+    using vise_vfs::RegionAnswer;
+    int queries = 0;
+    const auto query = [&queries](uintptr_t addr) noexcept {
+        ++queries;
+        if (addr >= 0x10000u && addr < 0x50000u)
+            return RegionAnswer{true, 0x10000u, 0x50000u};
+        if (addr >= 0x60000u && addr < 0x70000u)
+            return RegionAnswer{false, 0x60000u, 0x70000u};
+        return RegionAnswer{};
+    };
+
+    ReadableRegions regions;
+    check(regions.check(0x10010u, 8u, 0u, query) && queries == 1,
+          "readable regions: first read in a region asks the OS");
+    check(regions.check(0x40000u, 8u, 10u, query) && regions.check(0x4FFF8u, 8u, 20u, query) &&
+              queries == 1,
+          "readable regions: later reads in the same region do not ask again");
+    check(!regions.check(0x4FFFCu, 8u, 30u, query) && queries == 2,
+          "readable regions: a read that leaves the region asks again and is refused");
+    check(!regions.check(0x60010u, 8u, 40u, query) && !regions.check(0x60010u, 8u, 50u, query) &&
+              queries == 4,
+          "readable regions: an unreadable region is never remembered");
+    check(!regions.check(0x90000u, 8u, 60u, query) && queries == 5,
+          "readable regions: an unmapped address is refused");
+    check(regions.check(0x10010u, 8u, ReadableRegions::kRecheckMs + 1u, query) && queries == 6,
+          "readable regions: a remembered region is asked about again after kRecheckMs");
+    regions.forget();
+    check(regions.check(0x10010u, 8u, ReadableRegions::kRecheckMs + 2u, query) && queries == 7,
+          "readable regions: forget() drops every remembered region");
+    check(!regions.check(0u, 8u, 0u, query) && !regions.check(0x10010u, 0u, 0u, query) &&
+              !regions.check(std::numeric_limits<uintptr_t>::max() - 3u, 8u, 0u, query) &&
+              queries == 7,
+          "readable regions: null, empty and wrapping reads are refused without asking");
+
+    // More regions than it keeps: the oldest is asked about again, the newest is not.
+    int wide_queries = 0;
+    const auto wide = [&wide_queries](uintptr_t addr) noexcept {
+        ++wide_queries;
+        const uintptr_t base = addr & ~uintptr_t{0xFFFFu};
+        return RegionAnswer{true, base, base + 0x10000u};
+    };
+    ReadableRegions many;
+    for (std::size_t i = 0; i <= ReadableRegions::kCapacity; ++i)
+        (void)many.check(0x100000u + i * 0x10000u, 8u, 0u, wide);
+    const int filled = wide_queries;
+    check(many.check(0x100000u + ReadableRegions::kCapacity * 0x10000u, 8u, 0u, wide) &&
+              wide_queries == filled,
+          "readable regions: the newest region stays remembered when full");
+    check(many.check(0x100000u, 8u, 0u, wide) && wide_queries == filled + 1,
+          "readable regions: the oldest region is dropped when full");
+}
+
 } // namespace
 
 int main() {
@@ -2061,6 +2120,7 @@ int main() {
     test_layer1_excludes_stream_and_layer2_rsc8_safety();
     test_security_and_reliability_hardening();
     test_libcxx_atomic_and_edge_hardening();
+    test_readable_regions_cache();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_vfs_tests FAILED (%d failure(s))\n", g_failures);
