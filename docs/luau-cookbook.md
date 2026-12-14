@@ -1549,7 +1549,7 @@ end)
 ```
 
 - `delta` may be negative; a balance never goes below 0 or above 999,999,999. A `delta` of 0 only reads the balance.
-- It returns -1 when the bucket or the player's inventory is not there (for example while a save loads).
+- Reading or taking from an empty bucket returns 0. The native returns -1 if it cannot complete the operation, such as when the player's inventory is still loading.
 - The money on the HUD, the map and the wheel menu is the HUD script's own copy of the wallet and bank totals. After a booking VISE puts the new totals there too, when the display still shows the totals from before it; otherwise the display catches up at the game's next own booking or save load.
 - Registered only on build `1.0.2.1`, after the inventory code it calls is checked byte for byte; else absent. Check `vise.native.resolve("VISE::_ADD_CASH")`.
 

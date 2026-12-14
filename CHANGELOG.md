@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Custom props (`scripts/stream-prop/`, `scripts/lib/body_prop.luau`, [`docs/custom-props.md`](docs/custom-props.md)):** `stream_prop.py` turns a Wavefront OBJ into a prop model (`.zdr` + `.ztyp`) built on a stock donor prop the modder extracts from their own game, ready for `mods/stream/addon/` (or as a stand-in for the donor with `--replace`): matte colours from the donor's colour chart, its own glass and textures, lighter far models; Python stdlib only, no game files in the repository. `require("body_prop")` spawns an object and wears it on a ped, pinned to a spine bone at a place in the ped's frame; it handles `VISE::_CREATE_OBJECT`'s late objects, measures the place over several still looks (the idle animation sways the chest), and keeps it in storage so the next load pins it at once. Offline tests: `scripts/test-stream-prop.py` and CTest `vise.offline.luau_lib.body_prop`.
 
+### Fixed
+
+- **Empty cash balances.** `VISE::_ADD_CASH` returns 0 when reading or taking from an empty bucket, so the transfer menu can read a wallet at $0.
+
 ---
 
 ## [0.5.2] - 2026-12-14

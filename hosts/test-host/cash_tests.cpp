@@ -199,6 +199,32 @@ bool test_missing_bucket_or_inventory()
     return true;
 }
 
+// The game drops the wallet's CURRENCY_CASH item at $0 (issue #257): a read
+// or a take must report $0 so the menu's transfer can plan into the wallet,
+// while an add without the credit transaction still reports failure.
+void empty_wallet_for_each(void* inventory, const void* definition, void* context)
+{
+    if (definition == &g.wallet_def)
+        return;
+    fake_for_each(inventory, definition, context);
+}
+
+bool test_empty_wallet_reads_zero()
+{
+    CashNative native;
+    reset(native, 0, 92000);
+    native.game.for_each = &empty_wallet_for_each;
+    CHECK(add_cash(native, wallet, 0) == 0);
+    CHECK(add_cash(native, wallet, -10) == 0);
+    CHECK(g.notified.empty());
+    CHECK(add_cash(native, wallet, 10000) == -1);
+    CHECK(g.lines.size() == 1u && g.lines[0].find("no cash item") != std::string::npos);
+    CHECK(add_cash(native, bank, 0) == 92000);
+    g.has_inventory = false;
+    CHECK(add_cash(native, wallet, 0) == -1);
+    return true;
+}
+
 bool test_display_not_holding_totals_is_left_alone()
 {
     CashNative native;
@@ -357,6 +383,7 @@ int main()
         {"bank_takes_and_clamps", test_bank_takes_and_clamps},
         {"zero_delta_only_reads", test_zero_delta_only_reads},
         {"missing_bucket_or_inventory", test_missing_bucket_or_inventory},
+        {"empty_wallet_reads_zero", test_empty_wallet_reads_zero},
         {"display_not_holding_totals_is_left_alone", test_display_not_holding_totals_is_left_alone},
         {"reused_display_field_is_left_alone", test_reused_display_field_is_left_alone},
         {"args_and_unresolved", test_args_and_unresolved},

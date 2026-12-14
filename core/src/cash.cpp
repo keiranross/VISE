@@ -697,6 +697,12 @@ vise_status_t cash_native(void* user, NativeCallContext& ctx) noexcept
                      static_cast<long long>(pathset), static_cast<long long>(delta));
         }
     } else if (!find_fault.faulted && find.inventory && !find.no_definition && !find.not_ready &&
+               delta <= 0) {
+        // The walk ran and found no CURRENCY_CASH stack: the game drops the
+        // item when a bucket reaches $0, so the balance is $0, not unknown.
+        // A read (or a take, which clamps at $0) has nothing to write.
+        balance = 0;
+    } else if (!find_fault.faulted && find.inventory && !find.no_definition && !find.not_ready &&
                delta > 0 && pathset == pathset_wallet && native->game.pay_credit &&
                native->game.no_transaction_id) {
         // An empty ($0) wallet has no CURRENCY_CASH item yet; submit the game's
