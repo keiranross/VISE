@@ -15,13 +15,26 @@ mods/stream/addon/ before the game reads its archetype files.
                 file replace each other).
     --replace   writes <donor model>.zdr only: every object of that stock model
                 shows the new mesh instead (no new name, no archetype file).
+    --lod-obj   lighter versions of the model for the farther levels of detail,
+                nearest first (same axes and materials); without it every level
+                draws --obj, which is fine for a small model.
 
 The model is built on a stock prop (the donor) that you extract from your own
 game with OpenRAGE; nothing of the game is shipped with this tool. The donor's
-shaders and textures stay: OBJ materials are coloured from a palette texture
-(--palette material=column,row picks one of the 5 x 5 swatches of the default
-donor's palette, shader 3), or the OBJ's own texture coordinates are used on
-the shader given by --shader. See docs/custom-props.md.
+shaders and textures stay, and each OBJ material picks its look from them:
+
+    --palette  material=column,row   a flat colour: one of the 5 x 5 swatches of
+                                     the default donor's palette (its shader 3)
+    --spot     material=u,v@shader   one spot (0-1 across the picture) of the
+                                     textures of that donor shader: its colour,
+                                     gloss and metal there, e.g. a patch of
+                                     plain plastic or glass
+    --textured material@shader       the OBJ's own texture coordinates on that
+                                     donor shader (e.g. its lens glass)
+
+Other materials use their own texture coordinates on --shader. Materials on
+different shaders become different geometries of the donor, so there can be as
+many as the donor has. See docs/custom-props.md.
 
 OBJ axes: metres, +z up, +y the prop's front, origin where the model stands.
 """
@@ -32,7 +45,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import drawable_write  # noqa: E402
 import map_types  # noqa: E402
-from mesh import read_obj  # noqa: E402
+from mesh import obj_materials, read_obj  # noqa: E402
 from rhash import mm3_64  # noqa: E402
 
 # The default donor: a small action camera (6 x 8 x 8 cm) in
@@ -79,8 +92,14 @@ def main():
     ap.add_argument('--donor-model', default=DEFAULT_MODEL, help=f'the donor model name (default {DEFAULT_MODEL})')
     ap.add_argument('--palette', nargs='*', default=[], metavar='MATERIAL=COL,ROW',
                     help='colour an OBJ material with a palette swatch (columns and rows 0-4)')
+    ap.add_argument('--spot', nargs='*', default=[], metavar='MATERIAL=U,V@SHADER',
+                    help='give an OBJ material one spot (0-1 across) of the textures of a donor shader')
+    ap.add_argument('--textured', nargs='*', default=[], metavar='MATERIAL@SHADER',
+                    help='draw an OBJ material with its own texture coordinates on a donor shader')
     ap.add_argument('--shader', type=int, default=None,
-                    help=f'the donor shader the mesh is drawn with (default {PALETTE_SHADER} with --palette, else 0)')
+                    help=f'the donor shader of palette materials (default {PALETTE_SHADER}) and of materials not named (default 0)')
+    ap.add_argument('--lod-obj', nargs='*', default=[], metavar='OBJ',
+                    help='lighter models for the farther levels of detail, nearest first')
     ap.add_argument('--lod-dist', default='8,16,32,9998', help='level-of-detail distances in metres')
     ap.add_argument('--stock-typ', action='store_true', help='add the archetype to a copy of the donor\'s archetype file')
     ap.add_argument('--replace', action='store_true', help='stand in for the donor model instead of a new name')
@@ -99,14 +118,33 @@ def main():
         if not (0 <= c < PALETTE_SIDE and 0 <= r < PALETTE_SIDE):
             raise SystemExit(f'palette swatch {cr} is outside 0-{PALETTE_SIDE - 1}')
         pal[name] = ((c + 0.5) / PALETTE_SIDE, (r + 0.5) / PALETTE_SIDE)
-    shader = a.shader if a.shader is not None else (PALETTE_SHADER if pal else 0)
-    mesh = read_obj(a.obj, pal)
-    if not mesh.tris:
-        raise SystemExit(f'{a.obj} has no faces')
+    shader = a.shader if a.shader is not None else (PALETTE_SHADER if pal and not (a.spot or a.textured) else 0)
+    look = {name: (uv, a.shader if a.shader is not None else PALETTE_SHADER) for name, uv in pal.items()}  # material: (fixed uv or None, shader)
+    for item in a.spot:
+        name, rest = item.split('=')
+        uv, sh = rest.split('@')
+        look[name] = (tuple(float(x) for x in uv.split(',')), int(sh))
+    for item in a.textured:
+        name, sh = item.split('@')
+        look[name] = (None, int(sh))
     dist = [float(x) for x in a.lod_dist.split(',')] if a.lod_dist else None
 
-    zdr = drawable_write.transplant(open(a.donor_dr, 'rb').read(), a.dr_flags[0], a.dr_flags[1], [mesh], shader, dist)
-    shape = f'{len(zdr)} bytes, {len(mesh.pos)} vertices, {len(mesh.tris)} triangles'
+    def parts(path):
+        """The OBJ's faces by the donor shader that draws them: [(shader, mesh)]."""
+        by_shader = {}
+        for name in obj_materials(path):
+            by_shader.setdefault(look.get(name, (None, shader))[1], set()).add(name)
+        fixed = {name: uv for name, (uv, _) in look.items() if uv is not None}
+        out = [(sh, read_obj(path, fixed, only=names)) for sh, names in sorted(by_shader.items())]
+        out = [(sh, m) for sh, m in out if m.tris]
+        if not out:
+            raise SystemExit(f'{path} has no faces')
+        return out
+
+    meshes = [parts(path) for path in [a.obj] + a.lod_obj]
+    zdr = drawable_write.transplant(open(a.donor_dr, 'rb').read(), a.dr_flags[0], a.dr_flags[1], meshes, shader, dist)
+    count = lambda lod: f'{sum(len(m.pos) for _, m in lod)} vertices and {sum(len(m.tris) for _, m in lod)} triangles on {len(lod)} shader(s)'
+    shape = f'{len(zdr)} bytes, ' + ', then '.join(count(lod) for lod in meshes)
     if a.replace:
         write(os.path.join(a.out, a.donor_model + '.zdr'), zdr, shape)
         return

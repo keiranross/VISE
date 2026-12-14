@@ -85,6 +85,8 @@ def vertex_buffer(old_vb, slots, mesh, colours):
                 struct.pack_into('<Q', out, o + i * 8, q)
             elif s == 4:
                 struct.pack_into('<I', out, o + i * 4, octahedral(mesh.nrm[i]))
+            elif s == 29 and s in colours:  # a second set of texture coordinates: the donor's own value
+                out[o + i * size:o + (i + 1) * size] = colours[s]
             elif size == 4 and enc == 28:
                 out[o + i * 4:o + i * 4 + 4] = colours.get(s, COLOUR)
             elif enc == 16 and size == 8:
@@ -173,7 +175,42 @@ def write_box(sys_, at, lo, hi):
     struct.pack_into('<8f', sys_, at, lo[0], lo[1], lo[2], lo[0], hi[0], hi[1], hi[2], hi[0])
 
 
+def parts_of(entry, shader):
+    """A level of detail as (shader, mesh) parts: a bare mesh is one part on `shader`."""
+    return list(entry) if isinstance(entry, (list, tuple)) else [(shader, entry)]
+
+
+def place(parts, shaders, slots, names):
+    """Which geometry of a donor model draws each part: {geometry: (shader, mesh)}.
+    `shaders`: the shader each geometry had, `slots`: its vertex parts, `names`:
+    every shader's name. A part goes to the geometry the donor drew with its
+    shader; else to a free one built like a geometry of a shader of that name
+    (the same shader with other textures), so the vertex data suits the shader."""
+    free = list(range(len(shaders)))
+    placed, rest = {}, []
+    for shader, mesh in parts:
+        gi = next((g for g in free if shaders[g] == shader), None)
+        if gi is None:
+            rest.append((shader, mesh))
+        else:
+            free.remove(gi)
+            placed[gi] = (shader, mesh)
+    for shader, mesh in rest:
+        if not 0 <= shader < len(names):
+            raise SystemExit(f'the donor has no shader {shader} (it has {len(names)})')
+        kinds = {slots[g] for g in range(len(shaders)) if shaders[g] < len(names) and names[shaders[g]] == names[shader]}
+        gi = next((g for g in free if slots[g] in kinds), None)
+        if gi is None:
+            raise SystemExit(f'the donor has no geometry left that suits shader {shader}')
+        free.remove(gi)
+        placed[gi] = (shader, mesh)
+    return placed
+
+
 def transplant(data, sys_flags, gfx_flags, lod_meshes, shader, lod_dist):
+    """The donor drawable with new meshes. `lod_meshes`: one entry per level of
+    detail, nearest first (the last one serves the rest): a mesh drawn with
+    `shader`, or a list of (shader, mesh) parts."""
     sys_size = sys_flags & 0x7FFFFFF0
     r = zdr.Resource(data, sys_size)
     if len(r.gfx) != gfx_flags & 0xFFFFFFF0:
@@ -186,16 +223,20 @@ def transplant(data, sys_flags, gfx_flags, lod_meshes, shader, lod_dist):
     for li, lod in enumerate(dr.lods):
         if not lod:
             continue
-        mesh = lod_meshes[min(li, len(lod_meshes) - 1)]
+        parts = parts_of(lod_meshes[min(li, len(lod_meshes) - 1)], shader)
         for mi, model in enumerate(lod):
+            slots = [frozenset(s for s, off, size, enc in g.slots) for g in model.geometries]
+            placed = place(parts, model.shaders, slots, dr.shader_names) if mi == 0 else {}
             boxes = []
             for gi, g in enumerate(model.geometries):
-                m = mesh if (mi == 0 and gi == 0) else nothing_at(mesh)
+                part_shader, m = placed.get(gi, (None, None))
+                if m is None:
+                    m = nothing_at(parts[0][1])
                 old_vb = r.gfx[g.vb.data:g.vb.data + 128]
                 colours = {}
                 for s, off, size, enc in g.slots:
-                    if enc == 28 and size == 4:
-                        colours[s] = bytes(r.gfx[g.vb.data + off:g.vb.data + off + 4])
+                    if (enc == 28 and size == 4) or s == 29:
+                        colours[s] = bytes(r.gfx[g.vb.data + off:g.vb.data + off + size])
                 vb, offsets, vwords = vertex_buffer(old_vb, g.slots, m, colours)
                 ib, nc, tris, refs = index_buffer(m)
                 # the vertex format: part offsets and the count word
@@ -219,8 +260,8 @@ def transplant(data, sys_flags, gfx_flags, lod_meshes, shader, lod_dist):
                         raise SystemExit('two geometries share a buffer')
                     new_blob[old] = new
                 boxes.append(m.bounds())
-                if mi == 0 and gi == 0:
-                    struct.pack_into('<H', sys_, r.sp(model.at + 32) + gi * 2, shader)
+                if part_shader is not None:
+                    struct.pack_into('<H', sys_, r.sp(model.at + 32) + gi * 2, part_shader)
             # the model's boxes: all of it, then one per geometry
             ball = r.sp(model.at + 24)
             if ball is not None:
@@ -230,9 +271,11 @@ def transplant(data, sys_flags, gfx_flags, lod_meshes, shader, lod_dist):
                 for gi, (blo, bhi) in enumerate(boxes):
                     write_box(sys_, ball + 32 * (gi + 1), blo, bhi)
     # the drawable's sphere and box
-    lo, hi = lod_meshes[0].bounds()
+    points = [p for _, m in parts_of(lod_meshes[0], shader) for p in m.pos]
+    lo = tuple(min(p[k] for p in points) for k in range(3))
+    hi = tuple(max(p[k] for p in points) for k in range(3))
     centre = tuple((lo[k] + hi[k]) / 2 for k in range(3))
-    radius = max(math.dist(p, centre) for p in lod_meshes[0].pos)
+    radius = max(math.dist(p, centre) for p in points)
     struct.pack_into('<3ff3f', sys_, 32, *centre, radius, *lo)
     struct.pack_into('<3f', sys_, 64, *hi)
     if lod_dist:

@@ -53,6 +53,32 @@ That writes `mods/stream/addon/my_cam.zdr` and `mods/stream/addon/my_cam.ztyp`.
 Without `--palette`, the OBJ's own texture coordinates are used on the shader
 given by `--shader`.
 
+Flat palette colours look like painted plastic. For real surfaces, borrow the
+donor's own: each material can take one spot of a donor shader's textures
+(its colour, gloss and metal there) or use its own texture coordinates on a
+donor shader, such as the stock camera's lens glass. The default donor's body
+shader 0 has plain spots of matte plastic, satin plastic, glossy black glass
+and bare metal:
+
+```text
+    --palette black=4,1 yellow=1,4 red=4,3 \
+    --spot matte=0.1426,0.1426@0 satin=0.3613,0.3535@0 gloss=0.8379,0.7207@0 metal=0.5332,0.3301@0 \
+    --textured glass@1
+```
+
+Materials on different shaders become different geometries of the donor, so a
+model can use as many shaders as the donor has geometries (three for the
+default donor). A shader with no geometry of its own (the palette, shader 3)
+takes a free geometry built like one of a shader of the same name. Give the
+glass part texture coordinates across the middle of the picture (0.27 to 0.73),
+as the stock lens has.
+
+`--lod-obj far1.obj far2.obj` gives lighter models for the farther levels of
+detail (the last one serves the rest); the same material options apply.
+
+The game streams textures in after the model: for the first seconds a new
+prop may show flat grey before its colours load.
+
 - `--stock-typ` puts the new archetype into a copy of the donor's archetype
   file instead (`mods/stream/am_electronics.ztyp`, standing in for the stock
   file, which the game always loads). Two mods that do this to the same file
@@ -70,8 +96,8 @@ local BodyProp = require("body_prop")
 
 local cam = BodyProp.new({
     models = { "my_cam", "prop_am_camera_action_01a" }, -- the first one the game knows
-    side = 0.08, forward = 0.145, height = 0.40,        -- metres: right, ahead, up (the ped's frame)
-    pitch = 0, roll = 0,                                -- degrees
+    side = 0.08, forward = 0.136, height = 0.40,        -- metres: right, ahead, up (the ped's frame)
+    pitch = -14, roll = 0,                              -- degrees: the top leans into the chest
     lift = 0.038,                                       -- the model's origin below its middle
     log = function(m) vise.log("my_mod: " .. m) end,
 })
@@ -90,6 +116,18 @@ module pins the object at the bone once, reads where it went, and pins it again
 with the offset and turn that put it where you asked. How the game reads the
 turn of `ENTITY::ATTACH_ENTITY_TO_ENTITY` is measured once (one test pin) and
 kept in the script's storage.
+
+A chest slopes back toward the collar: an upright prop touches the shirt only
+at its bottom edge and looks stuck on. Lean its top in (a negative `pitch`,
+about -14 for a body camera on a uniform shirt) and bring `forward` in until
+its back rests on the clothes.
+
+`VISE::_CREATE_OBJECT` gives no handle, and the game can make the object long
+after it was asked for, while its model loads. The module keeps every request
+that was not answered: a late object is worn if none is yet, and deleted if
+one is already worn or none is wanted any more (up to five minutes after the
+request), so no spare copies are left lying in the world. Two `BodyProp`s in
+one script never take each other's object.
 
 ## Checking
 

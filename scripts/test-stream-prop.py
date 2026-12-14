@@ -15,7 +15,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "stream-prop"))
 
 import drawable_write  # noqa: E402
 import map_types  # noqa: E402
-from mesh import Mesh, read_obj  # noqa: E402
+from mesh import Mesh, obj_materials, read_obj  # noqa: E402
 from rhash import joaat, mm3_64  # noqa: E402
 
 
@@ -69,6 +69,51 @@ class ObjTests(unittest.TestCase):
         m = read_obj(self._obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl red\nf -3 -2 -1\n"), {"red": (0.9, 0.9)})
         self.assertEqual(len(m.tris), 1)
         self.assertTrue(all(uv == (0.9, 0.9) for uv in m.uv))
+
+    TWO = ("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nusemtl glass\nf 1 2 4\nf 1 3 4\n"
+           "usemtl body\nf 2 3 4\nusemtl glass\nf 4 3 2\n")
+
+    def test_materials_in_order(self):
+        # faces before the first usemtl count as material None; each name once
+        self.assertEqual(obj_materials(self._obj(self.TWO)), [None, "glass", "body"])
+
+    def test_only_some_materials(self):
+        p = self._obj(self.TWO)
+        self.assertEqual(len(read_obj(p, only={"glass"}).tris), 3)
+        self.assertEqual(len(read_obj(p, only={"body", None}).tris), 2)
+        body = read_obj(p, {"body": (0.5, 0.5)}, only={"body"})
+        self.assertTrue(all(uv == (0.5, 0.5) for uv in body.uv))
+
+
+class PlaceTests(unittest.TestCase):
+    """Which donor geometry draws each (shader, mesh) part."""
+    BODY = frozenset({0, 4, 24, 28})
+    GLASS = frozenset({0, 4, 24, 25, 28, 29})
+    # the stock action camera: geometries on shaders 0, 1, 2; shader 3 has the
+    # same name as shader 0 but no geometry of its own
+    SHADERS = [0, 1, 2]
+    SLOTS = [BODY, GLASS, BODY]
+    NAMES = [0xBCF03FC1, 0xFD9F54F8, 0xE0B4C573, 0xBCF03FC1]
+
+    def test_parts_go_to_their_shaders_geometry(self):
+        got = drawable_write.place([(1, "lens"), (0, "body")], self.SHADERS, self.SLOTS, self.NAMES)
+        self.assertEqual(got, {0: (0, "body"), 1: (1, "lens")})
+
+    def test_a_shader_without_geometry_takes_a_free_one_of_its_kind(self):
+        # shader 3 is built like shader 0: its part goes to a free geometry with
+        # shader 0's vertex parts, never to the glass one
+        got = drawable_write.place([(0, "body"), (3, "palette")], self.SHADERS, self.SLOTS, self.NAMES)
+        self.assertEqual(got, {0: (0, "body"), 2: (3, "palette")})
+
+    def test_no_room_or_no_such_shader(self):
+        with self.assertRaises(SystemExit):
+            drawable_write.place([(0, "a"), (3, "b"), (3, "c")], self.SHADERS, self.SLOTS, self.NAMES)
+        with self.assertRaises(SystemExit):
+            drawable_write.place([(7, "a")], self.SHADERS, self.SLOTS, self.NAMES)
+
+    def test_a_bare_mesh_is_one_part(self):
+        self.assertEqual(drawable_write.parts_of("m", 3), [(3, "m")])
+        self.assertEqual(drawable_write.parts_of([(1, "a")], 3), [(1, "a")])
 
 
 def decode_index_buffer(data: bytes):

@@ -180,12 +180,26 @@ def box(lo, hi, uv):
     return m
 
 
-def read_obj(path, uv_of_material=None):
+def obj_materials(path):
+    """The usemtl names of an OBJ in their order; None stands for faces before the first."""
+    names, current = [], None
+    for line in open(path, encoding='utf-8', errors='replace'):
+        p = line.split()
+        if p and p[0] == 'usemtl' and len(p) > 1:
+            current = p[1]
+        elif p and p[0] == 'f' and current not in names:
+            names.append(current)
+    return names
+
+
+def read_obj(path, uv_of_material=None, only=None):
     """A Wavefront OBJ (v, vn, vt, f; polygons fanned): one Mesh. `uv_of_material`
-    maps a usemtl name to a fixed uv (for palette colours); else the file's vt."""
+    maps a usemtl name to a fixed uv (for palette colours); else the file's vt.
+    `only`: the usemtl names whose faces are read (None in it: faces without one)."""
     vs, vns, vts = [], [], []
     m = Mesh()
     fixed = None
+    current = None
     seen = {}
     for line in open(path, encoding='utf-8', errors='replace'):
         p = line.split()
@@ -198,8 +212,11 @@ def read_obj(path, uv_of_material=None):
         elif p[0] == 'vt':
             vts.append((float(p[1]), 1.0 - float(p[2]) if len(p) > 2 else 0.0))
         elif p[0] == 'usemtl':
-            fixed = (uv_of_material or {}).get(p[1])
+            current = p[1] if len(p) > 1 else None
+            fixed = (uv_of_material or {}).get(current)
         elif p[0] == 'f':
+            if only is not None and current not in only:
+                continue
             corner = []
             for c in p[1:]:
                 k = (c, fixed)

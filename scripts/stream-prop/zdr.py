@@ -117,6 +117,8 @@ class Drawable:
             self.lods.append([Model(r, r.sp(ml + i * 8)) for i in range(n)])
         self.group = r.sp(at + 16)
         self.shader_count = u16(r.sys, self.group + 24)
+        shaders = r.sp(self.group + 16)
+        self.shader_names = [u32(r.sys, r.sp(shaders + i * 8)) for i in range(self.shader_count)] if shaders is not None else []
 
 
 def clusters(r, g):
