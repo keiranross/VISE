@@ -147,6 +147,22 @@ end
 
 BodyProp._math = { compose = compose, decompose = decompose, PERMS = PERMS } -- for tests
 
+-- Optional test/host hooks for offline testing without the game: every native
+-- call goes through `native` (same arguments and results as vise.native.call)
+-- and every handle check through `handle_valid`.
+BodyProp.hooks = {
+    native = nil :: ((name: string, sig: string, ...any) -> ...any)?,
+    handle_valid = nil :: ((h: any) -> boolean)?,
+}
+
+local function handle_ok(h: any): boolean
+    local hook = BodyProp.hooks.handle_valid
+    if hook ~= nil then
+        return hook(h)
+    end
+    return vise.native.handle_valid(h)
+end
+
 -- ---------------------------------------------------------------------------
 -- The object
 -- ---------------------------------------------------------------------------
@@ -202,7 +218,7 @@ function BodyProp.new(opts: Options)
 end
 
 function Prop:call(name: string, sig: string, ...: any): (boolean, any, any, any)
-    local ok, a, b, c = pcall(vise.native.call, name, sig, ...)
+    local ok, a, b, c = pcall(BodyProp.hooks.native or vise.native.call, name, sig, ...)
     if not ok then
         if not self.warned[name] then
             self.warned[name] = true
@@ -283,7 +299,7 @@ function Prop:find(at: V): string?
     for _, mission in { true, false } do
         local ok, h = self:call("OBJECT::GET_CLOSEST_OBJECT_OF_TYPE", "v3,f32,u64,u64,b->h",
             at[1], at[2], at[3], FIND_RADIUS, self.model, 0, mission)
-        if ok and type(h) == "string" and vise.native.handle_valid(h) and self:exists(h) then
+        if ok and type(h) == "string" and handle_ok(h) and self:exists(h) then
             local got, model = self:call("ENTITY::GET_ENTITY_MODEL", "h->u64", h)
             if got and type(model) == "string" and string.upper(model) == string.upper(self.model) then
                 return h
@@ -380,7 +396,7 @@ function Prop:update(dt: number, want: boolean, ped: string?)
     local who = ped
     if who == nil then
         local ok, p = self:call("PLAYER::PLAYER_PED_ID", "->h")
-        who = if ok and type(p) == "string" and vise.native.handle_valid(p) then p else nil
+        who = if ok and type(p) == "string" and handle_ok(p) then p else nil
     end
     if who == nil or not want then
         if self.obj ~= nil then
