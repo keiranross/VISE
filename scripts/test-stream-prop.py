@@ -87,33 +87,85 @@ class ObjTests(unittest.TestCase):
 
 class PlaceTests(unittest.TestCase):
     """Which donor geometry draws each (shader, mesh) part."""
-    BODY = frozenset({0, 4, 24, 28})
-    GLASS = frozenset({0, 4, 24, 25, 28, 29})
-    # the stock action camera: geometries on shaders 0, 1, 2; shader 3 has the
+    # the stock action camera: geometries on shaders 0 (body), 1 (lens glass),
+    # 2 (printed label, the same vertex parts as the body); shader 3 has the
     # same name as shader 0 but no geometry of its own
     SHADERS = [0, 1, 2]
-    SLOTS = [BODY, GLASS, BODY]
     NAMES = [0xBCF03FC1, 0xFD9F54F8, 0xE0B4C573, 0xBCF03FC1]
 
     def test_parts_go_to_their_shaders_geometry(self):
-        got = drawable_write.place([(1, "lens"), (0, "body")], self.SHADERS, self.SLOTS, self.NAMES)
+        got = drawable_write.place([(1, "lens"), (0, "body")], self.SHADERS, self.NAMES)
         self.assertEqual(got, {0: (0, "body"), 1: (1, "lens")})
 
-    def test_a_shader_without_geometry_takes_a_free_one_of_its_kind(self):
-        # shader 3 is built like shader 0: its part goes to a free geometry with
-        # shader 0's vertex parts, never to the glass one
-        got = drawable_write.place([(0, "body"), (3, "palette")], self.SHADERS, self.SLOTS, self.NAMES)
-        self.assertEqual(got, {0: (0, "body"), 2: (3, "palette")})
+    def test_a_shader_without_geometry_takes_a_free_one_of_its_name(self):
+        got = drawable_write.place([(3, "palette"), (1, "lens")], self.SHADERS, self.NAMES)
+        self.assertEqual(got, {0: (3, "palette"), 1: (1, "lens")})
 
-    def test_no_room_or_no_such_shader(self):
+    def test_never_a_geometry_of_another_shader(self):
+        # the label geometry has the body's vertex parts, but the game does not
+        # draw a body there: no room is an error, not the label geometry
         with self.assertRaises(SystemExit):
-            drawable_write.place([(0, "a"), (3, "b"), (3, "c")], self.SHADERS, self.SLOTS, self.NAMES)
+            drawable_write.place([(0, "body"), (3, "palette")], self.SHADERS, self.NAMES)
+
+    def test_no_such_shader(self):
         with self.assertRaises(SystemExit):
-            drawable_write.place([(7, "a")], self.SHADERS, self.SLOTS, self.NAMES)
+            drawable_write.place([(7, "a")], self.SHADERS, self.NAMES)
 
     def test_a_bare_mesh_is_one_part(self):
         self.assertEqual(drawable_write.parts_of("m", 3), [(3, "m")])
         self.assertEqual(drawable_write.parts_of([(1, "a")], 3), [(1, "a")])
+
+
+def synthetic_shaders(keys):
+    """A system part with one shader per entry of `keys` ({texture parameter
+    name: texture key}) and the list of them at 0: (Resource, list offset)."""
+    sys_ = bytearray(0x400 * (len(keys) + 1))
+    ptr = lambda at, to: struct.pack_into("<Q", sys_, at, drawable_write.zdr.SYS + to)
+    for i, slots in enumerate(keys):
+        base = 0x400 * (i + 1)
+        shader, info, texlist = base, base + 0x40, base + 0x100
+        ptr(i * 8, shader)
+        ptr(shader + 16, texlist)
+        ptr(shader + 32, info)
+        sys_[info + 1] = len(slots)  # textures
+        sys_[info + 4] = len(slots) + 1  # parameters: the textures and one number
+        for n, (name, key) in enumerate(slots.items()):
+            struct.pack_into("<II", sys_, info + 8 + n * 8, name, n << 2)
+            texture = base + 0x200 + n * 0x80
+            record = texture + 0x50
+            ptr(texlist + n * 8, texture)
+            ptr(texture + 48, record)
+            struct.pack_into("<I", sys_, record - 16, 6)  # the record's kind
+            struct.pack_into("<I", sys_, record - 8, key & 0xFFFF)  # its check value
+            struct.pack_into("<Q", sys_, record + 8, key)
+        struct.pack_into("<II", sys_, info + 8 + len(slots) * 8, 0x12345678, 1)  # a number parameter
+    return drawable_write.zdr.Resource(bytes(sys_), len(sys_)), 0
+
+
+class ShareTexturesTests(unittest.TestCase):
+    D, S, T = drawable_write.DIFFUSE_TEX, drawable_write.SPECULAR_TEX, 0x2C8D7182
+
+    def records(self, r, i):
+        return drawable_write.texture_records(r, r.sp(i * 8))
+
+    def test_slots_point_at_the_other_shaders_textures(self):
+        r, lst = synthetic_shaders([{self.D: 0xA0, self.S: 0xA1, self.T: 0xA2}, {self.D: 0xB0, self.S: 0xB1, self.T: 0xB2}])
+        done = drawable_write.copy_texture_keys(r, lst, 2, 1, 0, [self.D, self.S])
+        self.assertEqual([(n, o, k) for n, o, k in done], [(self.D, 0xA0, 0xB0), (self.S, 0xA1, 0xB1)])
+        body, chart = self.records(r, 0), self.records(r, 1)
+        u32, u64 = drawable_write.zdr.u32, drawable_write.zdr.u64
+        self.assertEqual(u64(r.sys, body[self.D] + 8), 0xB0)
+        self.assertEqual(u32(r.sys, body[self.D] - 8), 0xB0)
+        self.assertEqual(u64(r.sys, body[self.T] + 8), 0xA2, "other slots keep their textures")
+        self.assertNotEqual(body[self.D], chart[self.D], "each shader keeps its own record")
+        self.assertEqual(u64(r.sys, chart[self.D] + 8), 0xB0)
+
+    def test_an_empty_or_missing_slot_stops(self):
+        r, lst = synthetic_shaders([{self.D: 0xA0}, {self.D: 0xB0, self.S: 0xB1}])
+        with self.assertRaises(SystemExit):
+            drawable_write.copy_texture_keys(r, lst, 2, 1, 0, [self.S])
+        with self.assertRaises(SystemExit):
+            drawable_write.copy_texture_keys(r, lst, 2, 1, 2, [self.D])
 
 
 def decode_index_buffer(data: bytes):

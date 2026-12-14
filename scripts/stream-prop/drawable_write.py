@@ -4,9 +4,10 @@ game's model of that name, so every object of that model shows the new mesh.
 
 The donor keeps its structures, shaders and archetype; only the vertex and
 index data, their counts and pointers, the bounds and the level-of-detail
-distances change. In each level of detail the first geometry gets the mesh
-(with the shader chosen by --shader); the other geometries get one triangle
-of no size, so they draw nothing.
+distances change. In each level of detail every part of the mesh goes to a
+geometry the donor draws with the part's shader (or a shader of the same
+name); the other geometries get one triangle of no size, so they draw nothing.
+share_textures() then points a shader's texture slots at another's textures.
 
 Used by stream_prop.py. DONOR is the decoded drawable as `openrage extract`
 writes it (system part, then graphics part); its two resource flags are the
@@ -26,6 +27,8 @@ CLUSTER_VERTS = 128
 CLUSTER_TRIS = 128
 CELL = 16.0  # cluster centres are stored on a grid of 1/16 m
 COLOUR = bytes((0xFF, 0xFF, 0x02, 0xFF))  # the donor's vertex colour
+DIFFUSE_TEX = 0xC8E8C282  # texture parameter names (joaat), as OpenRAGE names them
+SPECULAR_TEX = 0xC6F46E79
 
 
 def half_up(x):
@@ -180,12 +183,18 @@ def parts_of(entry, shader):
     return list(entry) if isinstance(entry, (list, tuple)) else [(shader, entry)]
 
 
-def place(parts, shaders, slots, names):
+def place(parts, shaders, names):
     """Which geometry of a donor model draws each part: {geometry: (shader, mesh)}.
-    `shaders`: the shader each geometry had, `slots`: its vertex parts, `names`:
-    every shader's name. A part goes to the geometry the donor drew with its
-    shader; else to a free one built like a geometry of a shader of that name
-    (the same shader with other textures), so the vertex data suits the shader."""
+    `shaders`: the shader each geometry had, `names`: every shader's name. A
+    part goes to the geometry the donor drew with its shader; else to a free
+    geometry the donor drew with a shader of the same name (the same shader
+    with other textures), so the vertex data suits the shader.
+
+    Never to a geometry of another shader, even one with the same vertex parts:
+    the drawable keeps numbers for each geometry of its own (a table at +0xB0
+    that this tool does not rewrite), and in the game a whole camera body put
+    in the stock camera's printed-label geometry did not show, where in its
+    body geometry it did."""
     free = list(range(len(shaders)))
     placed, rest = {}, []
     for shader, mesh in parts:
@@ -198,10 +207,10 @@ def place(parts, shaders, slots, names):
     for shader, mesh in rest:
         if not 0 <= shader < len(names):
             raise SystemExit(f'the donor has no shader {shader} (it has {len(names)})')
-        kinds = {slots[g] for g in range(len(shaders)) if shaders[g] < len(names) and names[shaders[g]] == names[shader]}
-        gi = next((g for g in free if slots[g] in kinds), None)
+        gi = next((g for g in free if shaders[g] < len(names) and names[shaders[g]] == names[shader]), None)
         if gi is None:
-            raise SystemExit(f'the donor has no geometry left that suits shader {shader}')
+            raise SystemExit(f'the donor has no geometry left that it draws with a shader like {shader} '
+                             f'({names[shader]:08X}): put that part on another shader')
         free.remove(gi)
         placed[gi] = (shader, mesh)
     return placed
@@ -225,8 +234,7 @@ def transplant(data, sys_flags, gfx_flags, lod_meshes, shader, lod_dist):
             continue
         parts = parts_of(lod_meshes[min(li, len(lod_meshes) - 1)], shader)
         for mi, model in enumerate(lod):
-            slots = [frozenset(s for s, off, size, enc in g.slots) for g in model.geometries]
-            placed = place(parts, model.shaders, slots, dr.shader_names) if mi == 0 else {}
+            placed = place(parts, model.shaders, dr.shader_names) if mi == 0 else {}
             boxes = []
             for gi, g in enumerate(model.geometries):
                 part_shader, m = placed.get(gi, (None, None))
@@ -301,3 +309,60 @@ def transplant(data, sys_flags, gfx_flags, lod_meshes, shader, lod_dist):
     new_sys = (sys_flags & 0x8000000F) | len(sys_)
     new_gfx = (gfx_flags & 0xF) | len(gfx)
     return struct.pack('<4I', RSC8, version, new_sys, new_gfx) + bytes(sys_) + bytes(gfx)
+
+
+def texture_records(r, shader_at):
+    """{texture parameter name: its texture record (a system offset), or None
+    when the slot is empty} for the shader at system offset `shader_at`."""
+    S = r.sys
+    info, tl = r.sp(shader_at + 32), r.sp(shader_at + 16)
+    ntex = S[info + 1]
+    out = {}
+    for p in range(S[info + 4]):
+        name, d = zdr.u32(S, info + 8 + p * 8), zdr.u32(S, info + 8 + p * 8 + 4)
+        if d & 3 != 0:
+            continue  # a number parameter
+        n = d >> 2 & 255
+        t = r.sp(tl + n * 8) if tl is not None and n < ntex else None
+        out[name] = r.sp(t + 48) if t is not None else None
+    return out
+
+
+def copy_texture_keys(r, shader_list, count, from_shader, to_shader, names):
+    """Points the slots `names` of shader `to_shader` at the textures of
+    `from_shader`'s, in r.sys. Each shader keeps its own texture records; only
+    a record's texture key (8 bytes at +8) and the check value before it (4
+    bytes at -8) are copied. Returns [(name, old key, new key)]."""
+    for i in (from_shader, to_shader):
+        if not 0 <= i < count:
+            raise SystemExit(f'the donor has no shader {i} (it has {count})')
+    S = r.sys
+    every = [texture_records(r, r.sp(shader_list + i * 8)) for i in range(count)]
+    have, give = every[from_shader], every[to_shader]
+    done = []
+    for name in names:
+        f, t = have.get(name), give.get(name)
+        if f is None or t is None:
+            raise SystemExit(f'texture slot {name:08X} is not filled in both shader {from_shader} and shader {to_shader}')
+        if zdr.u32(S, f - 16) != zdr.u32(S, t - 16):
+            raise SystemExit(f'texture slot {name:08X}: the two records are of different kinds')
+        if any(t in recs.values() for i, recs in enumerate(every) if i != to_shader):
+            raise SystemExit(f'texture slot {name:08X}: shader {to_shader} shares its record with another shader')
+        old = zdr.u64(S, t + 8)
+        S[t - 8:t - 4] = S[f - 8:f - 4]
+        S[t + 8:t + 16] = S[f + 8:f + 16]
+        done.append((name, old, zdr.u64(S, t + 8)))
+    return done
+
+
+def share_textures(data, from_shader, to_shader, names):
+    """A written drawable (.zdr bytes, not compressed) whose shader
+    `to_shader` draws with `from_shader`'s textures in the slots `names`."""
+    magic, _, sys_flags, gfx_flags = struct.unpack_from('<4I', data, 0)
+    sys_size = sys_flags & 0x7FFFFFF0
+    if magic != RSC8 or len(data) != 16 + sys_size + (gfx_flags & 0xFFFFFFF0):
+        raise SystemExit('not a drawable as transplant() writes it')
+    r = zdr.Resource(data[16:], sys_size)
+    dr = zdr.Drawable(r)
+    copy_texture_keys(r, r.sp(dr.group + 16), dr.shader_count, from_shader, to_shader, names)
+    return bytes(data[:16]) + bytes(r.sys) + bytes(r.gfx)

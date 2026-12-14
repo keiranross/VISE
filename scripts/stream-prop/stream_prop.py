@@ -23,8 +23,12 @@ The model is built on a stock prop (the donor) that you extract from your own
 game with OpenRAGE; nothing of the game is shipped with this tool. The donor's
 shaders and textures stay, and each OBJ material picks its look from them:
 
-    --palette  material=column,row   a flat colour: one of the 5 x 5 swatches of
-                                     the default donor's palette (its shader 3)
+    --palette  material=column,row   a flat matte colour: one of the 5 x 5
+                                     swatches of the default donor's colour chart
+                                     (the textures of its shader 3, which draws
+                                     nothing); drawn by the donor's body shader
+                                     (shader 0), set to draw with that chart and
+                                     its rough finish
     --spot     material=u,v@shader   one spot (0-1 across the picture) of the
                                      textures of that donor shader: its colour,
                                      gloss and metal there, e.g. a patch of
@@ -34,7 +38,9 @@ shaders and textures stay, and each OBJ material picks its look from them:
 
 Other materials use their own texture coordinates on --shader. Materials on
 different shaders become different geometries of the donor, so there can be as
-many as the donor has. See docs/custom-props.md.
+many as the donor has, and each only in a geometry the donor drew with that
+shader. With --palette, every material on the body shader needs a swatch (that
+shader then draws the chart). See docs/custom-props.md.
 
 OBJ axes: metres, +z up, +y the prop's front, origin where the model stands.
 """
@@ -45,6 +51,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import drawable_write  # noqa: E402
 import map_types  # noqa: E402
+import zdr  # noqa: E402
 from mesh import obj_materials, read_obj  # noqa: E402
 from rhash import mm3_64  # noqa: E402
 
@@ -54,8 +61,23 @@ from rhash import mm3_64  # noqa: E402
 DEFAULT_MODEL = 'prop_am_camera_action_01a'
 DEFAULT_DR_FLAGS = (0x00005DAB, 0x00011D71)
 DEFAULT_TYP_FLAGS = (0x000B0000, 0x00000003)
-PALETTE_SHADER = 3
+PALETTE_SHADER = 3  # the shader with the colour chart (no geometry draws with it)
 PALETTE_SIDE = 5
+
+
+def body_shader(donor, sys_flags):
+    """The shader that draws palette materials: the first one a geometry of the
+    donor's nearest level of detail is drawn with that has the palette shader's
+    name (the same shader with other textures)."""
+    dr = zdr.Drawable(zdr.Resource(donor, sys_flags & 0x7FFFFFF0))
+    names = dr.shader_names
+    if len(names) <= PALETTE_SHADER:
+        raise SystemExit(f'the donor has no shader {PALETTE_SHADER} with a colour chart')
+    for model in dr.lods[0] or []:
+        for sh in model.shaders:
+            if sh != PALETTE_SHADER and sh < len(names) and names[sh] == names[PALETTE_SHADER]:
+                return sh
+    raise SystemExit(f'no geometry of the donor is drawn with a shader like its shader {PALETTE_SHADER}')
 
 
 def flags(text):
@@ -96,8 +118,8 @@ def main():
                     help='give an OBJ material one spot (0-1 across) of the textures of a donor shader')
     ap.add_argument('--textured', nargs='*', default=[], metavar='MATERIAL@SHADER',
                     help='draw an OBJ material with its own texture coordinates on a donor shader')
-    ap.add_argument('--shader', type=int, default=None,
-                    help=f'the donor shader of palette materials (default {PALETTE_SHADER}) and of materials not named (default 0)')
+    ap.add_argument('--shader', type=int, default=0,
+                    help='the donor shader of materials not named (default 0)')
     ap.add_argument('--lod-obj', nargs='*', default=[], metavar='OBJ',
                     help='lighter models for the farther levels of detail, nearest first')
     ap.add_argument('--lod-dist', default='8,16,32,9998', help='level-of-detail distances in metres')
@@ -118,8 +140,10 @@ def main():
         if not (0 <= c < PALETTE_SIDE and 0 <= r < PALETTE_SIDE):
             raise SystemExit(f'palette swatch {cr} is outside 0-{PALETTE_SIDE - 1}')
         pal[name] = ((c + 0.5) / PALETTE_SIDE, (r + 0.5) / PALETTE_SIDE)
-    shader = a.shader if a.shader is not None else (PALETTE_SHADER if pal and not (a.spot or a.textured) else 0)
-    look = {name: (uv, a.shader if a.shader is not None else PALETTE_SHADER) for name, uv in pal.items()}  # material: (fixed uv or None, shader)
+    donor = open(a.donor_dr, 'rb').read()
+    body = body_shader(donor, a.dr_flags[0]) if pal else None
+    shader = a.shader
+    look = {name: (uv, body) for name, uv in pal.items()}  # material: (fixed uv or None, shader)
     for item in a.spot:
         name, rest = item.split('=')
         uv, sh = rest.split('@')
@@ -134,6 +158,11 @@ def main():
         by_shader = {}
         for name in obj_materials(path):
             by_shader.setdefault(look.get(name, (None, shader))[1], set()).add(name)
+        if body is not None:
+            own = sorted(n for n in by_shader.get(body, ()) if n not in pal)
+            if own:
+                raise SystemExit(f'{path}: {", ".join(own)} would draw on shader {body}, which draws the colour chart '
+                                 'with --palette: give each a swatch, or put it on another shader (--spot, --textured, --shader)')
         fixed = {name: uv for name, (uv, _) in look.items() if uv is not None}
         out = [(sh, read_obj(path, fixed, only=names)) for sh, names in sorted(by_shader.items())]
         out = [(sh, m) for sh, m in out if m.tris]
@@ -142,13 +171,17 @@ def main():
         return out
 
     meshes = [parts(path) for path in [a.obj] + a.lod_obj]
-    zdr = drawable_write.transplant(open(a.donor_dr, 'rb').read(), a.dr_flags[0], a.dr_flags[1], meshes, shader, dist)
+    out = drawable_write.transplant(donor, a.dr_flags[0], a.dr_flags[1], meshes, shader, dist)
+    if body is not None:
+        # the body shader draws the colour chart with the chart's own rough finish
+        out = drawable_write.share_textures(out, PALETTE_SHADER, body,
+                                            [drawable_write.DIFFUSE_TEX, drawable_write.SPECULAR_TEX])
     count = lambda lod: f'{sum(len(m.pos) for _, m in lod)} vertices and {sum(len(m.tris) for _, m in lod)} triangles on {len(lod)} shader(s)'
-    shape = f'{len(zdr)} bytes, ' + ', then '.join(count(lod) for lod in meshes)
+    shape = f'{len(out)} bytes, ' + ', then '.join(count(lod) for lod in meshes)
     if a.replace:
-        write(os.path.join(a.out, a.donor_model + '.zdr'), zdr, shape)
+        write(os.path.join(a.out, a.donor_model + '.zdr'), out, shape)
         return
-    write(os.path.join(a.out, 'addon', a.name + '.zdr'), zdr, shape)
+    write(os.path.join(a.out, 'addon', a.name + '.zdr'), out, shape)
     donor_typ = open(a.donor_typ, 'rb').read()
     if a.stock_typ:
         typ = map_types.add(donor_typ, a.donor_model, a.name)
