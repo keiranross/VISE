@@ -6,7 +6,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <initializer_list>
+#include <iterator>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -628,6 +630,106 @@ bool test_two_threads_patch_at_once()
     return true;
 }
 
+// The patch lock every VISE module takes before it suspends threads (vise-vfs
+// builds the same core/src/thread_suspend.cpp), held here as another module's
+// patch would hold it.
+struct PatchLockHeld {
+    HANDLE lock = nullptr;
+
+    ~PatchLockHeld() { release(); }
+
+    bool take()
+    {
+        wchar_t name[40] = {};
+        CHECK(std::swprintf(name, std::size(name), L"Local\\VISE.HookPatch.%08lX",
+                            GetCurrentProcessId()) > 0);
+        lock = CreateMutexW(nullptr, FALSE, name);
+        CHECK(lock != nullptr);
+        CHECK(WaitForSingleObject(lock, 0) == WAIT_OBJECT_0);
+        return true;
+    }
+
+    void release()
+    {
+        if (lock != nullptr) {
+            (void)ReleaseMutex(lock);
+            (void)CloseHandle(lock);
+            lock = nullptr;
+        }
+    }
+};
+
+struct InstallOnce {
+    uint8_t* entry = nullptr;
+    EntryHookResult result = EntryHookResult::ok;
+    const char* reason = nullptr;
+    bool removed = false;
+};
+
+DWORD WINAPI install_once(void* arg)
+{
+    auto& job = *static_cast<InstallOnce*>(arg);
+    EntryHook hook;
+    void* original = nullptr;
+    job.result =
+        hook.install(job.entry, fn_ptr_to_void(&detour_sum), sum_args, &original, &job.reason);
+    job.removed = job.result == EntryHookResult::ok && hook.uninstall();
+    return 0;
+}
+
+// Another module's pass holds the lock for as long as suspending every thread
+// takes: longer on a busy machine or with a game's hundreds of threads, and
+// the waiting thread is itself suspended meanwhile. A patch that starts then
+// waits its turn instead of failing.
+bool test_waits_for_another_patch()
+{
+    CodePage page;
+    CHECK(page.allocate());
+    std::memcpy(page.bytes, sum_args, sizeof(sum_args));
+    CHECK(page.protect(0u, CodePage::size, PAGE_EXECUTE_READ));
+
+    PatchLockHeld held;
+    CHECK(held.take());
+    InstallOnce job;
+    job.entry = page.bytes;
+    HANDLE thread = CreateThread(nullptr, 0, install_once, &job, 0, nullptr);
+    CHECK(thread != nullptr);
+    const DWORD early = WaitForSingleObject(thread, 500u);
+    held.release();
+    const DWORD finished = WaitForSingleObject(thread, 10000u);
+    (void)CloseHandle(thread);
+    CHECK(early == WAIT_TIMEOUT && finished == WAIT_OBJECT_0);
+    CHECK(job.result == EntryHookResult::ok && job.reason == nullptr && job.removed);
+    CHECK(std::memcmp(page.bytes, sum_args, sizeof(sum_args)) == 0);
+    return true;
+}
+
+// A lock that is never released fails the patch after a bounded wait, with
+// the code left as it was.
+bool test_gives_up_on_a_stuck_patch()
+{
+    CodePage page;
+    CHECK(page.allocate());
+    std::memcpy(page.bytes, sum_args, sizeof(sum_args));
+    CHECK(page.protect(0u, CodePage::size, PAGE_EXECUTE_READ));
+
+    PatchLockHeld held;
+    CHECK(held.take());
+    InstallOnce job;
+    job.entry = page.bytes;
+    HANDLE thread = CreateThread(nullptr, 0, install_once, &job, 0, nullptr);
+    CHECK(thread != nullptr);
+    const DWORD finished = WaitForSingleObject(thread, 20000u);
+    held.release();
+    if (finished != WAIT_OBJECT_0)
+        (void)WaitForSingleObject(thread, INFINITE);
+    (void)CloseHandle(thread);
+    CHECK(finished == WAIT_OBJECT_0);
+    CHECK(job.result == EntryHookResult::busy && job.reason != nullptr && !job.removed);
+    CHECK(std::memcmp(page.bytes, sum_args, sizeof(sum_args)) == 0);
+    return true;
+}
+
 #else
 
 bool test_reports_unsupported_platform()
@@ -658,7 +760,8 @@ int main()
 #if VISE_TEST_WIN64
     if (!test_hooks_and_restores() || !test_moved_instructions_still_work() ||
         !test_refuses_bad_places() || !test_refuses_thread_inside_jump() ||
-        !test_two_threads_patch_at_once())
+        !test_two_threads_patch_at_once() || !test_waits_for_another_patch() ||
+        !test_gives_up_on_a_stuck_patch())
         return 1;
 #else
     if (!test_reports_unsupported_platform())

@@ -22,6 +22,14 @@ HANDLE open_patch_lock(DWORD pid) noexcept
     return CreateMutexW(nullptr, FALSE, name);
 }
 
+// How long a patch waits for another one to finish. A pass waits for every
+// thread's suspension to take effect, which on a busy machine or with a
+// game's hundreds of threads can take longer than 100 ms, and the waiting
+// thread is suspended by that pass too, so a short wait runs out before it
+// can take its turn. Still bounded: a pass that never ends fails the patch instead of
+// stalling the thread that asked for it.
+constexpr DWORD patch_lock_wait_ms = 2000u;
+
 } // namespace
 
 // false: a thread could not be listed or suspended; none is left suspended.
@@ -32,7 +40,7 @@ bool OtherThreadsSuspended::suspend() noexcept
     lock_ = open_patch_lock(pid);
     if (lock_ == nullptr)
         return false;
-    const DWORD wait = WaitForSingleObject(lock_, 100u);
+    const DWORD wait = WaitForSingleObject(lock_, patch_lock_wait_ms);
     if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
         (void)CloseHandle(lock_);
         lock_ = nullptr;
