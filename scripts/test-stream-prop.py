@@ -25,6 +25,13 @@ class HashTests(unittest.TestCase):
         self.assertEqual(joaat("prop_am_camera_action_01a"), 0xFC6736B0)
         self.assertEqual(mm3_64("prop_am_camera_action_01a"), 0x450F449E3D93F610)
 
+    def test_only_ascii_letters_fold(self):
+        # the game and VISE lower A-Z only; other UTF-8 bytes stay as they are
+        self.assertEqual(mm3_64("\u00c4CAM"), mm3_64("\u00c4cam"))
+        self.assertNotEqual(mm3_64("\u00c4cam"), mm3_64("\u00e4cam"))
+        self.assertEqual(joaat("\u00c4CAM"), joaat("\u00c4cam"))
+        self.assertNotEqual(joaat("\u00c4cam"), joaat("\u00e4cam"))
+
     def test_case_and_slashes(self):
         self.assertEqual(mm3_64("Prop_AM_Camera_Action_01A"), mm3_64("prop_am_camera_action_01a"))
         self.assertEqual(mm3_64("a\\b"), mm3_64("a/b"))
@@ -69,6 +76,26 @@ class ObjTests(unittest.TestCase):
         m = read_obj(self._obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl red\nf -3 -2 -1\n"), {"red": (0.9, 0.9)})
         self.assertEqual(len(m.tris), 1)
         self.assertTrue(all(uv == (0.9, 0.9) for uv in m.uv))
+
+    def test_negative_uv_and_normal_references(self):
+        m = read_obj(self._obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0.25 0.75\nvn 0 0 1\nf 1/-1/-1 2/-1/-1 3/-1/-1\n"))
+        self.assertTrue(all(uv == (0.25, 0.25) for uv in m.uv))
+        self.assertTrue(all(n == (0.0, 0.0, 1.0) for n in m.nrm))
+
+    def test_the_same_relative_face_twice_is_two_faces(self):
+        m = read_obj(self._obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf -3//1 -2//1 -1//1\n"
+                               "v 5 0 0\nv 6 0 0\nv 5 1 0\nf -3//1 -2//1 -1//1\n"))
+        self.assertEqual(len(m.tris), 2)
+        self.assertTrue(all(m.pos[v][0] >= 5 for v in m.tris[1]))
+
+    def test_faces_without_normals_keep_only_their_own_vertices(self):
+        m = read_obj(self._obj("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3\nf 1 3 4\n"))
+        self.assertEqual(len(m.pos), 6)
+        self.assertEqual(sorted(v for t in m.tris for v in t), list(range(6)))
+
+    def test_a_reference_past_the_list_stops(self):
+        with self.assertRaises(SystemExit):
+            read_obj(self._obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n"))
 
     TWO = ("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nusemtl glass\nf 1 2 4\nf 1 3 4\n"
            "usemtl body\nf 2 3 4\nusemtl glass\nf 4 3 2\n")
@@ -200,6 +227,12 @@ class IndexBufferTests(unittest.TestCase):
                 m.tri(a, a + 1, a + side + 2, (0, 0, 1))
                 m.tri(a, a + side + 2, a + side + 1, (0, 0, 1))
         return m
+
+    def test_a_part_too_far_out_stops(self):
+        m = self._grid(2)
+        m.pos = [(x + 130.0, y, z) for x, y, z in m.pos]  # cluster centres are stored within 128 m
+        with self.assertRaises(SystemExit):
+            drawable_write.index_buffer(m)
 
     def test_round_trip_and_cluster_limits(self):
         m = self._grid(20)  # 800 triangles, 441 vertices

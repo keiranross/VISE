@@ -192,6 +192,15 @@ def obj_materials(path):
     return names
 
 
+def _index(token, count):
+    """A list index from an OBJ reference: 1-based, or counted back from the
+    end of the list read so far when negative."""
+    i = int(token)
+    if i == 0 or not -count <= (i - 1 if i > 0 else i) < count:
+        raise SystemExit(f'an OBJ face refers to element {i} of {count}')
+    return i - 1 if i > 0 else count + i
+
+
 def read_obj(path, uv_of_material=None, only=None):
     """A Wavefront OBJ (v, vn, vt, f; polygons fanned): one Mesh. `uv_of_material`
     maps a usemtl name to a fixed uv (for palette colours); else the file's vt.
@@ -217,23 +226,25 @@ def read_obj(path, uv_of_material=None, only=None):
         elif p[0] == 'f':
             if only is not None and current not in only:
                 continue
+            # each corner as (position, uv, normal) indices into the lists read so far
             corner = []
             for c in p[1:]:
-                k = (c, fixed)
-                if k not in seen:
-                    parts = (c.split('/') + ['', ''])[:3]
-                    pos = vs[int(parts[0]) - 1 if int(parts[0]) > 0 else int(parts[0])]
-                    uv = fixed if fixed is not None else (vts[int(parts[1]) - 1] if parts[1] else (0.0, 0.0))
-                    n = vns[int(parts[2]) - 1] if parts[2] else None
-                    seen[k] = m.vert(pos, n or (0, 0, 1), uv)
-                    if n is None:
-                        seen[k] = (seen[k], 'flat')
-                corner.append(seen[k])
-            flat = any(isinstance(c, tuple) for c in corner)
-            ids = [c[0] if isinstance(c, tuple) else c for c in corner]
-            if flat:
-                f = _norm(_cross(_sub(m.pos[ids[1]], m.pos[ids[0]]), _sub(m.pos[ids[2]], m.pos[ids[0]])))
-                ids = [m.vert(m.pos[i], f, m.uv[i]) for i in ids]
+                parts = (c.split('/') + ['', ''])[:3]
+                corner.append((_index(parts[0], len(vs)),
+                               _index(parts[1], len(vts)) if parts[1] and fixed is None else None,
+                               _index(parts[2], len(vns)) if parts[2] else None))
+            uv_of = lambda t: fixed if fixed is not None else (vts[t] if t is not None else (0.0, 0.0))
+            if any(n is None for _, _, n in corner):
+                # no normal given: the face's own, on vertices of this face only
+                f = _norm(_cross(_sub(vs[corner[1][0]], vs[corner[0][0]]), _sub(vs[corner[2][0]], vs[corner[0][0]])))
+                ids = [m.vert(vs[v], f, uv_of(t)) for v, t, _ in corner]
+            else:
+                ids = []
+                for k in corner:
+                    key = (k, fixed)
+                    if key not in seen:
+                        seen[key] = m.vert(vs[k[0]], vns[k[2]], uv_of(k[1]))
+                    ids.append(seen[key])
             for i in range(1, len(ids) - 1):
                 f = _cross(_sub(m.pos[ids[i]], m.pos[ids[0]]), _sub(m.pos[ids[i + 1]], m.pos[ids[0]]))
                 m.tri(ids[0], ids[i], ids[i + 1], f)

@@ -152,6 +152,8 @@ def main():
         name, sh = item.split('@')
         look[name] = (None, int(sh))
     dist = [float(x) for x in a.lod_dist.split(',')] if a.lod_dist else None
+    if dist is not None and (len(dist) > 4 or any(not d > 0 for d in dist)):
+        raise SystemExit('--lod-dist takes up to four distances in metres, each above 0')
 
     def parts(path):
         """The OBJ's faces by the donor shader that draws them: [(shader, mesh)]."""
@@ -181,7 +183,7 @@ def main():
     if a.replace:
         write(os.path.join(a.out, a.donor_model + '.zdr'), out, shape)
         return
-    write(os.path.join(a.out, 'addon', a.name + '.zdr'), out, shape)
+    # both files made before either is written: a bad archetype file leaves the old pair
     donor_typ = open(a.donor_typ, 'rb').read()
     if a.stock_typ:
         typ = map_types.add(donor_typ, a.donor_model, a.name)
@@ -189,8 +191,9 @@ def main():
     else:
         typ = map_types.make(donor_typ, a.donor_model, a.name)
         path = os.path.join(a.out, 'addon', a.name + '.ztyp')
-    write(path, map_types.resource(typ, a.typ_flags[0], a.typ_flags[1]),
-          f'model {a.name} (vise.mm3_64 = 0x{mm3_64(a.name):016X}), from {a.donor_model}')
+    typ_res = map_types.resource(typ, a.typ_flags[0], a.typ_flags[1])
+    write(os.path.join(a.out, 'addon', a.name + '.zdr'), out, shape)
+    write(path, typ_res, f'model {a.name} (vise.mm3_64 = 0x{mm3_64(a.name):016X}), from {a.donor_model}')
 
 
 if __name__ == '__main__':

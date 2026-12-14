@@ -146,6 +146,9 @@ def index_buffer(mesh):
         cell = [math.floor((lo[k] + hi[k]) / 2 * CELL) for k in range(3)]
         mid = [(c + 0.5) / CELL for c in cell]
         radius = max(math.dist(p, mid) for p in pts) + math.sqrt(3) / 2 / CELL
+        if not all(-2048 <= c <= 2047 for c in cell):
+            raise SystemExit(f'a part of the model is too far from its origin ({mid[0]:.1f}, {mid[1]:.1f}, {mid[2]:.1f} m): '
+                             f'within {2048 / CELL:.0f} m only')
         stored = [(c + 2048) & 0xFFF for c in cell]
         counts = (len(cr) - 1) | (len(ct) - 1) << 7 | half_up(radius) << 16
         if first_ref > 0xFFFF or first_tri > 0xFFFF:
@@ -287,6 +290,8 @@ def transplant(data, sys_flags, gfx_flags, lod_meshes, shader, lod_dist):
     struct.pack_into('<3ff3f', sys_, 32, *centre, radius, *lo)
     struct.pack_into('<3f', sys_, 64, *hi)
     if lod_dist:
+        if len(lod_dist) > 4:
+            raise SystemExit(f'{len(lod_dist)} level-of-detail distances: a drawable has four')
         for k, dist in enumerate(lod_dist):
             if zdr.u32(sys_, 112 + 4 * k) != 0:
                 struct.pack_into('<f', sys_, 112 + 4 * k, dist)

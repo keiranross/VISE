@@ -3,9 +3,14 @@ x64-128, seed 0, low 64 bits, of the lower-case name, '\' read as '/')."""
 M = (1 << 64) - 1
 
 
+def _lower(s: str) -> bytes:
+    """UTF-8 with only A-Z made lower case, as the game and VISE fold names."""
+    return bytes(c + 32 if 65 <= c <= 90 else c for c in s.encode())
+
+
 def joaat(s: str) -> int:
     h = 0
-    for c in s.lower().encode():
+    for c in _lower(s):
         h = (h + c) & 0xFFFFFFFF
         h = (h + (h << 10)) & 0xFFFFFFFF
         h ^= h >> 6
@@ -27,7 +32,7 @@ def _fmix(k):
 
 
 def mm3_64(s: str) -> int:
-    data = s.lower().replace(chr(92), '/').encode()
+    data = _lower(s.replace(chr(92), '/'))
     c1, c2 = 0x87C37B91114253D5, 0x4CF5AD432745937F
     h1 = h2 = 0
     n = len(data) // 16
