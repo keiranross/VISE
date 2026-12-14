@@ -215,6 +215,27 @@ class MapTypesTests(unittest.TestCase):
         self.assertEqual(at, m.blocks[0][2] + 184)  # prop_b's own item, now first in the list
         self.assertEqual(len(out), len(donor))
 
+    def test_added_to_the_stock_list(self):
+        donor = synthetic_map_types(["prop_a", "prop_b", "prop_c"])
+        before = map_types.Meta(donor)
+        _arr0, old = map_types._archetypes(before)
+        out = map_types.add(donor, "prop_b", "my_prop")
+        m = map_types.Meta(out)
+        arr, ptrs = map_types._archetypes(m)
+        self.assertEqual(len(ptrs), 4)
+        self.assertEqual(m.u16(arr + 10), 4)
+        self.assertEqual(ptrs[:3], old)
+        for p in old:  # the stock archetypes read the same through their pointers
+            self.assertEqual(m.s[m.where(p):m.where(p) + 184], before.s[before.where(p):before.where(p) + 184])
+        at = m.where(ptrs[3])
+        self.assertEqual(m.u32(at + 120), joaat("my_prop"))
+        self.assertEqual(m.u64(at + 8), mm3_64("my_prop"))
+        self.assertEqual(m.u64(at + 160), mm3_64("vise-addon:my_prop"))
+        self.assertEqual(len(m.blocks), len(before.blocks))
+        self.assertEqual(len(out) % 16, 0)
+        with self.assertRaises(SystemExit):
+            map_types.add(out, "prop_b", "my_prop")
+
     def test_unknown_donor_refused(self):
         with self.assertRaises(SystemExit):
             map_types.make(synthetic_map_types(["prop_a"]), "prop_x", "my_prop")

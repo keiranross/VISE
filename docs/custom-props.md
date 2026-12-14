@@ -44,15 +44,21 @@ palette swatch for each (column, row from 0 to 4):
 
 ```text
 py -I scripts/stream-prop/stream_prop.py --obj my_cam.obj --name my_cam \
-    --out <runner>/mods/stream/addon \
+    --out <runner>/mods/stream \
     --donor-dr donor/Prop_Am_Camera_Action_01a.#dr --donor-typ donor/am_electronics.#typ \
     --palette body=4,1 rubber=0,3 lens=0,2 logo=1,4 light=4,4
 ```
 
+That writes `mods/stream/addon/my_cam.zdr` and `mods/stream/addon/my_cam.ztyp`.
 Without `--palette`, the OBJ's own texture coordinates are used on the shader
-given by `--shader`. `--replace` writes `<donor model>.zdr` only (into
-`mods/stream/`): every object of that stock model then shows your mesh, no new
-name needed.
+given by `--shader`.
+
+- `--stock-typ` puts the new archetype into a copy of the donor's archetype
+  file instead (`mods/stream/am_electronics.ztyp`, standing in for the stock
+  file, which the game always loads). Two mods that do this to the same file
+  replace each other, so use it only if the file of its own is not taken.
+- `--replace` writes `mods/stream/<donor model>.zdr` only: every object of that
+  stock model then shows your mesh, no new name needed.
 
 Keep the model about the donor's size: its archetype's bounds and level of
 detail distance (100 m) are copied as they are.

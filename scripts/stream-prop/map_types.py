@@ -1,14 +1,15 @@
-"""Makes an archetype file (.ztyp) for a new model name from a stock one.
+"""Archetype files (.ztyp) that make a new model name known to the game.
 
-Used by stream_prop.py.
+Used by stream_prop.py. The donor is a stock archetype file as OpenRAGE
+extracts it (system part only). The new model's archetype is the donor
+model's, copied whole (bounds, flags, LOD distance, texture and physics
+dictionaries, extensions) but named after the new model, so the game finds
+its drawable as <new model>.zdr.
 
-DONOR.#typ is the stock archetype file as OpenRAGE extracts it (system part
-only; SYS_FLAGS and GFX_FLAGS from `openrage info`). The new file lists one
-archetype: DONOR_MODEL's, copied whole (bounds, flags, LOD distance, texture
-and physics dictionaries, extensions) but named NEW_MODEL, so the game knows
-NEW_MODEL as a model and finds its drawable as NEW_MODEL.zdr. Every other
-archetype of the donor file is left out of the list (its data stays in the
-file, unreferenced).
+make(): a file of its own that lists only the new archetype (the donor's other
+archetypes stay in the data, unreferenced), for mods/stream/addon/.
+add(): the stock file with the new archetype added to its list, to stand in
+for the stock file in mods/stream/.
 
 GTA VI meta resources (laid out like Red Dead Redemption 2's): the root at
 the start of the system part holds the root block number (0x20), the lists of
@@ -89,30 +90,28 @@ class Meta:
         return at + offset
 
 
-def make(donor: bytes, donor_model: str, new_model: str) -> bytes:
-    m = Meta(donor)
+def _archetypes(m: Meta):
+    """(offset of the CMapTypes archetypes array field, item pointers)."""
     name, length, root = m.blocks[m.root_block - 1]
     if name != meta_hash('CMapTypes'):
         raise SystemExit(f'root block is {name:08X}, not CMapTypes')
     arr = root + m.field('CMapTypes', 'archetypes')
     items_ptr, count = m.u64(arr), m.u16(arr + 8)
-    items = m.where(items_ptr)
+    items = m.where(items_ptr) if count else 0
+    return arr, [m.u64(items + k * 8) for k in range(count)]
+
+
+def _find(m: Meta, ptrs, model: str):
     f_name = m.field('CBaseArchetypeDef', 'name')
+    for p in ptrs:
+        if m.u32(m.where(p) + f_name) == joaat(model):
+            return p
+    return None
+
+
+def _rename(m: Meta, at: int, donor_model: str, new_model: str):
     want = joaat(donor_model)
-    found = None
-    for k in range(count):
-        p = m.u64(items + k * 8)
-        at = m.where(p)
-        if m.u32(at + f_name) == want:
-            found = (k, p, at)
-            break
-    if found is None:
-        raise SystemExit(f'{donor_model} ({want:08X}) is not among the {count} archetypes')
-    k, p, at = found
-    # the list: just this archetype
-    struct.pack_into('<Q', m.s, items, p)
-    struct.pack_into('<HH', m.s, arr + 8, 1, 1)
-    # its names
+    f_name = m.field('CBaseArchetypeDef', 'name')
     h64, h32 = mm3_64(new_model), joaat(new_model)
     old64 = mm3_64(donor_model)
     for off in (8, 32):  # the two 64-bit name fields (model and asset)
@@ -127,6 +126,58 @@ def make(donor: bytes, donor_model: str, new_model: str) -> bytes:
     guid = mm3_64('vise-addon:' + new_model)
     struct.pack_into('<Q', m.s, at + m.field('CBaseArchetypeDef', 'guid'), guid)
     struct.pack_into('<Q', m.s, at + m.field('CBaseArchetypeDef', 'id'), guid)
+
+
+def make(donor: bytes, donor_model: str, new_model: str) -> bytes:
+    m = Meta(donor)
+    arr, ptrs = _archetypes(m)
+    p = _find(m, ptrs, donor_model)
+    if p is None:
+        raise SystemExit(f'{donor_model} ({joaat(donor_model):08X}) is not among the {len(ptrs)} archetypes')
+    struct.pack_into('<Q', m.s, m.where(m.u64(arr)), p)  # the list: just this archetype
+    struct.pack_into('<HH', m.s, arr + 8, 1, 1)
+    _rename(m, m.where(p), donor_model, new_model)
+    return bytes(m.s)
+
+
+def _grow_block(m: Meta, block: int, extra: bytes) -> int:
+    """Moves a block to the end of the data with `extra` after its own bytes;
+    returns where `extra` starts in the block. Packed pointers into the block
+    name the block and an offset in it, so they stay right."""
+    name, length, at = m.blocks[block - 1]
+    m.s += bytes(-len(m.s) % 16)
+    new_at = len(m.s)
+    m.s += m.s[at:at + length]
+    m.s += bytes(-len(m.s) % 16)
+    start = len(m.s) - new_at
+    m.s += extra
+    new_len = len(m.s) - new_at
+    m.s += bytes(-len(m.s) % 16)
+    entry = m.u64(0x38) - BASE + (block - 1) * 16
+    struct.pack_into('<IIQ', m.s, entry, name, new_len, BASE + new_at)
+    m.blocks[block - 1] = (name, new_len, new_at)
+    return start
+
+
+def add(donor: bytes, donor_model: str, new_model: str) -> bytes:
+    m = Meta(donor)
+    arr, ptrs = _archetypes(m)
+    if _find(m, ptrs, new_model) is not None:
+        raise SystemExit(f'{new_model} is already among the archetypes')
+    p = _find(m, ptrs, donor_model)
+    if p is None:
+        raise SystemExit(f'{donor_model} ({joaat(donor_model):08X}) is not among the {len(ptrs)} archetypes')
+    item_block, list_block = p & 0xFFF, m.u64(arr) & 0xFFF
+    if item_block == list_block:
+        raise SystemExit('archetypes and their pointer list share a block')
+    size = m.structs[m.blocks[item_block - 1][0]][0]
+    item = bytes(m.s[m.where(p):m.where(p) + size])
+    item_off = _grow_block(m, item_block, item)
+    new_p = item_block | item_off << 20
+    _rename(m, m.where(new_p), donor_model, new_model)
+    list_off = _grow_block(m, list_block, b''.join(struct.pack('<Q', q) for q in ptrs + [new_p]))
+    struct.pack_into('<Q', m.s, arr, list_block | list_off << 20)
+    struct.pack_into('<HH', m.s, arr + 8, len(ptrs) + 1, len(ptrs) + 1)
     return bytes(m.s)
 
 
