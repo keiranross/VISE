@@ -1,11 +1,37 @@
 -- VISE Body Prop Module (`scripts/lib/body_prop.luau`)
 -- Wears an object (a prop model) on a ped: pinned to a bone so it moves with
--- the body, at a place given in the PED'S OWN frame (metres to its right,
--- ahead of it and up from its origin, plus pitch and roll in degrees), not in
--- the bone's frame, whose axes differ from bone to bone and are not written
--- down anywhere. The module reads the bone's axes from the game itself: it
--- pins the object at the bone once, reads where it ended up, and then pins it
--- again with the offset and turn that put it where it was asked to be.
+-- the body, at a place given in the PED'S OWN frame as it stands (metres to
+-- its right, ahead of it and up from its origin, plus pitch, roll and yaw in
+-- degrees), not in the bone's frame, whose axes differ from bone to bone and
+-- are not written down anywhere. The module reads the bone's axes from the
+-- game itself: it pins the object at the bone once, reads where it ended up,
+-- and then pins it again with the offset and turn that put it where it was
+-- asked to be.
+--
+-- A ped standing still is not still: its idle animation sways the chest a few
+-- centimetres and turns it ten degrees or so against the ped's own frame, so a
+-- place worked out at one moment is off by as much (a body camera ends up half
+-- inside the shirt, or round the side of the chest). So the module puts the
+-- object on the first time the ped stands still, looks again once a second
+-- while it stands still and, after `looks` looks, pins it at the middle of
+-- what they read (the median of each number). That place, in the bone's own
+-- terms, is kept in the script's storage (key `place_key`) with the ped's
+-- model, the bone and the options, so a later load pins the object there at
+-- once, however the ped stands or moves.
+--
+-- The bone, unless `bone` is given: of the bones on the body's middle line in
+-- a run like a spine (each the next index and 4-20 cm above the one before),
+-- the nearest to the place. Helper bones near the middle line that are not in
+-- such a run do not bend with the body: an object pinned to one stays upright
+-- and floats off the ped when it leans or crouches. The bone is picked when
+-- the object is asked for and again the first time the ped stands still
+-- (walking or turning, its spine leaves the middle line).
+--
+-- Models streamed by vise-vfs (`mods/stream`): vise-vfs builds before 0.5.2
+-- took over the game's model streaming some seconds after scripts started, and
+-- an object asked for before that loaded the game's own model, which then
+-- stayed for the whole game. With `start_wait` set, while none of `models` is
+-- loaded the first object waits until the module has run that many seconds.
 --
 -- How ENTITY::ATTACH_ENTITY_TO_ENTITY reads its turn (radians or degrees,
 -- the axis order of each rotation order) is measured once with a test pin and
@@ -24,7 +50,8 @@
 --     local BodyProp = require("body_prop")
 --     local cam = BodyProp.new({
 --         models = { "my_cam", "prop_am_camera_action_01a" }, -- the first the game knows
---         side = 0.08, forward = 0.145, height = 0.40,        -- the middle of the object
+--         side = 0.08, forward = 0.16, height = 0.40,         -- the middle of the object
+--         pitch = -7,                                         -- its top leaning into the chest
 --         lift = 0.038,                                       -- the object's origin below its middle
 --     })
 --     vise.on_tick(function(dt) cam:update(dt, true) end)     -- true: wear it now
@@ -38,7 +65,8 @@
 -- OBJECT::GET_CLOSEST_OBJECT_OF_TYPE), ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS,
 -- ENTITY::GET_WORLD_POSITION_OF_ENTITY_BONE, ENTITY::ATTACH_ENTITY_TO_ENTITY,
 -- ENTITY::DETACH_ENTITY, ENTITY::SET_ENTITY_COLLISION, ENTITY::DOES_ENTITY_EXIST,
--- ENTITY::GET_ENTITY_MODEL, OBJECT::DELETE_OBJECT.
+-- ENTITY::GET_ENTITY_MODEL, OBJECT::DELETE_OBJECT, STREAMING::HAS_MODEL_LOADED,
+-- PED::IS_PED_IN_ANY_VEHICLE, ENTITY::GET_ENTITY_SPEED.
 
 local BodyProp = {}
 
@@ -55,12 +83,16 @@ export type Options = {
     log: ((string) -> ())?, -- where the module's lines go (default: none)
     storage_key: string?,   -- where the measured attach reading is kept (default "body_prop_fit")
     on_worn: ((string) -> ())?, -- called with the model name once the object is in place
+    looks: number?,         -- still looks the kept place is the middle of (default 6; 1: the first look)
+    place_key: string?,     -- where the place is kept (default "body_prop_place:" .. the first model name)
+    start_wait: number?,    -- seconds the first object waits at game start while no model is loaded (default 0)
 }
 
 type V = { number }
 type M = { { number } }
 type Frame = { o: V, m: M }
 type Fit = { order: number, unit: string, perm: number, frame: string }
+type Look = { off: V, loc: M }
 
 local OFFSET = "ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS"
 local ATTACH_SIG = "h,h,i32,v3,v3,b,b,b,b,i32->"
@@ -78,6 +110,11 @@ local TEST_TURN: V = { 25, 40, 55 }
 local TEST_OFFSET: V = { 0.05, 0.10, 0.15 }
 local ORDERS = { 2, 0, 1, 3, 4, 5 }
 local MATCH = 0.1
+local STILL_S = 0.6 -- standing still this long before a look
+local STILL_SPEED = 0.2 -- metres a second
+local LOOK_S = 1
+local MIDDLE_SIDE = 0.06 -- a bone this close to the middle line (the chest sways about 3 cm)
+local MIDDLE_AHEAD = 0.14
 
 -- ---------------------------------------------------------------------------
 -- Vectors and 3 x 3 matrices (columns are axes: m[row][column])
@@ -111,6 +148,12 @@ local function mul(a: M, b: M): M
         end
     end
     return out
+end
+local function scaled(a: V, k: number): V
+    return { a[1] * k, a[2] * k, a[3] * k }
+end
+local function cross(a: V, b: V): V
+    return { a[2] * b[3] - a[3] * b[2], a[3] * b[1] - a[1] * b[3], a[1] * b[2] - a[2] * b[1] }
 end
 local function tr(a: M): M
     return { { a[1][1], a[2][1], a[3][1] }, { a[1][2], a[2][2], a[3][2] }, { a[1][3], a[2][3], a[3][3] } }
@@ -154,8 +197,43 @@ end
 local function unit_of(u: string): number
     return if u == "deg" then 180 / math.pi else 1
 end
+-- The rotation nearest a matrix that is nearly one (columns made unit length
+-- and square to each other, the third kept first).
+local function upright(m: M): M
+    local z = col(m, 3)
+    z = scaled(z, 1 / len(z))
+    local x = add(col(m, 1), z, -dot(col(m, 1), z))
+    x = scaled(x, 1 / len(x))
+    return cols(x, cross(z, x), z)
+end
+local function median(v: { number }): number
+    local s = table.clone(v)
+    table.sort(s)
+    local n = #s
+    return if n % 2 == 1 then s[(n + 1) // 2] else (s[n // 2] + s[n // 2 + 1]) / 2
+end
+-- The middle of several looks: the median of each number (so a look or two
+-- taken mid-sway count for little), the turn made a rotation again.
+local function middle_of(looks: { Look }): (V, M)
+    local function med(get: (Look) -> number): number
+        local v = {}
+        for _, l in looks do
+            table.insert(v, get(l))
+        end
+        return median(v)
+    end
+    local off = { med(function(l) return l.off[1] end), med(function(l) return l.off[2] end), med(function(l) return l.off[3] end) }
+    local loc: M = {}
+    for r = 1, 3 do
+        loc[r] = {}
+        for c = 1, 3 do
+            loc[r][c] = med(function(l) return l.loc[r][c] end)
+        end
+    end
+    return off, upright(loc)
+end
 
-BodyProp._math = { compose = compose, decompose = decompose, PERMS = PERMS } -- for tests
+BodyProp._math = { compose = compose, decompose = decompose, PERMS = PERMS, middle_of = middle_of } -- for tests
 
 -- Optional test/host hooks for offline testing without the game: every native
 -- call goes through `native` (same arguments and results as vise.native.call)
@@ -203,6 +281,11 @@ function BodyProp.new(opts: Options)
     self.say = opts.log or function(_: string) end
     self.key = opts.storage_key or "body_prop_fit"
     self.on_worn = opts.on_worn
+    self.looks_want = math.clamp(math.floor(number_or(opts.looks, 6)), 1, 30)
+    self.place_key = opts.place_key or ("body_prop_place:" .. opts.models[1])
+    self.start_wait = math.max(number_or(opts.start_wait, 0), 0)
+    self.sig = string.format("%.4f|%.4f|%.4f|%.2f|%.2f|%.2f|%.4f", self.side, self.forward, self.height,
+        math.deg(self.pitch), math.deg(self.roll), math.deg(self.yaw), self.lift)
     self.warned = {}
     self.model_i = 0
     self.model = ""
@@ -222,6 +305,15 @@ function BodyProp.new(opts: Options)
     self.since_check = 0
     self.bone_m = nil :: Frame?
     self.fit = nil :: Fit?
+    self.ped_model = nil :: string?
+    self.still_s = 0
+    self.told_wait = false
+    self.bone_fresh = false -- the bone was picked again, standing still, for this object
+    self.off_b = nil :: V? -- the object's place in the bone's frame, as pinned
+    self.loc = nil :: M? -- and its axes
+    self.looks = {} :: { Look }
+    self.look_s = 0
+    self.kept = false -- the place is the kept one: no more looks
     local stored = vise.storage.get(self.key)
     if type(stored) == "string" then
         local o, u, p, f = string.match(stored, "^(%d)|(%a+)|(%d)|(%a+)$")
@@ -269,11 +361,12 @@ function Prop:target(body: Frame): (V, M)
     return add(middle, col(m, 3), -self.lift), m
 end
 
--- The bone on the body's middle line nearest the place (or any bone, when
--- none is on the middle line).
-function Prop:pick_bone(ped: string, body: Frame): number?
+-- The bone to wear the object on (see the top of the file), and whether it
+-- is one of a spine. Without a spine: the nearest bone on the middle line,
+-- else the nearest of all.
+function Prop:pick_bone(ped: string, body: Frame): (number?, boolean)
     local want = { self.side, self.forward, self.height }
-    local best, best_d, any, any_d = nil, math.huge, nil, math.huge
+    local seen: { [number]: V } = {}
     local missing = 0
     local inv = tr(body.m)
     for i = 0, BONES_MOST - 1 do
@@ -285,25 +378,152 @@ function Prop:pick_bone(ped: string, body: Frame): number?
             end
         else
             missing = 0
-            local l = apply(inv, sub({ x, y, z }, body.o))
-            local d = len(sub(l, want))
-            if d < any_d then
-                any, any_d = i, d
-            end
-            if math.abs(l[1]) < 0.035 and math.abs(l[2]) < 0.14 and d < best_d then
-                best, best_d = i, d
-            end
+            seen[i] = apply(inv, sub({ x, y, z }, body.o))
         end
     end
-    local pick = best or any
-    self.say(string.format("bone %s (%.2f m from the place)", tostring(pick), if best ~= nil then best_d else any_d))
-    return pick
+    local function middle(i: number): boolean
+        local l = seen[i]
+        return l ~= nil and math.abs(l[1]) < MIDDLE_SIDE and math.abs(l[2]) < MIDDLE_AHEAD
+    end
+    local function step(i: number): boolean -- bone i is 4-20 cm above bone i - 1, both on the middle line
+        if not (middle(i) and middle(i - 1)) then
+            return false
+        end
+        local up = seen[i][3] - seen[i - 1][3]
+        return up >= 0.04 and up <= 0.2
+    end
+    local spine, spine_d, mid, mid_d, any, any_d = nil, math.huge, nil, math.huge, nil, math.huge
+    for i, l in seen do
+        local d = len(sub(l, want))
+        if d < any_d then
+            any, any_d = i, d
+        end
+        if middle(i) and d < mid_d then
+            mid, mid_d = i, d
+        end
+        if step(i) and step(i - 1) and d < spine_d then
+            spine, spine_d = i, d
+        end
+    end
+    local pick, d, how = spine, spine_d, "on the spine"
+    if pick == nil then
+        pick, d, how = mid, mid_d, "on the middle line, no spine seen"
+    end
+    if pick == nil then
+        pick, d, how = any, any_d, "none on the middle line"
+    end
+    self.say(string.format("bone %s (%s, %.2f m from the place)", tostring(pick), how, d))
+    return pick, spine ~= nil
+end
+
+-- The kept place (see the top of the file) for this ped model, bone and
+-- options: the offset and axes in the bone's frame.
+function Prop:place_head(): string
+    return string.format("%s|%s|%s", tostring(self.ped_model), tostring(self.bone), self.sig)
+end
+function Prop:kept_place(): (V?, M?)
+    local v = vise.storage.get(self.place_key)
+    local head = self:place_head() .. "|"
+    if type(v) ~= "string" or string.sub(v, 1, #head) ~= head then
+        return nil, nil
+    end
+    local n: { number } = {}
+    for part in string.gmatch(string.sub(v, #head + 1), "[^|]+") do
+        local x = tonumber(part)
+        if x == nil then
+            return nil, nil
+        end
+        table.insert(n, x)
+    end
+    if #n ~= 12 then
+        return nil, nil
+    end
+    return { n[1], n[2], n[3] }, upright({ { n[4], n[5], n[6] }, { n[7], n[8], n[9] }, { n[10], n[11], n[12] } })
+end
+-- The bone of the kept place for this ped model and options, if any.
+function Prop:kept_bone(): number?
+    local v = vise.storage.get(self.place_key)
+    if type(v) ~= "string" then
+        return nil
+    end
+    local model, bone, rest = string.match(v, "^([^|]*)|(%d+)|(.*)$")
+    if model ~= tostring(self.ped_model) or rest == nil or string.sub(rest, 1, #self.sig + 1) ~= self.sig .. "|" then
+        return nil
+    end
+    return tonumber(bone)
+end
+function Prop:keep()
+    self.kept = true
+    local o, m = self.off_b :: V, self.loc :: M
+    vise.storage.set(self.place_key, string.format("%s|%.5f|%.5f|%.5f|%.5f|%.5f|%.5f|%.5f|%.5f|%.5f|%.5f|%.5f|%.5f",
+        self:place_head(), o[1], o[2], o[3], m[1][1], m[1][2], m[1][3], m[2][1], m[2][2], m[2][3], m[3][1], m[3][2], m[3][3]))
 end
 
 function Prop:pin(off: V, rot: V, order: number)
     self.pinned_ticks, self.pinned_s = 0, 0
     self:call("ENTITY::ATTACH_ENTITY_TO_ENTITY", ATTACH_SIG, self.obj, self.ped, self.bone or -1,
         off[1], off[2], off[3], rot[1], rot[2], rot[3], false, false, false, false, order)
+end
+
+-- Pins the object at a place in the bone's frame (offset and axes).
+function Prop:pin_at(off_b: V, loc: M)
+    local fit = self.fit :: Fit
+    self.off_b, self.loc = off_b, loc
+    local off = if fit.frame == "self" then apply(tr(loc), off_b) else off_b
+    local ang = decompose(PERMS[fit.perm], loc)
+    local k = unit_of(fit.unit)
+    self:pin(off, { ang[1] * k, ang[2] * k, ang[3] * k }, fit.order)
+end
+
+-- Where the object should be, in the frame of a bone at `b`, as the body at
+-- `body` stands now: (offset, axes).
+function Prop:look_from(b: Frame, body: Frame): (V, M)
+    local where, axes = self:target(body)
+    local inv = tr(b.m)
+    return apply(inv, sub(where, b.o)), mul(inv, axes)
+end
+
+function Prop:standing_still(ped: string): boolean
+    local ok_v, riding = self:call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, true, false, false)
+    local ok_s, speed = self:call("ENTITY::GET_ENTITY_SPEED", "h->f32", ped)
+    return ok_v and riding == false and ok_s and type(speed) == "number" and speed < STILL_SPEED
+end
+
+-- Forgets how the object was placed (a new object measures again, or takes
+-- the kept place).
+function Prop:forget()
+    self.bone_m, self.off_b, self.loc = nil, nil, nil
+    self.looks, self.look_s, self.kept, self.bone_fresh = {}, 0, false, false
+end
+
+-- While worn: a look a second while the ped stands still, until the place is
+-- kept.
+function Prop:look_again(dt: number, who: string)
+    local loc, off = self.loc, self.off_b
+    if self.kept or loc == nil or off == nil or self.fit == nil then
+        return
+    end
+    self.look_s += dt
+    if self.look_s < LOOK_S or self.still_s < STILL_S then
+        return
+    end
+    self.look_s = 0
+    local now, body = self:frame(self.obj :: string), self:frame(who)
+    if now == nil or body == nil then
+        return
+    end
+    local bm = mul(now.m, tr(loc))
+    local b = { o = sub(now.o, apply(bm, off)), m = bm }
+    local l_off, l_loc = self:look_from(b, body)
+    table.insert(self.looks, { off = l_off, loc = l_loc })
+    if #self.looks < self.looks_want then
+        return
+    end
+    local m_off, m_loc = middle_of(self.looks)
+    self:pin_at(m_off, m_loc)
+    self:keep()
+    self.say(string.format("place kept: the middle of %d still looks, %.1f cm from the first", #self.looks,
+        len(sub(m_off, self.looks[1].off)) * 100))
 end
 
 function Prop:settled(): boolean
@@ -386,7 +606,7 @@ function Prop:remove(reason: any?)
         self.say("off (" .. tostring(reason or "asked") .. ")")
     end
     self:hold(nil)
-    self.bone_m = nil
+    self:forget()
     if self.stage ~= "given_up" then
         self.stage = "none"
     end
@@ -405,18 +625,6 @@ function Prop:choose_model()
             return
         end
     end
-end
-
-function Prop:place(body: Frame, fit: Fit)
-    local b = self.bone_m :: Frame
-    local where, axes = self:target(body)
-    local inv = tr(b.m)
-    local loc = mul(inv, axes)
-    local off = if fit.frame == "self" then apply(tr(axes), sub(where, b.o)) else apply(inv, sub(where, b.o))
-    local ang = decompose(PERMS[fit.perm], loc)
-    local k = unit_of(fit.unit)
-    self:pin(off, { ang[1] * k, ang[2] * k, ang[3] * k }, fit.order)
-    self.stage = "final"
 end
 
 -- After a test pin: which unit, axis order and offset frame explain where the
@@ -477,10 +685,17 @@ function Prop:update(dt: number, want: boolean, ped: string?)
     end
     if self.ped ~= nil and self.ped ~= who then
         self:remove("another ped")
-        self.bone = nil
+        self.bone, self.ped_model = nil, nil
     end
     self.ped = who
+    if self.ped_model == nil then
+        local ok, model = self:call("ENTITY::GET_ENTITY_MODEL", "h->u64", who)
+        self.ped_model = if ok and model ~= nil then tostring(model) else "?"
+    end
     local obj = self.obj
+    if obj ~= nil then
+        self.still_s = if self:standing_still(who) then self.still_s + dt else 0
+    end
     if obj ~= nil and self.stage == "worn" then
         self.since_check += dt
         if self.since_check >= CHECK_S then
@@ -488,15 +703,32 @@ function Prop:update(dt: number, want: boolean, ped: string?)
             if not self:exists(obj) then
                 self.say("the object is gone: making another")
                 self:hold(nil)
-                self.stage, self.bone_m = "none", nil
+                self:forget()
+                self.stage = "none"
+                return
             end
         end
+        self:look_again(dt, who)
         return
     end
 
     if self.stage == "none" then
         if self.clock < self.next_spawn then
             return
+        end
+        if self.model_i == 0 and self.clock < self.start_wait then
+            local loaded = false
+            for _, name in self.models do
+                local ok, yes = self:call("STREAMING::HAS_MODEL_LOADED", "u64->b", vise.mm3_64(name))
+                loaded = loaded or (ok and yes == true)
+            end
+            if not loaded then
+                if not self.told_wait then
+                    self.told_wait = true
+                    self.say(string.format("the game has just started: the first object comes in %.0f s", self.start_wait - self.clock))
+                end
+                return
+            end
         end
         if self.model_i == 0 then
             self:choose_model()
@@ -511,7 +743,17 @@ function Prop:update(dt: number, want: boolean, ped: string?)
             return
         end
         if self.bone == nil then
-            self.bone = self.want_bone or self:pick_bone(who, body)
+            if self.want_bone ~= nil then
+                self.bone = self.want_bone
+            else
+                local pick, sure = self:pick_bone(who, body)
+                local kept = self:kept_bone()
+                if not sure and kept ~= nil then
+                    self.say(string.format("no spine seen just now: bone %d, kept from before", kept))
+                    pick = kept
+                end
+                self.bone = pick
+            end
         end
         local where = self:target(body)
         local old = self:find(where)
@@ -554,7 +796,8 @@ function Prop:update(dt: number, want: boolean, ped: string?)
     local o = obj :: string
     if not self:exists(o) then
         self:hold(nil)
-        self.stage, self.bone_m = "none", nil
+        self:forget()
+        self.stage = "none"
         return
     end
 
@@ -568,8 +811,36 @@ function Prop:update(dt: number, want: boolean, ped: string?)
         end
         self.bone_m = b
         local fit = self.fit
+        -- the place kept from before: on at once, however the ped stands
+        local k_off, k_loc = self:kept_place()
+        if fit ~= nil and k_off ~= nil and k_loc ~= nil then
+            self.kept = true
+            self:pin_at(k_off, k_loc)
+            self.stage = "final"
+            return
+        end
+        -- else measured from how the bone sits now: only while the ped stands still
+        if self.still_s < STILL_S then
+            return
+        end
+        if not self.bone_fresh and self.want_bone == nil then
+            self.bone_fresh = true
+            local now, sure = self:pick_bone(who, body)
+            if now ~= nil and sure and now ~= self.bone then
+                self.say(string.format("bone %d now (it was %s): pinning there", now, tostring(self.bone)))
+                self.bone = now
+                self:pin({ 0, 0, 0 }, { 0, 0, 0 }, 2)
+                return
+            end
+        end
         if fit ~= nil then
-            self:place(body, fit)
+            local off, loc = self:look_from(b, body)
+            self.looks, self.look_s, self.kept = { { off = off, loc = loc } }, 0, false
+            self:pin_at(off, loc)
+            if self.looks_want <= 1 then
+                self:keep()
+            end
+            self.stage = "final"
         elseif self.order_try <= #ORDERS then
             self:pin(TEST_OFFSET, TEST_TURN, ORDERS[self.order_try])
             self.stage = "test"
@@ -594,14 +865,14 @@ function Prop:update(dt: number, want: boolean, ped: string?)
         if not self:settled() then
             return
         end
-        local now, body = self:frame(o), self:frame(who)
-        if now ~= nil and body ~= nil then
-            local where, axes = self:target(body)
-            local worst = 0
-            for c = 1, 3 do
-                worst = math.max(worst, math.deg(math.acos(math.clamp(dot(col(now.m, c), col(axes, c)), -1, 1))))
-            end
-            self.say(string.format("in place: %.1f cm and %.1f degrees off", len(sub(now.o, where)) * 100, worst))
+        -- a check that does not depend on how the ped stands: the pin's origin,
+        -- as the object gives it, against the game's own bone position
+        local now, loc, off = self:frame(o), self.loc, self.off_b
+        local ok, x, y, z = self:call("ENTITY::GET_WORLD_POSITION_OF_ENTITY_BONE", "h,i32->v3", who, self.bone or -1)
+        if now ~= nil and loc ~= nil and off ~= nil and ok and type(x) == "number" then
+            local at = sub(now.o, apply(mul(now.m, tr(loc)), off))
+            self.say(string.format("in place%s: the pin is %.1f cm from bone %s", if self.kept then " (kept from before)" else "",
+                len(sub(at, { x, y, z })) * 100, tostring(self.bone)))
         end
         self.stage = "worn"
         if self.on_worn then

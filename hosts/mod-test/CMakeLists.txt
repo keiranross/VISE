@@ -41,4 +41,13 @@ if(BUILD_TESTING AND TARGET vise_luau_plugin)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/check_mod_test.cmake"
     )
     set_tests_properties(vise.offline.mod_test.runner PROPERTIES TIMEOUT 60)
+
+    # scripts/lib/body_prop.luau against its fake game (tests/luau-lib/body_prop).
+    add_test(
+        NAME vise.offline.luau_lib.body_prop
+        COMMAND vise_mod_test "${PROJECT_SOURCE_DIR}/tests/luau-lib/body_prop"
+            --lib "${PROJECT_SOURCE_DIR}/scripts/lib"
+            --natives "${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json"
+    )
+    set_tests_properties(vise.offline.luau_lib.body_prop PROPERTIES TIMEOUT 60)
 endif()
