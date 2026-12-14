@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/stream-prop (pure Python stdlib unittest; no game files)."""
+
+from __future__ import annotations
+
+import math
+import pathlib
+import struct
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "stream-prop"))
+
+import drawable_write  # noqa: E402
+import map_types  # noqa: E402
+from mesh import Mesh, read_obj  # noqa: E402
+from rhash import joaat, mm3_64  # noqa: E402
+
+
+class HashTests(unittest.TestCase):
+    def test_known_prop(self):
+        # both read from the game's own archetype file for this prop
+        self.assertEqual(joaat("prop_am_camera_action_01a"), 0xFC6736B0)
+        self.assertEqual(mm3_64("prop_am_camera_action_01a"), 0x450F449E3D93F610)
+
+    def test_case_and_slashes(self):
+        self.assertEqual(mm3_64("Prop_AM_Camera_Action_01A"), mm3_64("prop_am_camera_action_01a"))
+        self.assertEqual(mm3_64("a\\b"), mm3_64("a/b"))
+        self.assertEqual(joaat("ABC"), joaat("abc"))
+
+    def test_every_tail_length(self):
+        # the 0..15 byte tails take different paths: all must differ and be 64-bit
+        seen = {mm3_64("x" * n) for n in range(1, 40)}
+        self.assertEqual(len(seen), 39)
+        self.assertTrue(all(0 <= h < 1 << 64 for h in seen))
+
+
+class ObjTests(unittest.TestCase):
+    def _obj(self, text: str) -> pathlib.Path:
+        d = pathlib.Path(tempfile.mkdtemp())
+        p = d / "m.obj"
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_quad_fans_and_faces_its_normal(self):
+        m = read_obj(self._obj("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1 4//1\n"))
+        self.assertEqual(len(m.tris), 2)
+        for a, b, c in m.tris:
+            u = [m.pos[b][k] - m.pos[a][k] for k in range(3)]
+            v = [m.pos[c][k] - m.pos[a][k] for k in range(3)]
+            self.assertGreater(u[0] * v[1] - u[1] * v[0], 0)  # cross product along +z
+
+    def test_file_winding_is_kept(self):
+        # OBJ faces are front-facing counter-clockwise: written clockwise, they face -z
+        m = read_obj(self._obj("v 0 0 0\nv 0 1 0\nv 1 0 0\nf 1 2 3\n"))
+        a, b, c = m.tris[0]
+        u = [m.pos[b][k] - m.pos[a][k] for k in range(3)]
+        v = [m.pos[c][k] - m.pos[a][k] for k in range(3)]
+        self.assertLess(u[0] * v[1] - u[1] * v[0], 0)
+
+    def test_flat_normal_without_vn(self):
+        m = read_obj(self._obj("v 0 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n"))
+        for v in m.tris[0]:
+            self.assertAlmostEqual(m.nrm[v][0], 1.0)
+
+    def test_palette_material_and_negative_indices(self):
+        m = read_obj(self._obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl red\nf -3 -2 -1\n"), {"red": (0.9, 0.9)})
+        self.assertEqual(len(m.tris), 1)
+        self.assertTrue(all(uv == (0.9, 0.9) for uv in m.uv))
+
+
+def decode_index_buffer(data: bytes):
+    """The triangles (global vertex numbers) an index buffer draws, and its clusters."""
+    head, tris, refs = struct.unpack_from("<3I", data, 0)
+    n = head & 0x7FFFFFFF
+    table = [struct.unpack_from("<4I", data, 12 + i * 16) for i in range(n)]
+    tri_at = 12 + n * 16
+    ref_at = tri_at + tris * 4
+    words = struct.unpack_from(f"<{tris}I", data, tri_at)
+    ref_list = struct.unpack_from(f"<{refs}H", data, ref_at)
+    out, clusters = [], []
+    for ci, (counts, starts, _a, _b) in enumerate(table):
+        nr, nt = (counts & 0x7F) + 1, ((counts >> 7) & 0x7F) + 1
+        fr, ft = starts & 0xFFFF, starts >> 16
+        clusters.append((nr, nt))
+        for w in words[ft:ft + nt]:
+            assert w >> 21 == ci
+            out.append(tuple(ref_list[fr + ((w >> s) & 0x7F)] for s in (0, 7, 14)))
+    return out, clusters, table
+
+
+class IndexBufferTests(unittest.TestCase):
+    def _grid(self, side: int) -> Mesh:
+        m = Mesh()
+        for y in range(side + 1):
+            for x in range(side + 1):
+                m.vert((x * 0.01, y * 0.01, 0.0), (0, 0, 1), (0, 0))
+        for y in range(side):
+            for x in range(side):
+                a = y * (side + 1) + x
+                m.tri(a, a + 1, a + side + 2, (0, 0, 1))
+                m.tri(a, a + side + 2, a + side + 1, (0, 0, 1))
+        return m
+
+    def test_round_trip_and_cluster_limits(self):
+        m = self._grid(20)  # 800 triangles, 441 vertices
+        data, nc, nt, nr = drawable_write.index_buffer(m)
+        self.assertEqual(len(data) % 4, 0)
+        got, clusters, _ = decode_index_buffer(data)
+        self.assertEqual(got, [tuple(t) for t in m.tris])
+        self.assertEqual(nc, len(clusters))
+        self.assertGreater(nc, 1)
+        for refs, tris in clusters:
+            self.assertLessEqual(refs, drawable_write.CLUSTER_VERTS)
+            self.assertLessEqual(tris, drawable_write.CLUSTER_TRIS)
+
+    def test_cluster_sphere_holds_its_vertices(self):
+        m = self._grid(12)
+        data, *_ = drawable_write.index_buffer(m)
+        tris, clusters, table = decode_index_buffer(data)
+        start = 0
+        for (nr, nt), (counts, _s, a, b) in zip(clusters, table):
+            radius = struct.unpack("<e", struct.pack("<H", counts >> 16))[0]
+            mid = [((a & 0xFFF) - 2048 + 0.5) / 16, (((a >> 12) & 0xFFF) - 2048 + 0.5) / 16, ((b & 0xFFF) - 2048 + 0.5) / 16]
+            for t in tris[start:start + nt]:
+                for v in t:
+                    self.assertLessEqual(math.dist(m.pos[v], mid), radius + 1e-6)
+            start += nt
+
+
+class NormalTests(unittest.TestCase):
+    def test_octahedral_round_trip(self):
+        for n in [(0, 0, 1), (0, 0, -1), (1, 0, 0), (0, -1, 0), (0.6, 0.0, -0.8), (-0.48, 0.6, 0.64)]:
+            w = drawable_write.octahedral(n)
+            x, y = (w & 0x3FF) / 1023 * 2 - 1, ((w >> 10) & 0x3FF) / 1023 * 2 - 1
+            z = 1 - abs(x) - abs(y)
+            if z < 0:
+                x, y = (1 - abs(y)) * math.copysign(1, x), (1 - abs(x)) * math.copysign(1, y)
+            ln = math.sqrt(x * x + y * y + z * z)
+            self.assertGreater((x * n[0] + y * n[1] + z * n[2]) / ln, 0.999)
+            self.assertEqual(w >> 20, 0x800)
+
+
+def meta_names(fields):
+    return [(map_types.meta_hash(n), off, kind) for n, off, kind in fields]
+
+
+def synthetic_map_types(names):
+    """A tiny GTA VI meta resource (system part): CMapTypes with an archetype
+    pointer list of CBaseArchetypeDef items named `names`."""
+    base = map_types.BASE
+    arch_fields = meta_names([("name", 120, 74), ("assetName", 136, 74), ("guid", 160, 23), ("id", 168, 8)])
+    root_fields = meta_names([("archetypes", 24, 82)])
+    out = bytearray(0x60)
+    out[0x10:0x18] = map_types.GTA6_TAG
+
+    def put(data: bytes) -> int:
+        at = len(out)
+        out.extend(data)
+        out.extend(bytes(-len(out) % 16))
+        return at
+
+    items = bytearray()
+    for n in names:
+        it = bytearray(184)
+        struct.pack_into("<Q", it, 8, mm3_64(n))
+        struct.pack_into("<Q", it, 32, mm3_64(n))
+        struct.pack_into("<I", it, 120, joaat(n))
+        struct.pack_into("<I", it, 136, joaat(n))
+        items += it
+    items_at = put(bytes(items))
+    ptrs = b"".join(struct.pack("<Q", 1 | (i * 184) << 20) for i in range(len(names)))
+    ptrs_at = put(ptrs)
+    root = bytearray(80)
+    struct.pack_into("<QHH", root, 24, 2, len(names), len(names))  # block 2, offset 0
+    root_at = put(bytes(root))
+    entries = []
+    for fields in (arch_fields, root_fields):
+        e = b"".join(struct.pack("<IiB3xI", h, off, kind, 0) for h, off, kind in fields)
+        entries.append(put(e))
+    structs = bytearray()
+    for name, size, ep, fields in (("CBaseArchetypeDef", 184, entries[0], arch_fields), ("CMapTypes", 80, entries[1], root_fields)):
+        s = bytearray(32)
+        struct.pack_into("<I", s, 0, map_types.meta_hash(name))
+        struct.pack_into("<Q", s, 0x10, base + ep)
+        struct.pack_into("<I", s, 0x18, size)
+        struct.pack_into("<H", s, 0x1E, len(fields))
+        structs += s
+    structs_at = put(bytes(structs))
+    blocks = b"".join(struct.pack("<IIQ", map_types.meta_hash(n), ln, base + at) for n, ln, at in (
+        ("CBaseArchetypeDef", len(items), items_at), ("ptrs", len(ptrs), ptrs_at), ("CMapTypes", 80, root_at)))
+    blocks_at = put(blocks)
+    struct.pack_into("<I", out, 0x20, 3)
+    struct.pack_into("<QQQ", out, 0x28, base + structs_at, base, base + blocks_at)
+    struct.pack_into("<HHH", out, 0x48, 2, 0, 3)
+    return bytes(out)
+
+
+class MapTypesTests(unittest.TestCase):
+    def test_one_archetype_renamed(self):
+        donor = synthetic_map_types(["prop_a", "prop_b", "prop_c"])
+        out = map_types.make(donor, "prop_b", "my_prop")
+        m = map_types.Meta(out)
+        root = m.blocks[m.root_block - 1][2]
+        arr = root + 24
+        self.assertEqual(m.u16(arr + 8), 1)
+        at = m.where(m.u64(m.where(m.u64(arr))))
+        self.assertEqual(m.u32(at + 120), joaat("my_prop"))
+        self.assertEqual(m.u32(at + 136), joaat("my_prop"))
+        self.assertEqual(m.u64(at + 8), mm3_64("my_prop"))
+        self.assertEqual(m.u64(at + 32), mm3_64("my_prop"))
+        self.assertNotEqual(m.u64(at + 160), 0)
+        self.assertEqual(at, m.blocks[0][2] + 184)  # prop_b's own item, now first in the list
+        self.assertEqual(len(out), len(donor))
+
+    def test_unknown_donor_refused(self):
+        with self.assertRaises(SystemExit):
+            map_types.make(synthetic_map_types(["prop_a"]), "prop_x", "my_prop")
+
+    def test_resource_header(self):
+        r = map_types.resource(bytes(32), 0x000B0000, 0x3)
+        self.assertEqual(struct.unpack_from("<4I", r), (0x38435352, 0x1F03, 32, 0x3))
+
+
+if __name__ == "__main__":
+    unittest.main()
