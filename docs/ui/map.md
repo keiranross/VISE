@@ -89,6 +89,41 @@ end
   only for the verified caller (`0x13016FC`). A sprite detour or picture store fault disables new
   sprites until the game restarts (`map_sprites=disabled`).
 
+## Swapping a title sprite
+
+`map_sprite_swap` (Luau `vise.gameui.map.sprite_swap`, facade `GameUI.map.swap_sprite`, capability
+`GameUI.capabilities.map_sprite_swaps`) makes one of the title's own sprite hashes answer with one of
+ours. The sprite lookup is the only place the title turns a sprite hash into a picture, so every
+user of that hash draws ours: map blips, the pause map's filter list and `~BLIP_<name>~` icons in
+text. The hash of `~BLIP_<name>~` is `joaat("BLIP_<name>")`.
+
+```luau
+local face = map.sprite("face", { image = "my_mod/face.png", frame = "none" })
+if face then
+    map.swap_sprite("BLIP_EMOJI_TEMPERAMENT_01", "face")   -- by name, or the hash 0x21E7915E
+    -- ...
+    map.swap_sprite("BLIP_EMOJI_TEMPERAMENT_01", nil)      -- the title's own again
+end
+```
+
+- `stock` is a hash, or from Luau a name that the plugin hashes. A sprite hash of ours is refused.
+  The sprite is one from `map_sprite_add` that is held (from Luau, one this script holds).
+- One swap per stock hash and the last call wins, across scripts too. At most 32 swaps at once.
+- A swap ends when it is put back (`sprite` 0 or `nil`), when its sprite's last hold goes, when
+  map sprites start again (a core restart), and from Luau when the script that made it unloads. A
+  reload keeps the swaps the new version makes and puts back the rest; a failed reload puts the
+  running version's swaps back.
+- A hash the title has no sprite for can be swapped too: it then draws ours instead of nothing.
+- Swaps change no title data. With none in use the lookup for title hashes costs one atomic load.
+
+| Result | When |
+| --- | --- |
+| `OK` | the swap is in place or put back |
+| `INVALID_ARG` | `stock` is `0` or one of our sprite hashes |
+| `NOT_FOUND` | the sprite is not held, or (sprite `0`) the stock hash has no swap (from Luau, none this script made) |
+| `OUT_OF_MEMORY` | 32 swaps are in use; nothing changes |
+| `UNAVAILABLE` / `NOT_SUPPORTED` | as for `map_sprite_add` |
+
 ## Names, holds and reloads
 
 The same name gets the same hash back and replaces the style's fields. Each add holds the style

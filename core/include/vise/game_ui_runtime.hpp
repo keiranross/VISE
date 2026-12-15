@@ -532,6 +532,9 @@ struct GameUiRuntime {
         uint32_t slot = 0u;
     };
     std::array<std::atomic<const GameUiMapSprite*>, 64> map_sprite_active{};
+    // map_sprite_swap: (stock hash << 32) | our sprite hash, 0 = free. Written under
+    // map_sprites_mutex, read lock-free by the sprite lookup hook.
+    std::array<std::atomic<uint64_t>, 32> map_sprite_swaps{};
     std::array<GameUiMapSprite, 256> map_sprites_made{};
     std::size_t map_sprites_made_count = 0u;
     std::atomic<std::size_t> map_sprites_made_published{0u};

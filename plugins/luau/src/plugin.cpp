@@ -1309,6 +1309,8 @@ public:
     // For a new version that failed to start, before it is destroyed.
     void discard_gameui_map_styles(const Script* running) noexcept;
     void discard_gameui_map_sprites(const Script* running) noexcept;
+    // Before a reload's old version unloads: the swaps the new version made are its now.
+    void hand_over_gameui_map_sprite_swaps(const Script& next) noexcept;
     void release_gameui_map_rows(const Script* restore = nullptr) noexcept;
     void inherit_gameui_map_rows(Script& retiring) noexcept;
     void dispatch_ui(bool overlay_open, const vise_luau_ui_bridge_v1& bridge);
@@ -1576,6 +1578,7 @@ private:
     static int gameui_map_style_remove(lua_State*);
     static int gameui_map_sprite_add(lua_State*);
     static int gameui_map_sprite_remove(lua_State*);
+    static int gameui_map_sprite_swap(lua_State*);
     static int gameui_map_row_add(lua_State*);
     static int gameui_map_row_remove(lua_State*);
     static int spawn_available(lua_State*);
@@ -1611,6 +1614,7 @@ private:
     const vise_gameui_api_v1* bound_gameui() const noexcept;
     void release_gameui_map_styles() noexcept;
     void release_gameui_map_sprites() noexcept;
+    void clear_gameui_map_sprite_swaps() noexcept;
     void step(Handler& handler, double dt);
     void tick_timers(double elapsed_ms);
     bool invoke_timer_callback(int fn_ref);
@@ -1715,6 +1719,8 @@ private:
         uint32_t revision = 0u;
     };
     std::map<uint32_t, GameUiMapSpriteHold> gameui_map_sprites_;
+    // Title sprite hash -> this script's sprite hash, for the swaps this script made.
+    std::map<uint32_t, uint32_t> gameui_map_sprite_swaps_;
     struct GameUiMapRowHold {
         uint32_t holds = 0u;
         std::string name;
@@ -2381,6 +2387,8 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "sprite_add");
     lua_pushcfunction(vm, gameui_map_sprite_remove, "vise.gameui.map.sprite_remove");
     lua_setfield(vm, -2, "sprite_remove");
+    lua_pushcfunction(vm, gameui_map_sprite_swap, "vise.gameui.map.sprite_swap");
+    lua_setfield(vm, -2, "sprite_swap");
     lua_pushcfunction(vm, gameui_map_row_add, "vise.gameui.map.row_add");
     lua_setfield(vm, -2, "row_add");
     lua_pushcfunction(vm, gameui_map_row_remove, "vise.gameui.map.row_remove");
@@ -4990,6 +4998,7 @@ struct Runtime {
         // The candidate initialized, so the running version is going away: let it clean up
         // while its VM, timers and event subscriptions are still intact.
         if (script) {
+            script->hand_over_gameui_map_sprite_swaps(*candidate);
             script->unload(Script::UnloadReason::reload);
             candidate->inherit_gameui_map_rows(*script);
         }
@@ -6011,6 +6020,14 @@ bool gameui_has_map_sprites(const vise_gameui_api_v1& bridge)
            bridge.map_sprite_add && bridge.map_sprite_remove;
 }
 
+bool gameui_has_map_sprite_swap(const vise_gameui_api_v1& bridge)
+{
+    return gameui_has_map_sprites(bridge) &&
+           gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, map_sprite_swap),
+                             sizeof(bridge.map_sprite_swap)) &&
+           bridge.map_sprite_swap;
+}
+
 bool gameui_has_map_rows(const vise_gameui_api_v1& bridge)
 {
     return gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, map_row_remove),
@@ -6063,8 +6080,26 @@ void Script::discard_gameui_map_styles(const Script* running) noexcept
     release_gameui_map_styles();
 }
 
+// Puts the title's own sprites back for every swap this script made.
+void Script::clear_gameui_map_sprite_swaps() noexcept
+{
+    const auto* bridge = bound_gameui();
+    if (bridge && gameui_has_map_sprite_swap(*bridge)) {
+        for (const auto& [stock, sprite] : gameui_map_sprite_swaps_)
+            (void)bridge->map_sprite_swap(bridge->ctx, stock, 0u);
+    }
+    gameui_map_sprite_swaps_.clear();
+}
+
+void Script::hand_over_gameui_map_sprite_swaps(const Script& next) noexcept
+{
+    for (const auto& entry : next.gameui_map_sprite_swaps_)
+        gameui_map_sprite_swaps_.erase(entry.first);
+}
+
 void Script::release_gameui_map_sprites() noexcept
 {
+    clear_gameui_map_sprite_swaps();
     const auto* bridge = bound_gameui();
     if (bridge && gameui_has_map_sprites(*bridge)) {
         for (const auto& [hash, hold] : gameui_map_sprites_) {
@@ -6078,6 +6113,20 @@ void Script::release_gameui_map_sprites() noexcept
 void Script::discard_gameui_map_sprites(const Script* running) noexcept
 {
     const auto* bridge = bound_gameui();
+    // Put back the running version's swaps and drop the ones only this version made.
+    if (bridge && gameui_has_map_sprite_swap(*bridge)) {
+        for (const auto& [stock, sprite] : gameui_map_sprite_swaps_) {
+            uint32_t keep = 0u;
+            if (running) {
+                const auto kept = running->gameui_map_sprite_swaps_.find(stock);
+                if (kept != running->gameui_map_sprite_swaps_.end())
+                    keep = kept->second;
+            }
+            if (keep != sprite)
+                (void)bridge->map_sprite_swap(bridge->ctx, stock, keep);
+        }
+    }
+    gameui_map_sprite_swaps_.clear();
     if (running && bridge && gameui_has_map_sprites(*bridge)) {
         for (const auto& entry : gameui_map_sprites_) {
             const auto kept = running->gameui_map_sprites_.find(entry.first);
@@ -8594,9 +8643,76 @@ int Script::gameui_map_sprite_remove(lua_State* vm)
     const auto it = held.find(static_cast<uint32_t>(raw));
     if (it == held.end() || it->second.holds == 0u)
         return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
-    const vise_status_t status = bridge->map_sprite_remove(bridge->ctx, it->first);
-    if (status == VISE_OK && --it->second.holds == 0u && !self.loading_)
-        held.erase(it);
+    const uint32_t sprite = it->first;
+    const vise_status_t status = bridge->map_sprite_remove(bridge->ctx, sprite);
+    if (status == VISE_OK && --it->second.holds == 0u) {
+        // This script's swaps to the sprite end with its last hold here. The core ends them
+        // with the sprite's last hold anywhere; after a reload the next version may still
+        // hold it, keeping only the swaps it made itself (hand_over_gameui_map_sprite_swaps).
+        auto& swaps = self.gameui_map_sprite_swaps_;
+        for (auto swap = swaps.begin(); swap != swaps.end();) {
+            if (swap->second != sprite) {
+                ++swap;
+                continue;
+            }
+            if (gameui_has_map_sprite_swap(*bridge))
+                (void)bridge->map_sprite_swap(bridge->ctx, swap->first, 0u);
+            swap = swaps.erase(swap);
+        }
+        if (!self.loading_)
+            held.erase(it);
+    }
+    return push_gameui_ok(vm, status);
+}
+
+// vise.gameui.map.sprite_swap(stock, sprite?): stock is a title sprite hash or its name
+// (hashed like the title's ~BLIP_<name>~ text icons); sprite is one this script holds,
+// or nil / 0 to put the title's own sprite back.
+int Script::gameui_map_sprite_swap(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_has_map_sprite_swap(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t stock = 0u;
+    if (lua_type(vm, 1) == LUA_TSTRING) {
+        std::size_t len = 0u;
+        const char* name = lua_tolstring(vm, 1, &len);
+        if (len == 0u || std::memchr(name, '\0', len) != nullptr)
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        stock = compute_joaat(std::string_view(name, len));
+    } else {
+        const double raw = luaL_checknumber(vm, 1);
+        if (!std::isfinite(raw) || raw < 1.0 || raw > 4294967295.0 || std::floor(raw) != raw)
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        stock = static_cast<uint32_t>(raw);
+    }
+    uint32_t sprite = 0u;
+    if (!lua_isnoneornil(vm, 2)) {
+        const double raw = luaL_checknumber(vm, 2);
+        if (!std::isfinite(raw) || raw < 0.0 || raw > 4294967295.0 || std::floor(raw) != raw)
+            return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+        sprite = static_cast<uint32_t>(raw);
+    }
+    auto& self = script(vm);
+    auto& swaps = self.gameui_map_sprite_swaps_;
+    if (sprite == 0u) {
+        // A script puts back only the swaps it made.
+        const auto mine = swaps.find(stock);
+        if (mine == swaps.end())
+            return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+        const vise_status_t status = bridge->map_sprite_swap(bridge->ctx, stock, 0u);
+        if (status == VISE_OK || status == VISE_ERR_NOT_FOUND)
+            swaps.erase(mine);
+        return push_gameui_ok(vm, status == VISE_ERR_NOT_FOUND ? VISE_OK : status);
+    }
+    const auto held = self.gameui_map_sprites_.find(sprite);
+    if (held == self.gameui_map_sprites_.end() || held->second.holds == 0u)
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    const vise_status_t status = bridge->map_sprite_swap(bridge->ctx, stock, sprite);
+    if (status == VISE_OK)
+        swaps[stock] = sprite;
     return push_gameui_ok(vm, status);
 }
 

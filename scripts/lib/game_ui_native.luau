@@ -1136,6 +1136,19 @@ local function build(g: NativeTable): any
             end
             return true, nil
         end
+
+        if fn(g.map, "sprite_swap") then
+            function provider.map_sprite_swap(stock: any, sprite: number): (boolean, string?)
+                if state_for(g) ~= state then
+                    return false, "game ui bridge changed"
+                end
+                local ok, err = call(g.map.sprite_swap, stock, sprite)
+                if ok ~= true then
+                    return false, err or "the native bridge refused the map sprite swap"
+                end
+                return true, nil
+            end
+        end
     end
 
     if fn(g.map, "row_add") and fn(g.map, "row_remove") then
@@ -1173,6 +1186,7 @@ local function build(g: NativeTable): any
                 phone_contacts = false,
                 phone_call = false,
                 map_sprites = false,
+                map_sprite_swaps = false,
                 map_rows = false,
             }
         end
@@ -1212,6 +1226,7 @@ local function build(g: NativeTable): any
         else
             c.map_sprites = false
         end
+        c.map_sprite_swaps = if c.map_sprites and fn(g.map, "sprite_swap") then "native" else false
         if fn(g.map, "row_add") and fn(g.map, "row_remove") and has("map_rows=ready") then
             c.map_rows = "native"
         else

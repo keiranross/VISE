@@ -668,6 +668,17 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* picture_rgba)(
         void* ctx, const char* name, uint32_t width, uint32_t height,
         const uint8_t* pixels, size_t byte_len, uint64_t* out_key);
+
+    /* Script thread only; check size before using. map_sprite_swap makes the
+     * title's own sprite hash `stock` answer with `sprite` (a hash from
+     * map_sprite_add): every place the title looks that sprite up (map blips,
+     * the map's filter list, ~BLIP_<name>~ text icons) draws ours until
+     * map_sprite_swap(stock, 0) puts the title's back. One swap per stock hash,
+     * the last call wins; at most 32. Removing a sprite's last hold drops its
+     * swaps. INVALID_ARG: stock is 0 or one of VISE's own sprite hashes.
+     * NOT_FOUND: sprite is not held, or (sprite 0) stock has no swap.
+     * OUT_OF_MEMORY: 32 swaps are in use. */
+    vise_status_t (VISE_CALL* map_sprite_swap)(void* ctx, uint32_t stock, uint32_t sprite);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

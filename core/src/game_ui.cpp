@@ -10567,6 +10567,8 @@ std::atomic<GameUiRuntime*> g_map_sprite_runtime{nullptr};
 std::atomic<uint32_t> g_map_sprite_in_flight{0u};
 std::atomic<const uint8_t* const*> g_map_sprite_table{nullptr};
 std::atomic<bool> g_map_sizing_active{false};
+// Swaps in use (map_sprite_swap): the lookup hook reads the swap table only when non-zero.
+std::atomic<uint32_t> g_map_sprite_swaps_live{0u};
 
 struct MapSpriteDetourCall {
     GameUiRuntime* runtime = nullptr;
@@ -10596,6 +10598,24 @@ bool map_sprites_usable(const GameUiRuntime& runtime) noexcept
 bool is_our_map_sprite(uint32_t key) noexcept
 {
     return key - map_sprite_first < map_sprite_slot_count;
+}
+
+// One of VISE's sprite hashes: a slot or a made secondary record.
+bool is_vise_map_sprite_key(uint32_t key) noexcept
+{
+    return is_our_map_sprite(key) || key - map_sprite_second_first < map_sprite_pool_count;
+}
+
+// Drops the swaps answering with `sprite` (under map_sprites_mutex).
+void clear_map_sprite_swaps(GameUiRuntime& runtime, uint32_t sprite) noexcept
+{
+    for (auto& entry : runtime.map_sprite_swaps) {
+        const uint64_t value = entry.load(std::memory_order_relaxed);
+        if (value == 0u || static_cast<uint32_t>(value) != sprite)
+            continue;
+        entry.store(0u, std::memory_order_release);
+        g_map_sprite_swaps_live.fetch_sub(1u, std::memory_order_acq_rel);
+    }
 }
 
 // Port of 0x1CC3750: sorted 16-byte entries {u32 key, u32 pad, const void* ptr}.
@@ -11236,7 +11256,50 @@ vise_status_t map_sprite_remove_impl(GameUiRuntime& runtime, uint32_t sprite) no
             return VISE_OK;
         // Keep secondary pool records resolvable for any retained primary.
         runtime.map_sprite_active[slot].store(nullptr, std::memory_order_release);
+        clear_map_sprite_swaps(runtime, sprite);
     }
+    return VISE_OK;
+}
+
+vise_status_t map_sprite_swap_impl(GameUiRuntime& runtime, uint32_t stock, uint32_t sprite) noexcept
+{
+    if (stock == 0u || is_vise_map_sprite_key(stock))
+        return VISE_ERR_INVALID_ARG;
+    if (!runtime.thread_ready || !runtime.thread_ready())
+        return VISE_ERR_UNAVAILABLE;
+    if (!runtime.map_sprites_ready.load(std::memory_order_acquire))
+        return runtime.map_sprites_symbols_ok ? VISE_ERR_UNAVAILABLE : VISE_ERR_NOT_SUPPORTED;
+    std::lock_guard<std::mutex> guard(runtime.map_sprites_mutex);
+    std::atomic<uint64_t>* found = nullptr;
+    std::atomic<uint64_t>* free_entry = nullptr;
+    for (auto& entry : runtime.map_sprite_swaps) {
+        const uint64_t value = entry.load(std::memory_order_relaxed);
+        if (value == 0u) {
+            if (!free_entry)
+                free_entry = &entry;
+        } else if (static_cast<uint32_t>(value >> 32) == stock) {
+            found = &entry;
+        }
+    }
+    if (sprite == 0u) {
+        if (!found)
+            return VISE_ERR_NOT_FOUND;
+        found->store(0u, std::memory_order_release);
+        g_map_sprite_swaps_live.fetch_sub(1u, std::memory_order_acq_rel);
+        return VISE_OK;
+    }
+    const uint32_t slot = sprite - map_sprite_first;
+    if (slot >= runtime.map_sprites.size() || runtime.map_sprites[slot].holds == 0u)
+        return VISE_ERR_NOT_FOUND;
+    const uint64_t value = (static_cast<uint64_t>(stock) << 32) | sprite;
+    if (found) {
+        found->store(value, std::memory_order_release);
+        return VISE_OK;
+    }
+    if (!free_entry)
+        return VISE_ERR_OUT_OF_MEMORY;
+    free_entry->store(value, std::memory_order_release);
+    g_map_sprite_swaps_live.fetch_add(1u, std::memory_order_acq_rel);
     return VISE_OK;
 }
 
@@ -11260,6 +11323,12 @@ vise_status_t VISE_CALL api_map_sprite_remove(void* ctx, uint32_t sprite) noexce
 {
     auto* const runtime = static_cast<GameUiRuntime*>(ctx);
     return runtime ? map_sprite_remove_impl(*runtime, sprite) : VISE_ERR_INVALID_ARG;
+}
+
+vise_status_t VISE_CALL api_map_sprite_swap(void* ctx, uint32_t stock, uint32_t sprite) noexcept
+{
+    auto* const runtime = static_cast<GameUiRuntime*>(ctx);
+    return runtime ? map_sprite_swap_impl(*runtime, stock, sprite) : VISE_ERR_INVALID_ARG;
 }
 
 vise_status_t VISE_CALL api_map_style_add(
@@ -15636,6 +15705,24 @@ void map_set_sprite_thunk(void* user)
         return;
     std::memcpy(blip + map_blip_scale_offset, scaled, sizeof(scaled));
 }
+
+// The record a slot's sprite answers with: the filter list's head-only picture for the
+// list's lookup, the full one for every other caller. nullptr when the slot is empty.
+const void* our_map_sprite_record(
+    const GameUiRuntime& runtime, uint32_t slot, uintptr_t caller_ret) noexcept
+{
+    if (slot >= map_sprite_slot_count || !map_sprites_usable(runtime))
+        return nullptr;
+    const GameUiMapSprite* const active =
+        runtime.map_sprite_active[slot].load(std::memory_order_acquire);
+    if (!active)
+        return nullptr;
+    const uintptr_t list_ret = g_map_list_return_addr.load(std::memory_order_acquire);
+    if (caller_ret != 0u && caller_ret == list_ret && active->has_list &&
+        runtime.map_list_sprites_ready.load(std::memory_order_acquire))
+        return &active->list_primary;
+    return &active->primary;
+}
 } // namespace
 
 std::atomic<void*>& game_ui_map_sprite_setter_original() noexcept
@@ -15657,20 +15744,25 @@ const void* game_ui_map_sprite_lookup_from(uint32_t key, uintptr_t caller_ret) n
         const MapSpriteDetourCall detour;
         if (auto* const runtime = detour.runtime) {
             if (slot < map_sprite_slot_count) {
-                if (map_sprites_usable(*runtime)) {
-                    if (const GameUiMapSprite* const active =
-                            runtime->map_sprite_active[slot].load(std::memory_order_acquire)) {
-                        const uintptr_t list_ret =
-                            g_map_list_return_addr.load(std::memory_order_acquire);
-                        if (caller_ret != 0u && caller_ret == list_ret && active->has_list &&
-                            runtime->map_list_sprites_ready.load(std::memory_order_acquire))
-                            return &active->list_primary;
-                        return &active->primary;
-                    }
-                }
+                if (const void* const ours = our_map_sprite_record(*runtime, slot, caller_ret))
+                    return ours;
             } else if (made_idx <
                        runtime->map_sprites_made_published.load(std::memory_order_acquire)) {
                 return &runtime->map_sprites_made[made_idx].second;
+            }
+        }
+    } else if (g_map_sprite_swaps_live.load(std::memory_order_acquire) != 0u) {
+        // A title sprite swapped for ours (map_sprite_swap); an emptied slot answers the title's.
+        const MapSpriteDetourCall detour;
+        if (auto* const runtime = detour.runtime) {
+            for (const auto& entry : runtime->map_sprite_swaps) {
+                const uint64_t value = entry.load(std::memory_order_acquire);
+                if (value == 0u || static_cast<uint32_t>(value >> 32) != key)
+                    continue;
+                if (const void* const ours = our_map_sprite_record(
+                        *runtime, static_cast<uint32_t>(value) - map_sprite_first, caller_ret))
+                    return ours;
+                break;
             }
         }
     }
@@ -15765,6 +15857,11 @@ void game_ui_set_map_sprites_ready(
             slot.holds = 0u;
         for (auto& rec : runtime.map_sprite_active)
             rec.store(nullptr, std::memory_order_release);
+        // Swaps go with the holds. One runtime answers the lookup at a time, so the count
+        // starts again from this one's (now empty) table.
+        for (auto& entry : runtime.map_sprite_swaps)
+            entry.store(0u, std::memory_order_release);
+        g_map_sprite_swaps_live.store(0u, std::memory_order_release);
     }
     refresh_game_ui_status(runtime);
     g_map_sprite_runtime.store(map_sprites_usable(runtime) ? &runtime : nullptr);
@@ -16688,6 +16785,7 @@ const vise_gameui_api_v1* make_game_ui_api(GameUiRuntime& runtime)
     api.phone_open_app = &api_phone_open_app;
     api.picture_rgba = &api_picture_rgba;
     api.phone_messages = &api_phone_messages;
+    api.map_sprite_swap = &api_map_sprite_swap;
     return &api;
 }
 

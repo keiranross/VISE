@@ -1232,6 +1232,7 @@ def build_luau_definitions(
             "    style_remove: (style: number) -> (boolean, string?),",
             "    sprite_add: (name: string, sprite: ViseGameUiMapSprite) -> (number | boolean, string?),",
             "    sprite_remove: (sprite: number) -> (boolean, string?),",
+            "    sprite_swap: (stock: string | number, sprite: number?) -> (boolean, string?),",
             "    row_add: (name: string, row: ViseGameUiMapRow) -> (number | boolean, string?),",
             "    row_remove: (id: number) -> (boolean, string?),",
             "}",

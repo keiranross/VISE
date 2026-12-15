@@ -67,6 +67,10 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (*map_row_add)(void* ctx, const vise_gameui_map_row_v1* row,
                                  uint32_t* out_id);
     vise_status_t (*map_row_remove)(void* ctx, uint32_t id);
+
+    /* ... through picture_rgba */
+
+    vise_status_t (*map_sprite_swap)(void* ctx, uint32_t stock, uint32_t sprite);
 } vise_gameui_api_v1;
 ```
 
@@ -112,7 +116,9 @@ script data in story saves. The phone label API adds `phone_label_watch`, `phone
 
 `text_key` and `text_key_release` follow `page_update_buttons`.
 After `phone_call_state`, the table contains `map_style_add`, `map_style_remove`,
-`map_sprite_add`, `map_sprite_remove`, `map_row_add` and `map_row_remove`, in that order. Check that
+`map_sprite_add`, `map_sprite_remove`, `map_row_add` and `map_row_remove`, in that order, and
+`map_sprite_swap` follows `picture_rgba` (see [Swapping a title sprite](map.md#swapping-a-title-sprite)).
+Check that
 `size >= offsetof(field) + sizeof(field)` and the function pointer is non-null
 before calling any of them. The Luau plugin binds older tables and returns
 `not_supported` when an entry is missing.

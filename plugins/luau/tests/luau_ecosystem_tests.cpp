@@ -10296,6 +10296,90 @@ bool game_ui_map_tests()
                 CHECK(host.core.dispatch(0.25) == VISE_OK);
             CHECK(sruntime2.map_styles[0].holds == 0u);
             CHECK(sruntime2.map_sprites[0].holds == 0u);
+
+            // sprite_swap: a script swaps title sprites for its own; a failed reload puts the
+            // running version's swaps back; a reload keeps only the swaps the new version
+            // made; unloading puts the title's sprites back.
+            sruntime2.picture_disabled.store(false, std::memory_order_release);
+            sruntime2.picture_ready.store(true, std::memory_order_release);
+            constexpr uint32_t emoji_01 = 0x21E7915Eu; // joaat("BLIP_EMOJI_TEMPERAMENT_01")
+            constexpr uint32_t emoji_02 = 0x579CFCC8u;
+            constexpr uint32_t emoji_04 = 0x772E3BDEu;
+            const auto swapped_to = [&](uint32_t stock) -> uint32_t {
+                for (const auto& entry : sruntime2.map_sprite_swaps) {
+                    const uint64_t value = entry.load();
+                    if (value != 0u && static_cast<uint32_t>(value >> 32) == stock)
+                        return static_cast<uint32_t>(value);
+                }
+                return 0u;
+            };
+            CHECK(dir.write("swap.luau", R"lua(
+                local GameUI = require("game_ui")
+                GameUI.update()
+                local px = string.rep("\255\40\20\255", 16)
+                local face = assert(GameUI.map.sprite("face", {
+                    rgba = px, width = 4, height = 4, frame = "none",
+                }))
+                local _, e1 = vise.gameui.map.sprite_swap("BLIP_EMOJI_TEMPERAMENT_01", face + 1)
+                local _, e2 = vise.gameui.map.sprite_swap(0, face)
+                local _, e3 = vise.gameui.map.sprite_swap("BLIP_EMOJI_TEMPERAMENT_02")
+                local _, e4 = GameUI.map.swap_sprite("BLIP_EMOJI_TEMPERAMENT_01", "nope")
+                assert(GameUI.map.swap_sprite("BLIP_EMOJI_TEMPERAMENT_01", "face"))
+                assert(vise.gameui.map.sprite_swap(0x579CFCC8, face))
+                vise.log("SWAP " .. tostring(GameUI.capabilities.map_sprite_swaps) .. " "
+                    .. tostring(e1) .. " " .. tostring(e2) .. " " .. tostring(e3) .. " "
+                    .. tostring(e4 ~= nil))
+            )lua"));
+            const char* const swap_line = "SWAP native not_found invalid_arg not_found true";
+            for (int i = 0; i < 6 && !has_info(host.logs, swap_line); ++i)
+                CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(host.logs, swap_line));
+            const uint32_t face_key = swapped_to(emoji_01);
+            CHECK(face_key - 0x4D535052u < 64u && swapped_to(emoji_02) == face_key);
+            const auto* const face_active = sruntime2.map_sprite_active[face_key - 0x4D535052u].load();
+            CHECK(face_active != nullptr &&
+                  vise::core::game_ui_map_sprite_lookup_from(emoji_01, 0u) == &face_active->primary);
+
+            CHECK(dir.write("swap.luau", R"lua(
+                local px = string.rep("\20\200\40\255", 16)
+                local f2 = assert(vise.gameui.map.sprite_add("face2", {
+                    rgba = px, width = 4, height = 4, frame = "none",
+                }))
+                assert(vise.gameui.map.sprite_swap("BLIP_EMOJI_TEMPERAMENT_01", f2))
+                assert(vise.gameui.map.sprite_swap(0x772E3BDE, f2))
+                error("swap candidate rejected")
+            )lua"));
+            std::filesystem::last_write_time(dir.path / "swap.luau",
+                std::filesystem::file_time_type::clock::now() + std::chrono::seconds(24), ec);
+            const unsigned failures_before_swap = host.logs.reload_failures;
+            for (int i = 0; i < 4 && host.logs.reload_failures == failures_before_swap; ++i)
+                CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(host.logs.reload_failures == failures_before_swap + 1u);
+            CHECK(swapped_to(emoji_01) == face_key && swapped_to(emoji_02) == face_key);
+            CHECK(swapped_to(emoji_04) == 0u);
+
+            CHECK(dir.write("swap.luau", R"lua(
+                local GameUI = require("game_ui")
+                GameUI.update()
+                local px = string.rep("\255\40\20\255", 16)
+                assert(GameUI.map.sprite("face", { rgba = px, width = 4, height = 4, frame = "none" }))
+                assert(GameUI.map.swap_sprite("BLIP_EMOJI_TEMPERAMENT_02", "face"))
+                vise.on_unload(function() GameUI.close_all() end)
+                vise.log("SWAP_V3")
+            )lua"));
+            std::filesystem::last_write_time(dir.path / "swap.luau",
+                std::filesystem::file_time_type::clock::now() + std::chrono::seconds(32), ec);
+            for (int i = 0; i < 6 && !has_info(host.logs, "SWAP_V3"); ++i)
+                CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(has_info(host.logs, "SWAP_V3"));
+            CHECK(swapped_to(emoji_01) == 0u);
+            CHECK(swapped_to(emoji_02) == face_key);
+
+            CHECK(std::filesystem::remove(dir.path / "swap.luau"));
+            for (int i = 0; i < 4 && swapped_to(emoji_02) != 0u; ++i)
+                CHECK(host.core.dispatch(0.25) == VISE_OK);
+            CHECK(swapped_to(emoji_02) == 0u);
+            CHECK(sruntime2.map_sprites[face_key - 0x4D535052u].holds == 0u);
             CHECK(bind(nullptr) == VISE_OK);
         }
 

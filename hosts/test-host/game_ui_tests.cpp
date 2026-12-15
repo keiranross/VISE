@@ -6132,6 +6132,40 @@ bool test_map_sprites_and_sizing()
     CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, other_ret) ==
           &sprites.safehouse_rec);
 
+    // map_sprite_swap: a title sprite hash answers with ours until it is put back.
+    constexpr uint32_t emoji_key = 0x21E7915Eu; // BLIP_EMOJI_TEMPERAMENT_01, not in the table
+    CHECK(api->map_sprite_swap(nullptr, MapSpriteTitle::safehouse_key, pin_key) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->map_sprite_swap(api->ctx, 0u, pin_key) == VISE_ERR_INVALID_ARG);
+    CHECK(api->map_sprite_swap(api->ctx, pin_key, pin_key) == VISE_ERR_INVALID_ARG);
+    CHECK(api->map_sprite_swap(api->ctx, second_ref, pin_key) == VISE_ERR_INVALID_ARG);
+    CHECK(api->map_sprite_swap(api->ctx, MapSpriteTitle::safehouse_key, pin_key + 5u) ==
+          VISE_ERR_NOT_FOUND);
+    CHECK(api->map_sprite_swap(api->ctx, MapSpriteTitle::safehouse_key, 0x12345678u) ==
+          VISE_ERR_NOT_FOUND);
+    CHECK(api->map_sprite_swap(api->ctx, MapSpriteTitle::safehouse_key, 0u) == VISE_ERR_NOT_FOUND);
+    CHECK(api->map_sprite_swap(api->ctx, MapSpriteTitle::safehouse_key, pin_key) == VISE_OK);
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, other_ret) == pin_primary);
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, list_ret) == pin_list);
+    CHECK(game_ui_map_sprite_lookup_from(emoji_key, other_ret) == nullptr);
+    CHECK(api->map_sprite_swap(api->ctx, emoji_key, pin_key) == VISE_OK);
+    CHECK(game_ui_map_sprite_lookup_from(emoji_key, other_ret) == pin_primary);
+    CHECK(api->map_sprite_swap(api->ctx, MapSpriteTitle::safehouse_key, 0u) == VISE_OK);
+    CHECK(game_ui_map_sprite_lookup_from(MapSpriteTitle::safehouse_key, other_ret) ==
+          &sprites.safehouse_rec);
+    CHECK(api->map_sprite_swap(api->ctx, MapSpriteTitle::safehouse_key, 0u) == VISE_ERR_NOT_FOUND);
+    CHECK(game_ui_map_sprite_lookup_from(emoji_key, other_ret) == pin_primary);
+    // 32 swaps at most; the 33rd changes nothing, and swapping a stock again reuses its entry.
+    for (uint32_t i = 1u; i < 32u; ++i)
+        CHECK(api->map_sprite_swap(api->ctx, 0x10000u + i, pin_key) == VISE_OK);
+    CHECK(api->map_sprite_swap(api->ctx, 0x20000u, pin_key) == VISE_ERR_OUT_OF_MEMORY);
+    CHECK(game_ui_map_sprite_lookup_from(0x20000u, other_ret) == nullptr);
+    CHECK(api->map_sprite_swap(api->ctx, emoji_key, pin_key) == VISE_OK);
+    for (uint32_t i = 1u; i < 32u; ++i)
+        CHECK(api->map_sprite_swap(api->ctx, 0x10000u + i, 0u) == VISE_OK);
+    CHECK(game_ui_map_sprite_lookup_from(0x10001u, other_ret) == nullptr);
+    // emoji_key stays swapped to the pin until the pin's last hold goes (below).
+
     // Re-adding identical pin reuses record and creates no extra textures.
     const int created_after_pin = g_fake.create_calls;
     uint32_t pin_again = 0u;
@@ -6283,13 +6317,24 @@ bool test_map_sprites_and_sizing()
     CHECK(api->map_sprite_remove(api->ctx, pin_key) == VISE_OK);
     CHECK(api->map_sprite_remove(api->ctx, framed_key) == VISE_OK);
     CHECK(game_ui_map_sprite_lookup_from(pin_key, other_ret) == nullptr);
+    // The pin's last hold took its swap with it.
+    CHECK(game_ui_map_sprite_lookup_from(emoji_key, other_ret) == nullptr);
+    CHECK(api->map_sprite_swap(api->ctx, emoji_key, 0u) == VISE_ERR_NOT_FOUND);
+    CHECK(api->map_sprite_swap(api->ctx, emoji_key, pin_key) == VISE_ERR_NOT_FOUND);
     CHECK(game_ui_map_sprite_lookup_from(second_ref, other_ret) == pin_second);
     CHECK(game_ui_map_sprite_lookup_from(alt_second_ref, other_ret) == alt_second);
 
     // Stop + restart.
     CHECK(game_ui_map_sprites_stop());
     CHECK(api->map_sprite_add(api->ctx, &spec, &out) == VISE_ERR_UNAVAILABLE);
+    CHECK(api->map_sprite_swap(api->ctx, emoji_key, pin_key) == VISE_ERR_UNAVAILABLE);
     game_ui_set_map_sprites_ready(runtime, true, true, true);
+    CHECK(api->map_sprite_add(api->ctx, &spec, &pin_again) == VISE_OK && pin_again == pin_key);
+    // A restart drops the holds and the swaps with them.
+    CHECK(api->map_sprite_swap(api->ctx, emoji_key, pin_key) == VISE_OK);
+    CHECK(game_ui_map_sprite_lookup_from(emoji_key, other_ret) != nullptr);
+    game_ui_set_map_sprites_ready(runtime, true, true, true);
+    CHECK(game_ui_map_sprite_lookup_from(emoji_key, other_ret) == nullptr);
     CHECK(api->map_sprite_add(api->ctx, &spec, &pin_again) == VISE_OK && pin_again == pin_key);
     CHECK(api->map_sprite_remove(api->ctx, pin_key) == VISE_OK);
     CHECK(game_ui_map_sprites_stop());

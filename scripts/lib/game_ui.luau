@@ -1576,6 +1576,42 @@ function map.remove_sprite(name: string): (boolean, string?)
     return true, nil
 end
 
+-- Makes the title's own sprite `stock` (its hash, or its name such as
+-- "BLIP_EMOJI_TEMPERAMENT_01") draw a sprite made by map.sprite, given by that
+-- sprite's name, wherever the title looks it up: map blips, the map's filter
+-- list and ~BLIP_<name>~ text icons. A nil name puts the title's own back.
+-- Removing the sprite puts the title's own back too.
+function map.swap_sprite(stock: string | number, name: string?): (boolean, string?)
+    if type(stock) == "string" then
+        local bad = text_error(stock, 1)
+        if bad then
+            return false, bad
+        end
+    elseif not (is_u32(stock) and stock ~= 0) then
+        return false, "stock is not a sprite name or hash"
+    end
+    local f = provider_fn("map_sprite_swap")
+    if f == nil then
+        return false, NOT_INSTALLED
+    end
+    local sprite = 0
+    if name ~= nil then
+        local held = map_sprites[name]
+        if held == nil then
+            return false, string.format("no map sprite %q", tostring(name))
+        end
+        sprite = held.hash
+    end
+    local called, answer, err = pcall(f, stock, sprite)
+    if not called then
+        return false, tostring(answer)
+    end
+    if type(answer) ~= "boolean" then
+        return false, err or "the native bridge returned no answer"
+    end
+    return answer, err
+end
+
 -- Registers or updates a pause-map filter row (`parent` omitted, up to 7 active)
 -- or nested group inside a custom filter row (`parent` = row hash from map.row).
 -- Pass the returned hash as `category` in GameUI.map.style. Needs
@@ -2225,6 +2261,8 @@ local function refresh_capabilities(bridge: any)
     c.map_styles = if has("map_style_add") and has("map_style_remove")
         then "native" else false
     c.map_sprites = if has("map_sprite_add") and has("map_sprite_remove")
+        then "native" else false
+    c.map_sprite_swaps = if c.map_sprites and has("map_sprite_swap")
         then "native" else false
     c.map_rows = if has("map_row_add") and has("map_row_remove")
         then "native" else false

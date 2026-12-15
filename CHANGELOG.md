@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Map sprite swaps (`core/src/game_ui.cpp`, `plugins/luau/`, `scripts/lib/game_ui.luau`, `docs/ui/map.md`):** `map_sprite_swap` (appended to `vise_gameui_api_v1`; Luau `vise.gameui.map.sprite_swap`, facade `GameUI.map.swap_sprite`, capability `GameUI.capabilities.map_sprite_swaps`) makes one of the title's own sprite hashes, such as `BLIP_EMOJI_TEMPERAMENT_01`, answer with a sprite from `map_sprite_add` wherever the title looks it up: map blips, the pause map's filter list and `~BLIP_<name>~` text icons. Up to 32 swaps; a swap ends when it is put back, when its sprite's last hold goes, or when the script that made it unloads.
+
 ---
 
 ## [0.6.0] - 2026-12-15

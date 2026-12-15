@@ -116,7 +116,7 @@ hint box is not the tip/toast/banner/big/card/choice family and the native table
 has no hint kind. The detailed capability keys are
 `notice_kinds`, `phone_apps`, `phone_contacts`, `phone_reminders`, `phone_messages`, `phone_feed`,
 `phone_wallpaper`, `phone_pictures`, `pause_rows`, `settings_rows`,
-`radio_stations`, `text_keys`, `map_styles`, `map_sprites` and `map_rows`. `capabilities.map` is `"luau"` while the blip
+`radio_stations`, `text_keys`, `map_styles`, `map_sprites`, `map_sprite_swaps` and `map_rows`. `capabilities.map` is `"luau"` while the blip
 natives are available and `false` otherwise.
 
 ### Why these surfaces need a bridge
@@ -434,6 +434,9 @@ image (`image` path under `scripts/` or raw `rgba`/`width`/`height`) into a
 built-in shape (`circle`, `rounded`, `diamond`, `hexagon`, `shield`, `pin`),
 custom PNG silhouette, stock frame (`safehouse`, `bank`), or bare square
 (`none`), with `fit`, `rim`, `rim_color` and `ground` options (`GameUI.capabilities.map_sprites`).
+`map.swap_sprite(stock, name)` makes one of the title's own sprites, such as
+`"BLIP_EMOJI_TEMPERAMENT_01"`, draw a sprite made by `map.sprite` everywhere the title uses it
+(`GameUI.capabilities.map_sprite_swaps`); a `nil` name puts the title's own back.
 Use `map.row(name, { label = "Shops" })` for a pause-map filter row. Pass its hash
 as `parent` to another `map.row` to create a nested group. With a custom `category`
 and no explicit style parent, a blip appears only under its custom row or group.
