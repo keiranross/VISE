@@ -1530,7 +1530,7 @@ local ok = vise.native.call("VISE::_CREATE_OBJECT", "u64,v3,b->i32",
 `VISE::_GIVE_ITEM_TO_PED` gives one inventory item, such as a weapon, to any ped: the player or one a script created. It goes through `WEAPON::_GIVE_WEAPON_TO_PED_WITH_OPTIONS` (the title's own give-item task) with the active script's vehicle task token and a pinned async task holder, which a script cannot supply itself:
 
 ```luau
-local PISTOL = 0x7F0243FE
+local PISTOL = 0x5875B5DC -- the Klose K17 (vise-menu's weapon catalog)
 local ok = vise.native.call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", ped, PISTOL, 1)
 -- 1 = the game took the request; 0 / an error = it did not
 
@@ -1539,7 +1539,7 @@ local ok = vise.native.call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", ped, PI
 -- vise.native.call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32,i32->i32", ped, PISTOL, 1, 3)
 ```
 
-- The call does not block. The game gives the item a few frames later: read it back on a later tick (`WEAPON::GET_BEST_PED_WEAPON`, for example), not in the tick of the call.
+- The call does not block. The game gives the item a few frames later: read it back on a later tick with `WEAPON::HAS_PED_GOT_WEAPON`, not in the tick of the call. `WEAPON::GET_BEST_PED_WEAPON` can still return 0 for an item given this way, even when the ped owns it and draws it in combat.
 - `count` is 1 to 65535; an item hash of 0, a count out of range or a fit above 3 is an invalid argument.
 - Offered only on build `1.0.2.1`, where the task pin helpers are verified. On another build it is absent; check `vise.native.resolve("VISE::_GIVE_ITEM_TO_PED")`.
 
