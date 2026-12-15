@@ -125,8 +125,11 @@ bool read(const Value& value, Number& out) {
     const auto end = value.token.data() + value.token.size();
     const auto result = std::from_chars(value.token.data(), end, out);
     if (result.ec != std::errc{} || result.ptr != end) return false;
-    if constexpr (std::is_floating_point_v<Number>) return std::isfinite(out);
-    return true;
+    if constexpr (std::is_floating_point_v<Number>) {
+        return std::isfinite(out);
+    } else {
+        return true;
+    }
 }
 
 inline bool read(const Value& value, bool& out) {
