@@ -20,8 +20,9 @@
 //              replaced item, 3 store without equipping
 //   returns    1 when the game took the request, 0 when it did not
 //
-// The game gives the item a few frames later; read it back with the game's own
-// natives (WEAPON::GET_BEST_PED_WEAPON, for example) on a later tick.
+// The game gives the item a few frames later; read it back on a later tick with
+// WEAPON::HAS_PED_GOT_WEAPON (WEAPON::GET_BEST_PED_WEAPON can still return 0
+// for an item given this way).
 //
 // The task native refuses a call without a task token of the calling script,
 // and the task it returns must stay pinned until it finishes: a script cannot
