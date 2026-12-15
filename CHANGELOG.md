@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **`VISE::_GIVE_ITEM_TO_PED` (`core/`):** gives one inventory item, such as a weapon, to any ped through `WEAPON::_GIVE_WEAPON_TO_PED_WITH_OPTIONS` with the active script's vehicle task token and a pinned async task holder (`"h,u32,i32->i32"`, optional fit cell). On `1.0.2.1` only.
+
 ---
 
 ## [0.6.0] - 2026-12-15

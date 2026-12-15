@@ -29,6 +29,7 @@
 #include <vise/cash.hpp>
 #include <vise/story_save_hold.hpp>
 #include <vise_natives.hpp>
+#include <vise/item_give.hpp>
 #include <vise/object_spawn.hpp>
 #include <vise/offline_core.hpp>
 #include <vise/ped_spawn.hpp>
@@ -155,6 +156,7 @@ struct LiveScriptBridge {
     vise::core::TextLabelsNative* text_labels = nullptr;
     vise::core::PedSpawnNative* ped_spawn = nullptr;
     vise::core::ObjectSpawnNative* object_spawn = nullptr;
+    vise::core::ItemGiveNative* item_give = nullptr;
     vise::core::StoryFlow* story = nullptr;
     uint64_t image_base = 0u;
     uint32_t image_size = 0u;
@@ -1276,6 +1278,19 @@ void log_object_spawn_fault(const char* step,
     }
 }
 
+// VISE::_GIVE_ITEM_TO_PED turns itself off after a fault; this says where.
+void log_item_give_fault(const char* step,
+                         const void* target,
+                         const vise::core::FaultReport& report) noexcept
+{
+    try {
+        log_runtime_fault(std::string(vise::core::item_give_native_name) + ": game " + step +
+                              " faulted; item gives are off until the game restarts",
+                          target, report);
+    } catch (...) {
+    }
+}
+
 // Resolves the addresses `hook` holds (found by its code patterns) into
 // `state` and registers VISE::_ADD_TEXT_MESSAGE. Returns why it is not
 // offered, or "" when it is. The functions it calls must lie in executable
@@ -1337,6 +1352,7 @@ std::string offer_text_messages(const vise::core::TextMessagesHook& hook,
 // then its type-range table is scanned for the task type hash.
 constexpr uint64_t kPedTaskTypeHash = 0x50C400F33D4A0D55ull;
 constexpr uint64_t kObjectTaskTypeHash = 0x5A67CA801EB43EC7ull;
+constexpr uint64_t kVehicleTaskTypeHash = 0xB160382E3F59FF92ull;
 
 uintptr_t read_tls_block(int32_t slot) noexcept
 {
@@ -1512,6 +1528,12 @@ uint32_t find_object_task_token_impl() noexcept
     return find_script_task_token_impl(kObjectTaskTypeHash, cache);
 }
 
+uint32_t find_vehicle_task_token_impl() noexcept
+{
+    static TaskTokenCache cache{};
+    return find_script_task_token_impl(kVehicleTaskTypeHash, cache);
+}
+
 template <typename T>
 bool read_ped_field(uintptr_t base, uintptr_t offset, T& out) noexcept
 {
@@ -1676,6 +1698,45 @@ std::string offer_object_spawn(const vise::core::LocatorResult& located,
                                  &vise::core::object_spawn_native, &state,
                                  vise::core::object_spawn_native_name) != VISE_OK) {
         state.game = {};
+        return "it could not be registered";
+    }
+    return {};
+}
+
+std::string offer_item_give(const vise::core::LocatorResult& located,
+                            uint64_t image_base,
+                            uint32_t image_size,
+                            vise::core::ItemGiveNative& state,
+                            vise::core::NativeRegistry& registry)
+{
+    // The task holder helpers are verified for 1.0.2.1 only; another build
+    // gets no native rather than a call into whatever now sits at these RVAs.
+    if (!located.ok)
+        return located.error.empty() ? "task holder helpers did not match the verified build" : located.error;
+    if (located.rva("pin_task") != 0x0381A110u ||
+        located.rva("unpin_task") != 0x0205D410u || located.rva("release_handle") != 0x00C18C80u)
+        return "task holder helpers did not match the verified build";
+    const uint64_t pin_task = image_base + *located.rva("pin_task");
+    const uint64_t unpin_task = image_base + *located.rva("unpin_task");
+    if (!is_exec_in_image_bounds(unpin_task, image_base, image_size) ||
+        !is_exec_in_image_bounds(image_base + *located.rva("release_handle"), image_base, image_size))
+        return "task release helper is not executable game code";
+    if (!is_exec_in_image_bounds(pin_task, image_base, image_size))
+        return "the task pin helper is not executable game code";
+
+    state.collector = &ped_collector;
+    state.finished = &ped_task_finished;
+    state.unpin_task = reinterpret_cast<void (*)(void*, void*)>(unpin_task);
+    state.pin_task = reinterpret_cast<void (*)(void*, void*)>(pin_task);
+    state.natives = &registry;
+    state.find_vehicle_task_token = &find_vehicle_task_token_impl;
+    state.thread_ready = &has_valid_title_thread_tls;
+    state.on_fault = &log_item_give_fault;
+    if (registry.contains(vise::core::item_give_native_hash) ||
+        registry.register_native(vise::core::item_give_native_hash,
+                                 &vise::core::item_give_native, &state,
+                                 vise::core::item_give_native_name) != VISE_OK) {
+        state.natives = nullptr;
         return "it could not be registered";
     }
     return {};
@@ -2035,6 +2096,7 @@ void clear_script_bridge() noexcept
     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
     g_script_bridge.ped_spawn = nullptr;
     g_script_bridge.object_spawn = nullptr;
+    g_script_bridge.item_give = nullptr;
     g_script_bridge.core = nullptr;
     g_script_bridge.story = nullptr;
     g_script_bridge.text_labels = nullptr;
@@ -2285,6 +2347,8 @@ void script_tick_detour(void* script_thread)
                                         vise::core::collect_ped_tasks(*g_script_bridge.ped_spawn);
                                     if (g_script_bridge.object_spawn)
                                         vise::core::collect_object_tasks(*g_script_bridge.object_spawn);
+                                    if (g_script_bridge.item_give)
+                                        vise::core::collect_item_tasks(*g_script_bridge.item_give);
                                     if (g_script_bridge.story)
                                         g_script_bridge.story->sample_mission_flag();
                                     (void)g_script_bridge.core->dispatch(dt_seconds);
@@ -3835,6 +3899,7 @@ private:
                 vehicle_submit_intercept_hook};
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectSpawnNative object_spawn_state{};
+            vise::core::ItemGiveNative item_give_state{};
             vise::core::ObjectiveTextNative objective_text_state{};
             vise::core::GpsRouteNative gps_route_state{};
             vise::core::CashNative cash_state{};
@@ -4560,6 +4625,25 @@ private:
                 }
             } else {
                 log(VISE_LOG_INFO, std::string(vise::core::object_spawn_native_name) +
+                                       " not offered: only verified for build 1.0.2.1");
+            }
+
+            // VISE::_GIVE_ITEM_TO_PED, one inventory item for a ped, through
+            // WEAPON::_GIVE_WEAPON_TO_PED_WITH_OPTIONS with the active script's
+            // vehicle task token and pinned async task holder.
+            if (matched_profile->build == "1.0.2.1") {
+                const std::string refused =
+                    offer_item_give(ped_located, matched_base, match->identity.image_size,
+                                    item_give_state, native_registry);
+                if (refused.empty()) {
+                    log(VISE_LOG_INFO, std::string(vise::core::item_give_native_name) +
+                                           " ready (WEAPON::_GIVE_WEAPON_TO_PED_WITH_OPTIONS)");
+                } else {
+                    log(VISE_LOG_WARN, std::string(vise::core::item_give_native_name) +
+                                           " not offered: " + refused);
+                }
+            } else {
+                log(VISE_LOG_INFO, std::string(vise::core::item_give_native_name) +
                                        " not offered: only verified for build 1.0.2.1");
             }
 
@@ -5472,6 +5556,7 @@ private:
                 g_script_bridge.active.store(false, std::memory_order_relaxed);
                 g_script_bridge.ped_spawn = &ped_spawn_state;
                 g_script_bridge.object_spawn = &object_spawn_state;
+                g_script_bridge.item_give = &item_give_state;
                 g_script_bridge.core = &core;
                 g_script_bridge.story = story_build ? &story_state : nullptr;
                 g_script_bridge.text_labels = text_labels_offered ? &text_labels_state : nullptr;
@@ -5542,6 +5627,7 @@ private:
                 } else {
                     g_script_bridge.ped_spawn = nullptr;
                     g_script_bridge.object_spawn = nullptr;
+                    g_script_bridge.item_give = nullptr;
                     g_script_bridge.core = nullptr;
                     g_script_bridge.story = nullptr;
                     g_script_bridge.text_labels = nullptr;
@@ -6007,6 +6093,7 @@ private:
             if (using_script_thread_hook) {
                 ped_spawn_state.stopping.store(true, std::memory_order_release);
                 object_spawn_state.stopping.store(true, std::memory_order_release);
+                item_give_state.stopping.store(true, std::memory_order_release);
             }
             if ((using_script_thread_hook || g_game_ui.map_rows_peek_only) &&
                 !vise::core::game_ui_release_on_game_thread(g_game_ui, std::chrono::milliseconds(500)))
@@ -6015,13 +6102,16 @@ private:
                 // Only a live script thread may drop completed task handles.
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
                 while ((ped_spawn_state.pending.load(std::memory_order_acquire) ||
-                        object_spawn_state.pending.load(std::memory_order_acquire)) &&
+                        object_spawn_state.pending.load(std::memory_order_acquire) ||
+                        item_give_state.pending.load(std::memory_order_acquire)) &&
                        std::chrono::steady_clock::now() < deadline)
                     Sleep(5);
                 if (ped_spawn_state.pending.load(std::memory_order_acquire))
                     log(VISE_LOG_WARN, "ped spawn: still waiting for task completion at shutdown");
                 if (object_spawn_state.pending.load(std::memory_order_acquire))
                     log(VISE_LOG_WARN, "object spawn: still waiting for task completion at shutdown");
+                if (item_give_state.pending.load(std::memory_order_acquire))
+                    log(VISE_LOG_WARN, "item give: still waiting for task completion at shutdown");
                 g_script_bridge.active.store(false, std::memory_order_release);
                 drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
                 (void)script_hook.uninstall();
@@ -6029,6 +6119,7 @@ private:
                     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                     g_script_bridge.ped_spawn = nullptr;
                     g_script_bridge.object_spawn = nullptr;
+                    g_script_bridge.item_give = nullptr;
                     g_script_bridge.core = nullptr;
                     g_script_bridge.text_labels = nullptr;
                 }

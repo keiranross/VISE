@@ -63,3 +63,18 @@ endif()
 
 add_test(NAME vise.core.object_spawn COMMAND vise_object_spawn_tests)
 set_tests_properties(vise.core.object_spawn PROPERTIES TIMEOUT 15)
+
+add_executable(vise_item_give_tests
+    item_give_tests.cpp
+)
+target_link_libraries(vise_item_give_tests PRIVATE vise::offline_core)
+target_compile_features(vise_item_give_tests PRIVATE cxx_std_20)
+
+if(MSVC)
+    target_compile_options(vise_item_give_tests PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(vise_item_give_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_test(NAME vise.core.item_give COMMAND vise_item_give_tests)
+set_tests_properties(vise.core.item_give PROPERTIES TIMEOUT 15)

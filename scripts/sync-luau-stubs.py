@@ -74,6 +74,7 @@ VISE_BUILTIN_NATIVE_NAMES: frozenset[str] = frozenset(
         "VISE::_CREATE_VEHICLE",
         "VISE::_CREATE_PED",
         "VISE::_CREATE_OBJECT",
+        "VISE::_GIVE_ITEM_TO_PED",
         "VISE::_SHOW_OBJECTIVE",
         "VISE::_CLEAR_OBJECTIVE",
         "VISE::_START_GPS_ROUTE",

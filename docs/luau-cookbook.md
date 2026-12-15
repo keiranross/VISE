@@ -1525,6 +1525,24 @@ local ok = vise.native.call("VISE::_CREATE_OBJECT", "u64,v3,b->i32",
 - Coordinates must satisfy `|x| < 32768`, `|y| < 32768`, and `|z| < 2700`; out-of-range coordinates return `0`.
 - Offered only on build `1.0.2.1`, where `OBJECT::CREATE_OBJECT_NO_OFFSET` (`0x04C129C0`), `STREAMING::REQUEST_MODEL` (`0x04461060`), and the task pin helpers are verified. On another build it is absent; check `vise.native.resolve("VISE::_CREATE_OBJECT")`.
 
+### Giving a Ped an Item
+
+`VISE::_GIVE_ITEM_TO_PED` gives one inventory item, such as a weapon, to any ped: the player or one a script created. It goes through `WEAPON::_GIVE_WEAPON_TO_PED_WITH_OPTIONS` (the title's own give-item task) with the active script's vehicle task token and a pinned async task holder, which a script cannot supply itself:
+
+```luau
+local PISTOL = 0x7F0243FE
+local ok = vise.native.call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", ped, PISTOL, 1)
+-- 1 = the game took the request; 0 / an error = it did not
+
+-- Optional fit (cell 4): 0 equip only if that carry slot has room, 1 swap and drop
+-- the replaced item, 2 swap and remove it (the default), 3 store without equipping.
+-- vise.native.call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32,i32->i32", ped, PISTOL, 1, 3)
+```
+
+- The call does not block. The game gives the item a few frames later: read it back on a later tick (`WEAPON::GET_BEST_PED_WEAPON`, for example), not in the tick of the call.
+- `count` is 1 to 65535; an item hash of 0, a count out of range or a fit above 3 is an invalid argument.
+- Offered only on build `1.0.2.1`, where the task pin helpers are verified. On another build it is absent; check `vise.native.resolve("VISE::_GIVE_ITEM_TO_PED")`.
+
 ---
 
 ## Money
