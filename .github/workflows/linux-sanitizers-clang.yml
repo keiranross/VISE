@@ -54,10 +54,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$PWD/build-asan/tmp"
-          # Suppress only intentional hardware-fault test triggers in fault_guard_tests
-          # and runtime_stress_tests so UBSan still halts on every real UB error.
+          # Suppress only intentional hardware-fault test triggers in fault_guard_tests,
+          # runtime_stress_tests and subtitle_tests so UBSan still halts on every real UB error.
           cat << 'EOF' > "$PWD/build-asan/ubsan.supp"
           null:trigger_bad_pointer_read
+          null:faulting_get_data
+          null:faulting_add
+          null:faulting_remove
           integer-divide-by-zero:trigger_int_divide_by_zero
           integer-divide-by-zero:trigger_fault_mode
           EOF
