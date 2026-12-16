@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- **vise.log written off the game thread (`core/`):** each log line was written and flushed to `vise.log` on the thread that logged it, usually a game script thread, so a busy mod or a slow disk could stall the frame. Lines now go to a buffer that a writer thread of its own moves to the file and flushes per batch. Errors still wait until they are on the file (at most 250 ms), so they survive a crash straight after them, and a log storm past 1 MiB waits for the writer instead of growing without end.
+- **Script-thread hook fast path (`core/`):** while the rich gameplay script is pinned, every other game script the title runs each frame was still taking the dispatch lock, the in-flight counter and the scheduler checks only to be turned away. They now read a lock-free copy of the pin (`RichThreadPin::hold_deadline`) and skip the dispatch block outright; the pinned script, the story-flow hook and map rows are unchanged.
+- **VISE Menu idle frame (`plugins/vise-menu/`):** with nothing switched on, a tick asked the game about 24 times a frame in a car (16 on foot), mostly the same player, vehicle and existence questions over and over. The invoker now answers `GET_PLAYER_PED`, `PLAYER_PED_ID`, `DOES_ENTITY_EXIST` and `GET_VEHICLE_PED_IS_USING` once per tick, forgetting them at any call that may change the world; Super Punch only watches for gunshots while it is on. An idle tick is now about 11 calls in a car and 8 on foot.
+
 ## [0.7.0] - 2026-12-17
 
 Full release notes: [`docs/releases/v0.7.0.md`](docs/releases/v0.7.0.md).
