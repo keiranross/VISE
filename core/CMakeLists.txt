@@ -8,6 +8,7 @@ add_library(vise_offline_core STATIC
     src/game_files.cpp
     src/kit_atlas.cpp
     src/log_history.cpp
+    src/log_writer.cpp
     src/map_shapes.cpp
     src/swf_raster.cpp
     src/game_ui.cpp

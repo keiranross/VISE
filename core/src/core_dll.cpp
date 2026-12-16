@@ -18,6 +18,7 @@
 #include <vise/inline_hook.hpp>
 #include <vise/jump_hook.hpp>
 #include <vise/log_history.hpp>
+#include <vise/log_writer.hpp>
 #include <vise/native_registry.hpp>
 #include <vise/native_stub.hpp>
 #include <vise/native_tracer.hpp>
@@ -3974,38 +3975,21 @@ public:
 private:
     bool open_log(const std::filesystem::path& path)
     {
-        std::lock_guard<std::mutex> lock(log_mutex_);
-        if (log_stream_.is_open())
-            log_stream_.close();
-        log_stream_.open(path, std::ios::out | std::ios::trunc | std::ios::binary);
-        return log_stream_.is_open();
+        return log_writer_.open(path);
     }
 
     void close_log()
     {
-        std::lock_guard<std::mutex> lock(log_mutex_);
-        if (log_stream_.is_open()) {
-            log_stream_.flush();
-            log_stream_.close();
-        }
+        log_writer_.close();
     }
 
     void log(vise_log_level_t level, std::string_view message)
     {
         // Keep the history even when vise.log cannot be opened (ABI 1.7 read_log).
         (void)log_history_.append(level, message);
-        std::lock_guard<std::mutex> lock(log_mutex_);
-        if (!log_stream_.is_open())
-            return;
-
-        const std::string_view label = log_level_label(level);
-        log_stream_.write("[", 1);
-        log_stream_.write(label.data(), static_cast<std::streamsize>(label.size()));
-        log_stream_.write("] ", 2);
-        if (!message.empty())
-            log_stream_.write(message.data(), static_cast<std::streamsize>(message.size()));
-        log_stream_.write("\n", 1);
-        log_stream_.flush();
+        // vise.log is written on the log writer's own thread. An error waits
+        // until it is on the file, in case the game dies right after it.
+        log_writer_.write_line(log_level_label(level), message, level >= VISE_LOG_ERROR);
     }
 
     static void plugin_log_sink(void* context,
@@ -6624,8 +6608,7 @@ private:
 
     std::mutex lifecycle_mutex_;
     vise::core::LogHistory log_history_;
-    std::mutex log_mutex_;
-    std::ofstream log_stream_;
+    vise::core::LogWriter log_writer_;
     std::atomic<int32_t> min_log_level_{static_cast<int32_t>(VISE_LOG_INFO)};
     std::mutex wait_mutex_;
     std::condition_variable wait_cv_;
