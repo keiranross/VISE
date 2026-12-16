@@ -1218,6 +1218,12 @@ void Trainer::on_script_tick(double dt_seconds) {
     if (shutting_down_.load(std::memory_order_acquire)) {
         return;
     }
+    // Repeated pure reads (player ped, its vehicle, existence) are asked once a tick.
+    struct FrameMemo {
+        natives::Invoker& inv;
+        explicit FrameMemo(natives::Invoker& i) noexcept : inv(i) { inv.begin_frame(); }
+        ~FrameMemo() { inv.end_frame(); }
+    } frame_memo{inv_};
     const auto tick_start = std::chrono::steady_clock::now();
     last_script_tick_.store(tick_start, std::memory_order_relaxed);
     script_tick_count_.fetch_add(1, std::memory_order_release);

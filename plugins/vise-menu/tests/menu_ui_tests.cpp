@@ -1766,6 +1766,72 @@ void test_wave2_trainer_submenu_builders() {
     CHECK(find_row(fx_page, "Clear Timecycle Modifier") != nullptr);
 }
 
+void test_invoker_frame_memo() {
+    using namespace vise_menu;
+    struct Host {
+        int calls = 0;
+        bool exists = true;
+        static vise_status_t VISE_CALL invoke(void* ctx, uint64_t h, vise_native_ctx_v1* nc) {
+            auto* st = static_cast<Host*>(ctx);
+            ++st->calls;
+            nc->return_count = 0u;
+            if (h == natives::hash::DOES_ENTITY_EXIST) {
+                nc->returns[0] = st->exists ? 1u : 0u;
+                nc->return_count = 1u;
+            } else if (h == natives::hash::DELETE_ENTITY) {
+                st->exists = false;
+            }
+            return VISE_OK;
+        }
+        static vise_status_t VISE_CALL caps(void*, vise_str_view_t name, int32_t* out) {
+            *out = (std::string_view(name.data, name.len) == "natives") ? 1 : 0;
+            return VISE_OK;
+        }
+    } st{};
+    vise_host_api_v1 host{};
+    host.size = sizeof(host);
+    host.abi_major = VISE_ABI_MAJOR;
+    host.abi_minor = VISE_ABI_MINOR;
+    host.ctx = &st;
+    host.query_capability = &Host::caps;
+    host.invoke_native = &Host::invoke;
+    natives::Invoker inv{};
+    inv.bind(&host);
+    const vise::NativeHandle a{0x11u, 0x22u};
+    const vise::NativeHandle b{0x33u, 0x44u};
+
+    // No frame: every call reaches the game.
+    CHECK(inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, a));
+    CHECK(inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, a));
+    CHECK(st.calls == 2);
+
+    inv.begin_frame();
+    st.calls = 0;
+    CHECK(inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, a));
+    CHECK(inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, a));
+    CHECK(st.calls == 1); // the second read was answered from the memo
+    CHECK(inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, b));
+    CHECK(st.calls == 2); // other arguments are their own entry
+    (void)inv.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, a, true);
+    CHECK(inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, a));
+    CHECK(st.calls == 3); // a plain read keeps the memo
+    inv.call<void>(natives::hash::DELETE_ENTITY, a);
+    CHECK(!inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, a));
+    CHECK(st.calls == 5); // a write empties it: the deletion is seen
+    bool other_thread_reached_game = false;
+    std::thread([&] {
+        const int before = st.calls;
+        (void)inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, a);
+        other_thread_reached_game = (st.calls == before + 1);
+    }).join();
+    CHECK(other_thread_reached_game); // only the frame's own thread uses the memo
+    inv.end_frame();
+    st.calls = 0;
+    (void)inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, a);
+    (void)inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, a);
+    CHECK(st.calls == 2); // nothing is kept after the frame
+}
+
 void test_1021_native_abi_fixes() {
     using namespace vise_menu;
 
@@ -2101,6 +2167,23 @@ void test_1021_native_abi_fixes() {
 
     Trainer trainer{};
     trainer.attach_host(&host);
+
+    // An idle tick (nothing switched on) asks the game only what it needs:
+    // the per-tick memo answers the repeated player/vehicle/existence reads.
+    for (const bool in_car : {true, false}) {
+        mock.in_vehicle = in_car;
+        for (int i = 0; i < 120; ++i) trainer.on_script_tick(0.016);
+        mock.calls.clear();
+        constexpr int ticks = 600;
+        for (int i = 0; i < ticks; ++i) trainer.on_script_tick(0.016);
+        int vehicle_reads = 0;
+        for (const auto& c : mock.calls)
+            vehicle_reads += (c.hash == natives::hash::GET_VEHICLE_PED_IS_USING) ? 1 : 0;
+        CHECK(mock.calls.size() <= static_cast<std::size_t>(ticks) * (in_car ? 12u : 9u));
+        CHECK(vehicle_reads <= ticks + ticks / 10);
+    }
+    mock.in_vehicle = true;
+    mock.calls.clear();
 
     auto find_row = [](const MenuPage& page, std::string_view label) -> const MenuRow* {
         for (const auto& r : page.rows) {
@@ -13898,6 +13981,7 @@ int main() {
     test_verified_explosion_catalog_59();
     test_protagonist_hashes_and_wave2_constants();
     test_wave2_trainer_submenu_builders();
+    test_invoker_frame_memo();
     test_1021_native_abi_fixes();
     test_menu_settings_and_bookmarks();
     test_paints_rpm_hazards_light_groups_and_plates();
