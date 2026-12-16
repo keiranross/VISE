@@ -200,7 +200,7 @@ The Luau interpreter starts with **no OS/IO libraries** (`os`, `io`, `debug`, `c
 | Script source size (`VISE_LUAU_MAX_SOURCE_BYTES`) | `256 KiB` (`262,144` bytes) |
 | Tick handlers per script | `8` (`vise.on_tick` allowed during init only) |
 | Unload handlers per script | `8` (`vise.on_unload` allowed at any time) |
-| Interpreter memory quota | `8 MiB` per script VM (counts Luau's object pages, not only live data) |
+| Interpreter memory budget | `16 MiB` per script VM (counts Luau's object pages, not only live data); `max_memory_bytes` in `vise.ini`, clamped to `8 MiB .. 32 MiB` |
 | Execution budget | `120,000` VM safepoints per tick handler resume, timer, or event callback. A callback that runs out is stopped and the log says so, then names where it was, one frame per line (`  at mymod.luau:42 function rebuild_list`), so long loops can be split with `vise.wait(0)` or `vise.timer.after`. |
 | `WAIT(ms)` / `vise.wait(ms)` range | `0` to `60,000` ms (finite number) |
 | Log budget | `16` buffered messages during init, `16` per tick, `256` bytes max per line. Lines past the budget are dropped, and the next tick logs a warning saying how many. |

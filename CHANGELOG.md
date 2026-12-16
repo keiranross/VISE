@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Configurable Luau Memory Budget (`plugins/luau/`, `core/`, `scripts/vise-manage.py`):** a script's VM memory budget was a fixed 8 MiB; it is now `max_memory_bytes` in `vise.ini` (`[vise]` or `[luau]`), **16 MiB** by default and clamped to **8 MiB .. 32 MiB**. The heap collection points (lower GC goal past half the budget, full collection at 7/8) follow the budget, and the "Luau VM memory budget exceeded" error now names the budget and the key.
+
 ---
 
 ## [0.6.2] - 2026-12-16

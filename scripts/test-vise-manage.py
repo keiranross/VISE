@@ -1725,7 +1725,7 @@ class ViseManageTests(unittest.TestCase):
 
             schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
             vise_props = schema_doc["properties"]["vise"]["properties"]
-            for key in ("tick_hz", "max_scripts", "max_source_bytes", "max_storage_bytes"):
+            for key in ("tick_hz", "max_scripts", "max_source_bytes", "max_storage_bytes", "max_memory_bytes"):
                 self.assertIn(key, vise_props)
 
             luau_snips = json.loads(luau_snip.read_text(encoding="utf-8"))
@@ -1870,7 +1870,8 @@ class ViseManageTests(unittest.TestCase):
                 "[vise]\n"
                 "max_scripts = 128\n"
                 "max_source_bytes = 1024\n"
-                "max_storage_bytes = 2097152\n",
+                "max_storage_bytes = 2097152\n"
+                "max_memory_bytes = 1073741824\n",
                 encoding="utf-8",
             )
             res = run_cli("doctor", "--target", str(target), "--json")
@@ -1888,6 +1889,8 @@ class ViseManageTests(unittest.TestCase):
             self.assertEqual(clamped["max_scripts"]["clamped"], 64)
             self.assertEqual(clamped["max_source_bytes"]["clamped"], 4096)
             self.assertEqual(clamped["max_storage_bytes"]["clamped"], 1048576)
+            self.assertEqual(checks["config.luau_limit_clamped.max_memory_bytes"]["status"], "warn")
+            self.assertEqual(clamped["max_memory_bytes"]["clamped"], 33554432)
 
     def test_doctor_checks_scripts_lib_modules_sizes_syntax_and_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

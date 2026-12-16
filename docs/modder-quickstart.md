@@ -78,6 +78,7 @@ enable_luau_watch = true
 max_scripts = 32
 max_source_bytes = 524288
 max_storage_bytes = 131072
+max_memory_bytes = 16777216
 ```
 
 | Key | Default | Allowed Range (Clamped) | Purpose |
@@ -85,6 +86,7 @@ max_storage_bytes = 131072
 | `max_scripts` | `32` | `1 .. 64` | Maximum watched `.luau` scripts loaded concurrently |
 | `max_source_bytes` | `262144` (256 KiB) | `4096 .. 1048576` (4 KiB .. 1 MiB) | Max UTF-8 source size per `.luau` script or `require()` module |
 | `max_storage_bytes` | `65536` (64 KiB) | `4096 .. 1048576` (4 KiB .. 1 MiB) | Max JSON size per script's `vise.storage` KV store |
+| `max_memory_bytes` | `16777216` (16 MiB) | `8388608 .. 33554432` (8 MiB .. 32 MiB) | Max memory one script's Luau VM may use (Luau's object pages, not only live data) |
 
 Out-of-range values are automatically clamped into their safe bounds, and `vise-manage.py doctor --target <dir>` validates your `vise.ini` against the same rules.
 

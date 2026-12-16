@@ -170,7 +170,7 @@ end
 > - `buf` / `buffer` returns are rejected at signature parse (`"buf is only allowed as a native argument"`). `"->buf"` and `"buf->buffer"` never reach the native. The static checker reports `unsupported-signature-token`.
 > - The pointer is live only for that call. Read results with `buffer.read*` after it returns. Do not store the address.
 > - The address is always 16-byte aligned. Game code reads and writes vector arguments with aligned 16-byte moves, which fault on anything less, and a Luau buffer's bytes are only 8-byte aligned. So a buffer whose bytes are not 16-byte aligned reaches the native as an aligned copy, and whatever the native wrote is copied back into your buffer before `vise.native.call` returns. The same buffer passed twice in one call is one copy, so both arguments still point at the same bytes. You don't have to do anything: a `buffer.create(16)` works as a vector out-pointer.
-> - Buffer storage counts toward the **8 MiB** per-script VM allocator quota (`buffer.create` fails when the quota is exhausted).
+> - Buffer storage counts toward the per-script VM memory budget (**16 MiB** unless `vise.ini` sets `max_memory_bytes`, 8..32 MiB; `buffer.create` fails when the budget is exhausted).
 > - `buf` counts as one Lua argument in arity checks. `u64` is still valid when you already have a pointer; `buf` is how you own the bytes in Luau.
 
 ### Script Structs (`sbuf`)
@@ -258,7 +258,7 @@ local name = vise.memory.read_string(at_of_the_text)
 | Extra trailing `BOOL` cell on `1.0.2.1` setters | `CLOCK::SET_CLOCK_TIME` -> `"i32,i32,i32,b->"`; `CAMERA::SET_CAM_COORD` -> `"i32,v3,b->"`; `CAMERA::SET_CAM_ROT` -> `"i32,v3,i32,b->"`; `VEHICLE::SET_VEHICLE_FORWARD_SPEED` -> `"h,f32,b->"` |
 | Wanted natives take a **16-byte Ped handle**, not player index `0` | `PLAYER::SET_PLAYER_WANTED_LEVEL` -> `"h,i32->"` with `PLAYER::PLAYER_PED_ID()` |
 | Vehicle health & dirt are normalized **`[0.0, 1.0]`** | Pass `1.0` for full engine health, `0.0` for clean body (never `1000.0` or `15.0`) |
-| `8 MiB` per-script VM memory quota (counts Luau's object pages, not only live data) | Keep each script focused; avoid `require()`-ing multiple large libraries in one VM |
+| `16 MiB` per-script VM memory budget (counts Luau's object pages, not only live data; `max_memory_bytes` in `vise.ini`, 8..32 MiB) | Keep each script focused; avoid `require()`-ing multiple large libraries in one VM; pack large data tables into strings or buffers |
 
 ---
 
@@ -1422,7 +1422,7 @@ Before shipping your mod ZIP:
    python scripts/validate-luau-scripts.py scripts/photo_mode_director.luau --strict --check
    ```
 2. **Watcher size cap:** Confirm every `.luau` file is strictly `<= 262,144` bytes (`256 KiB`, default `VISE_LUAU_MAX_SOURCE_BYTES`).
-3. **Offline runtime & 8 MiB VM quota smoke test:** Load your script (plus any `scripts/lib/` dependencies) in `vise-offline-demo.exe --watch ./scripts` and step a few ticks to confirm zero load errors and zero `Luau VM memory budget exceeded` rejections.
+3. **Offline runtime & VM memory budget smoke test:** Load your script (plus any `scripts/lib/` dependencies) in `vise-offline-demo.exe --watch ./scripts` and step a few ticks to confirm zero load errors and zero `Luau VM memory budget exceeded` rejections.
 4. **Never bundle VISE binaries or user configs:** Do not ship `xinput1_4.dll`, `vise_core.dll`, `vise.ini`, or `plugins/vise-menu-settings.json` inside a mod ZIP.
 
 ---

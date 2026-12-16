@@ -62,13 +62,12 @@
 
 namespace {
 
-// Caps the bytes a script's VM gets from Script::allocate. Luau serves objects
-// up to 1 KiB from its own pages (16 KiB, 32 KiB above 512 bytes), one page per
-// size class for GC objects and another for plain blocks, so this counts pages,
-// not live data: one page in every class is ~1.4 MiB by itself. 8 MiB leaves
-// room for that plus live data and still stops a runaway script quickly. A
-// live-byte cap would need Luau's internal count and a page cap besides.
-constexpr std::size_t vm_quota = 8 * 1024 * 1024;
+// A script's VM gets at most its budget (vise.ini max_memory_bytes, 16 MiB unless
+// set, 8..32 MiB) from Script::allocate. Luau serves objects up to 1 KiB from its
+// own pages (16 KiB, 32 KiB above 512 bytes), one page per size class for GC
+// objects and another for plain blocks, so this counts pages, not live data: one
+// page in every class is ~1.4 MiB by itself. A live-byte cap would need Luau's
+// internal count and a page cap besides.
 // Luau starts a collection when its heap reaches gcgoal % (LUAI_GCGOAL, 200) of
 // what the last one left alive, and nothing collects to make room for an
 // allocation: a script with a little over a third of its budget alive is refused
@@ -78,10 +77,6 @@ constexpr std::size_t vm_quota = 8 * 1024 * 1024;
 // collection, at most once for each further 1/32 of the budget it grows.
 constexpr int gc_goal_default = 200;
 constexpr int gc_goal_tight = 140;
-constexpr std::size_t gc_tight_at = vm_quota / 2;
-constexpr std::size_t gc_loose_at = vm_quota * 3 / 8;
-constexpr std::size_t gc_full_at = vm_quota * 7 / 8;
-constexpr std::size_t gc_full_step = vm_quota / 32;
 constexpr unsigned gc_full_logged = 3;
 constexpr unsigned interrupt_limit = 120000;
 constexpr const char* budget_exceeded_message = "Luau execution budget exceeded";
@@ -1231,10 +1226,11 @@ public:
            std::optional<std::filesystem::path> owned_storage_path,
            bool storage_path_rejected = false,
            std::size_t max_storage_bytes = vise::luau::default_max_storage_bytes,
-           bool enable_require = false)
+           bool enable_require = false,
+           std::size_t max_memory_bytes = vise::luau::default_max_memory_bytes)
         : host_(host), runtime_(runtime_owner), menus_(menus), ui_bridge_slot_(ui_bridge_slot),
           event_bus_(event_bus), storage_path_rejected_(storage_path_rejected),
-          enable_require_(enable_require),
+          enable_require_(enable_require), memory_budget_(max_memory_bytes),
           vm_(lua_newstate(allocate, this))
     {
         menu_handlers_.fill(LUA_NOREF);
@@ -1273,6 +1269,13 @@ public:
     enum class UnloadReason { reload, removed, shutdown };
 
     bool load(const std::string& source, const char* chunk = "=offline Luau");
+
+    // What a refused allocation is reported as: the budget, and where it is set.
+    std::string memory_budget_message() const
+    {
+        return "Luau VM memory budget exceeded (" + std::to_string(memory_budget_ / 1024u) +
+               " KiB; vise.ini max_memory_bytes sets it, 8..32 MiB)";
+    }
     void activate();
     void tick(double dt);
     void report_dropped_logs() noexcept;
@@ -1642,6 +1645,7 @@ private:
     vise::luau::ScriptStorage* storage_ = nullptr;
     bool storage_path_rejected_ = false;
     bool enable_require_ = false;
+    std::size_t memory_budget_ = vise::luau::default_max_memory_bytes; // set before vm_ allocates
     std::size_t used_ = 0;
     bool allocation_denied_ = false;
     int gc_goal_ = gc_goal_default;      // the goal keep_heap_room last gave Luau
@@ -1817,7 +1821,7 @@ void* Script::allocate(void* userdata, void* block, std::size_t old_size,
         self.used_ = retained;
         return nullptr;
     }
-    if (new_size > vm_quota - retained) {
+    if (retained > self.memory_budget_ || new_size > self.memory_budget_ - retained) {
         self.allocation_denied_ = true;
         return nullptr;
     }
@@ -1852,18 +1856,19 @@ void Script::keep_heap_room() noexcept
     auto* vm = vm_.get();
     if (!vm)
         return;
-    const int goal = used_ >= gc_tight_at ? gc_goal_tight
-                     : used_ < gc_loose_at ? gc_goal_default
-                                           : gc_goal_;
+    const std::size_t budget = memory_budget_;
+    const int goal = used_ >= budget / 2 ? gc_goal_tight
+                     : used_ < budget * 3 / 8 ? gc_goal_default
+                                              : gc_goal_;
     if (goal != gc_goal_) {
         lua_gc(vm, LUA_GCSETGOAL, goal);
         gc_goal_ = goal;
     }
-    if (used_ < gc_full_at) {
+    if (used_ < budget * 7 / 8) {
         gc_full_floor_ = 0;
         return;
     }
-    if (gc_full_floor_ != 0 && used_ < gc_full_floor_ + gc_full_step)
+    if (gc_full_floor_ != 0 && used_ < gc_full_floor_ + budget / 32)
         return;
     const std::size_t before = used_;
     lua_gc(vm, LUA_GCCOLLECT, 0);
@@ -1872,7 +1877,7 @@ void Script::keep_heap_room() noexcept
         std::array<char, 160> text{};
         const int length = std::snprintf(text.data(), text.size(),
                                          "Luau heap near its %zu KiB budget: a full collection took it from %zu to %zu KiB",
-                                         vm_quota / 1024, before / 1024, used_ / 1024);
+                                         budget / 1024, before / 1024, used_ / 1024);
         if (length > 0)
             host_.log(VISE_LOG_INFO,
                       std::string_view(text.data(), std::min<std::size_t>(static_cast<std::size_t>(length),
@@ -3513,7 +3518,7 @@ bool Script::invoke_export(int fn_ref, const std::vector<vise::luau::DataValue>&
     in_tick_event_ = prev_in_tick_event;
     if (status != LUA_OK) {
         if (allocation_denied_) {
-            error = "Luau VM memory budget exceeded";
+            error = memory_budget_message();
         } else if (lua_type(vm, -1) == LUA_TSTRING) {
             std::size_t length = 0;
             const char* text = lua_tolstring(vm, -1, &length);
@@ -4237,7 +4242,7 @@ bool Script::report(lua_State* vm, std::string_view phase)
     host_.log(VISE_LOG_ERROR, phase);
     bool traced = false;
     if (allocation_denied_) {
-        host_.log(VISE_LOG_ERROR, "Luau VM memory budget exceeded");
+        host_.log(VISE_LOG_ERROR, memory_budget_message());
     } else if (lua_type(vm, -1) == LUA_TSTRING) {
         std::size_t length = 0;
         const char* text = lua_tolstring(vm, -1, &length);
@@ -4968,7 +4973,8 @@ struct Runtime {
     {
         auto candidate = std::make_unique<Script>(
             host, this, menus, &ui_bridge, &event_bus, shared_storage, std::move(owned_storage_path),
-            storage_path_rejected, limits.max_storage_bytes, directory.has_value());
+            storage_path_rejected, limits.max_storage_bytes, directory.has_value(),
+            limits.max_memory_bytes);
         // Ask the running version for its state first: the candidate's top level may take it.
         if (script)
             candidate->set_hot_state(script->capture_hot_state());

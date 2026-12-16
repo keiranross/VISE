@@ -70,6 +70,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "max_scripts": 32,
     "max_source_bytes": 256 * 1024,
     "max_storage_bytes": 64 * 1024,
+    "max_memory_bytes": 16 * 1024 * 1024,
 }
 
 VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error"})
@@ -82,6 +83,8 @@ LUAU_MIN_SOURCE_BYTES = 4 * 1024
 LUAU_MAX_SOURCE_BYTES_UPPER = 1024 * 1024
 LUAU_MIN_STORAGE_BYTES = 4 * 1024
 LUAU_MAX_STORAGE_BYTES_UPPER = 1024 * 1024
+LUAU_MIN_MEMORY_BYTES = 8 * 1024 * 1024
+LUAU_MAX_MEMORY_BYTES_UPPER = 32 * 1024 * 1024
 LUAU_MAX_MODULE_NAME_BYTES = 128
 LUAU_MAX_MODULE_SEGMENT_BYTES = 64
 LUAU_MAX_MODULE_DEPTH = 4
@@ -90,6 +93,7 @@ LUAU_LIMIT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "max_scripts": (LUAU_MIN_SCRIPTS, LUAU_MAX_SCRIPTS_UPPER),
     "max_source_bytes": (LUAU_MIN_SOURCE_BYTES, LUAU_MAX_SOURCE_BYTES_UPPER),
     "max_storage_bytes": (LUAU_MIN_STORAGE_BYTES, LUAU_MAX_STORAGE_BYTES_UPPER),
+    "max_memory_bytes": (LUAU_MIN_MEMORY_BYTES, LUAU_MAX_MEMORY_BYTES_UPPER),
 }
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_BUNDLE_FILES = 512
@@ -122,6 +126,7 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "max_scripts",
     "max_source_bytes",
     "max_storage_bytes",
+    "max_memory_bytes",
 )
 INI_KEY_ALIAS_HINTS: Dict[str, str] = {
     "tick_rate": "tick_hz",
@@ -136,6 +141,9 @@ INI_KEY_ALIAS_HINTS: Dict[str, str] = {
     "script_max_bytes": "max_source_bytes",
     "max_scripts_count": "max_scripts",
     "storage_max_bytes": "max_storage_bytes",
+    "max_memory": "max_memory_bytes",
+    "memory_max_bytes": "max_memory_bytes",
+    "max_memory_mib": "max_memory_bytes",
     "overlay": "enable_overlay",
     "luau_watch": "enable_luau_watch",
     "loglevel": "log_level",
@@ -4403,7 +4411,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 (
                     f"Luau limits valid (max_scripts={cfg_result.config['max_scripts']}, "
                     f"max_source_bytes={cfg_result.config['max_source_bytes']}, "
-                    f"max_storage_bytes={cfg_result.config['max_storage_bytes']})"
+                    f"max_storage_bytes={cfg_result.config['max_storage_bytes']}, "
+                    f"max_memory_bytes={cfg_result.config['max_memory_bytes']})"
                 ),
                 path=str(ini_path),
             )

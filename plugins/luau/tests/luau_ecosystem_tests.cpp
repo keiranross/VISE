@@ -4935,22 +4935,70 @@ bool module_reload()
     return true;
 }
 
+// A script that keeps `mib` MiB in one buffer runs only when its memory budget
+// (vise.ini max_memory_bytes: 16 MiB unless set, clamped to 8..32 MiB) has room.
+bool memory_budget_case(const char* ini, unsigned mib, bool fits)
+{
+    TempDir root("memory-budget");
+    CHECK(!root.path.empty());
+    std::error_code ec;
+    const auto scripts = root.path / "scripts";
+    CHECK(std::filesystem::create_directories(scripts, ec) && !ec);
+    if (ini != nullptr)
+        CHECK(root.write("vise.ini", ini));
+    {
+        std::ofstream out(scripts / "big.luau", std::ios::binary | std::ios::trunc);
+        out << "local keep = buffer.create(" << mib << " * 1024 * 1024)\n"
+            << "vise.on_tick(function() vise.log('kept ' .. buffer.len(keep)) end)\n";
+        out.close();
+        CHECK(!!out);
+    }
+
+    Host host;
+    CHECK(host.start());
+    CHECK(host.watch(scripts) == VISE_OK);
+    CHECK(host.core.dispatch(0.0) == VISE_OK);
+    CHECK(host.core.dispatch(0.25) == VISE_OK);
+    bool refused = false;
+    for (const auto& line : host.logs.errors)
+        refused = refused || line.find("Luau VM memory budget exceeded") != std::string::npos;
+    if (fits) {
+        CHECK(!refused);
+        CHECK(host.logs.last_info() == "kept " + std::to_string(mib * 1024u * 1024u));
+    } else {
+        CHECK(refused);
+        CHECK(host.logs.last_info().find("kept") == std::string_view::npos);
+    }
+    host.plugin.stop();
+    return true;
+}
+
 bool require_and_config_limits()
 {
+    // 0. The memory budget: the default, a lower and a higher one, and values clamped.
+    CHECK(memory_budget_case(nullptr, 12u, true));
+    CHECK(memory_budget_case("[luau]\nmax_memory_bytes = 8388608\n", 12u, false));
+    CHECK(memory_budget_case("[vise]\nmax_memory_bytes = 33554432\n", 24u, true));
+    CHECK(memory_budget_case("[luau]\nmax_memory_bytes = 1073741824\n", 40u, false));
+    CHECK(memory_budget_case("[luau]\nmax_memory_bytes = 1\n", 6u, true));
+
     // 1. Unit tests: vise.ini limit parsing and safe clamping.
     {
         const auto defaults = vise::luau::parse_luau_limits_from_ini("");
         CHECK(defaults.max_scripts == 32u);
         CHECK(defaults.max_source_bytes == vise::luau::default_max_source_bytes);
         CHECK(defaults.max_storage_bytes == vise::luau::default_max_storage_bytes);
+        CHECK(defaults.max_memory_bytes == 16u * 1024u * 1024u);
 
         const auto valid = vise::luau::parse_luau_limits_from_ini(
             "[vise]\n"
             "tick_hz = 60\n"
             "max_scripts = 24\n"
             "max_source_bytes = 131072\n"
-            "max_storage_bytes = 262144\n");
+            "max_storage_bytes = 262144\n"
+            "max_memory_bytes = 25165824\n");
         CHECK(valid.max_scripts == 24u);
+        CHECK(valid.max_memory_bytes == 25165824u);
         CHECK(valid.max_source_bytes == 131072u);
         CHECK(valid.max_storage_bytes == 262144u);
 
@@ -4959,7 +5007,9 @@ bool require_and_config_limits()
             "[luau]\n"
             "max_scripts = 0\n"
             "max_source_bytes = 12\n"
-            "max_storage_bytes = 0\n");
+            "max_storage_bytes = 0\n"
+            "max_memory_bytes = 1024\n");
+        CHECK(too_small.max_memory_bytes == 8u * 1024u * 1024u);
         CHECK(too_small.max_scripts == vise::luau::min_max_scripts);
         CHECK(too_small.max_source_bytes == vise::luau::min_max_source_bytes);
         CHECK(too_small.max_storage_bytes == vise::luau::min_max_storage_bytes);
@@ -4969,7 +5019,9 @@ bool require_and_config_limits()
             "[vise]\n"
             "max_scripts = 999999\n"
             "max_source_bytes = 999999999999999999999999999\n"
-            "max_storage_bytes = 500000000\n");
+            "max_storage_bytes = 500000000\n"
+            "max_memory_bytes = 1073741824\n");
+        CHECK(too_large.max_memory_bytes == 32u * 1024u * 1024u);
         CHECK(too_large.max_scripts == vise::luau::upper_max_scripts);
         CHECK(too_large.max_source_bytes == vise::luau::upper_max_source_bytes);
         CHECK(too_large.max_storage_bytes == vise::luau::upper_max_storage_bytes);
@@ -4979,7 +5031,8 @@ bool require_and_config_limits()
             "[vise]\n"
             "max_scripts = -5\n"
             "max_source_bytes = abc\n"
-            "max_storage_bytes = 12.5\n");
+            "max_storage_bytes = 12.5\n"
+            "max_memory_bytes = 16MiB\n");
         CHECK(garbage == defaults);
     }
 
