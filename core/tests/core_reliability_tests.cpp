@@ -383,6 +383,52 @@ bool test_rich_pin_skips_non_pinned_and_dispatches_pinned()
     return true;
 }
 
+// The hook's lock-free fast path skips another thread's visit while
+// now < hold_deadline(); that must be exactly when observe() would turn the
+// visit away (due) or change nothing (not due).
+bool test_rich_pin_hold_deadline_matches_observe()
+{
+    auto sched = make_60hz_scheduler();
+    auto& pin = sched.rich_pin;
+    const auto interval = sched.tick_interval;
+    const auto window = RichThreadPin::fallback_window(interval);
+    CHECK(pin.hold_deadline(interval) == TimePoint::min());
+
+    const TimePoint t0 = TimePoint{} + ms(5000);
+    pin.note_probed(t0 - ms(16), kRichThreadA, true);
+    CHECK(pin.pinned == 0u);
+    CHECK(pin.hold_deadline(interval) == TimePoint::min());
+    pin.note_probed(t0, kRichThreadA, true);
+    CHECK(pin.pinned == kRichThreadA);
+    CHECK(pin.hold_deadline(interval) == t0 + window);
+
+    // The pinned thread's own not-due visits move last_seen on; the deadline
+    // follows the older of the two stamps; a clean probe renews both.
+    CHECK(pin.observe(t0 + ms(5), interval, kRichThreadA, false) == RichThreadPin::Gate::proceed);
+    CHECK(pin.hold_deadline(interval) == t0 + window);
+    pin.note_probed(t0 + ms(20), kRichThreadA, true);
+    CHECK(pin.hold_deadline(interval) == t0 + ms(20) + window);
+
+    const TimePoint deadline = pin.hold_deadline(interval);
+    const RichThreadPin::Duration offsets[] = {ms(-1), us(-1), us(0), us(1)};
+    for (const auto offset : offsets) {
+        const TimePoint at = deadline + offset;
+        auto copy = pin;
+        CHECK(copy.held(at, interval) == (at < deadline));
+        const auto gate = copy.observe(at, interval, kAmbientThread, true);
+        CHECK((gate == RichThreadPin::Gate::skip) == (at < deadline));
+        auto quiet = pin;
+        CHECK(quiet.observe(at, interval, kAmbientThread, false) == RichThreadPin::Gate::proceed);
+        CHECK(quiet.pinned == pin.pinned);
+        CHECK(quiet.hold_deadline(interval) == deadline);
+    }
+
+    pin.note_probed(t0 + ms(40), kRichThreadA, false);
+    CHECK(pin.pinned == 0u);
+    CHECK(pin.hold_deadline(interval) == TimePoint::min());
+    return true;
+}
+
 bool test_rich_pin_fallback_reacquires()
 {
     auto sched = make_60hz_scheduler();
@@ -1219,6 +1265,7 @@ int main()
         {"rich_pin_skips_non_pinned_and_dispatches_pinned",
          test_rich_pin_skips_non_pinned_and_dispatches_pinned},
         {"rich_pin_fallback_reacquires", test_rich_pin_fallback_reacquires},
+        {"rich_pin_hold_deadline_matches_observe", test_rich_pin_hold_deadline_matches_observe},
         {"rich_pin_clears_when_no_longer_rich_or_context_fails",
          test_rich_pin_clears_when_no_longer_rich_or_context_fails},
         {"rich_pin_reset_clears", test_rich_pin_reset_clears},

@@ -156,6 +156,20 @@ struct RichThreadPin {
                !aged(now, last_qualified, tick_interval);
     }
 
+    // The time held() stays true until if nothing more is observed:
+    // held(now) == (now < hold_deadline()) for any now not before the stamps.
+    // TimePoint::min() when the pin is not held at all.
+    TimePoint hold_deadline(Duration tick_interval) const noexcept
+    {
+        if (pinned == 0u || !seen_valid || !qualified_valid)
+            return TimePoint::min();
+        const TimePoint first = (last_seen < last_qualified) ? last_seen : last_qualified;
+        const Duration window = fallback_window(tick_interval);
+        if (first > TimePoint::max() - window)
+            return TimePoint::max();
+        return first + window;
+    }
+
     bool is_candidate(uintptr_t thread) const noexcept
     {
         return pinned == 0u && thread != 0u &&

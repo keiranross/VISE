@@ -153,6 +153,14 @@ struct LiveScriptBridge {
     std::atomic<bool> active{false};
     std::atomic<uint32_t> in_dispatch{0u};
     std::atomic_flag dispatch_lock = ATOMIC_FLAG_INIT;
+    // A copy of scheduler.rich_pin that other script threads read without
+    // dispatch_lock: while the pin is held, nothing in the dispatch block runs
+    // for any other thread, so they skip it (and its shared atomics) outright.
+    // Written under dispatch_lock by publish_pin_hint(); a stale read only
+    // costs one visit taking the full path, or one skipped visit of a thread
+    // that is not the pinned one.
+    std::atomic<uintptr_t> pin_hint{0u};
+    std::atomic<int64_t> pin_hint_until{std::numeric_limits<int64_t>::min()}; // steady_clock ticks
     std::atomic<void*> original_interp{nullptr};
     vise::offline::Core* core = nullptr;
     // VISE::_SET_TEXT_LABEL's state when it is offered: its words are put back
@@ -2226,6 +2234,29 @@ uint8_t lookup_program_task_flags_locked(uintptr_t prog, uint32_t range_count,
         });
 }
 
+// Caller holds dispatch_lock (or no script thread can be in the hook).
+void publish_pin_hint() noexcept
+{
+    const auto& pin = g_script_bridge.scheduler.rich_pin;
+    const auto until = pin.hold_deadline(g_script_bridge.scheduler.tick_interval);
+    // Close the window first, so a reader never pairs a new thread with an old deadline.
+    g_script_bridge.pin_hint_until.store(std::numeric_limits<int64_t>::min(), std::memory_order_release);
+    g_script_bridge.pin_hint.store(until == std::chrono::steady_clock::time_point::min() ? 0u : pin.pinned,
+                                   std::memory_order_release);
+    g_script_bridge.pin_hint_until.store(until.time_since_epoch().count(), std::memory_order_release);
+}
+
+// True when another script thread holds the rich pin right now: this visit
+// would only be turned away by RichThreadPin::observe, so skip the dispatch block.
+bool other_thread_holds_pin(uintptr_t thread) noexcept
+{
+    const uintptr_t pinned = g_script_bridge.pin_hint.load(std::memory_order_acquire);
+    if (pinned == 0u || pinned == thread)
+        return false;
+    const int64_t until = g_script_bridge.pin_hint_until.load(std::memory_order_acquire);
+    return std::chrono::steady_clock::now().time_since_epoch().count() < until;
+}
+
 // Waits for any in-flight script_tick_detour() dispatch to exit and acquires
 // dispatch_lock before resetting scheduler.rich_pin. script_tick_detour()
 // mutates rich_pin under dispatch_lock (not g_core_dispatch_mutex); acquiring
@@ -2238,6 +2269,7 @@ void drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds timeout) n
         if (g_script_bridge.in_dispatch.load(std::memory_order_acquire) == 0u &&
             !g_script_bridge.dispatch_lock.test_and_set(std::memory_order_acquire)) {
             g_script_bridge.scheduler.rich_pin.reset();
+            publish_pin_hint();
             g_script_bridge.dispatch_lock.clear(std::memory_order_release);
             return;
         }
@@ -2425,13 +2457,15 @@ void script_tick_detour(void* script_thread)
     // After orig(script_thread) returns, a finished frame has already popped +0x48 below
     // m_pFrameStackBase (+0x40), causing vtable[4]() (GetProgram) to walk off the frame stack.
     if (g_script_bridge.active.load(std::memory_order_acquire)) {
-        if (!in_vise_tick && !g_script_bridge.dispatch_lock.test_and_set(std::memory_order_acquire)) {
+        if (!in_vise_tick && !other_thread_holds_pin(reinterpret_cast<uintptr_t>(script_thread)) &&
+            !g_script_bridge.dispatch_lock.test_and_set(std::memory_order_acquire)) {
             g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
             struct DispatchScopeGuard {
                 bool& reentrancy_flag;
                 ~DispatchScopeGuard() noexcept
                 {
                     reentrancy_flag = false;
+                    publish_pin_hint();
                     g_script_bridge.in_dispatch.fetch_sub(1u, std::memory_order_acq_rel);
                     g_script_bridge.dispatch_lock.clear(std::memory_order_release);
                 }
@@ -5877,6 +5911,7 @@ private:
                 g_script_bridge.image_base = matched_base;
                 g_script_bridge.image_size = match->identity.image_size;
                 g_script_bridge.scheduler.reset(tick_interval);
+                publish_pin_hint();
                 g_script_bridge.scheduler.every_frame =
                     (config.game_tick == vise::core::GameTick::frame);
                 g_script_bridge.total_ticks.store(0u, std::memory_order_relaxed);
