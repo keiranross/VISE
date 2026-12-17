@@ -193,7 +193,8 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<uint16_t> bound_port_{0u};
     std::atomic<intptr_t> listen_socket_{-1};
-    bool wsa_initialized_ = false;
+    // Winsock start-up state: read and written only on Windows.
+    [[maybe_unused]] bool wsa_initialized_ = false;
     std::thread accept_thread_;
     std::mutex worker_mutex_;
     std::vector<std::thread> workers_;
