@@ -11,6 +11,7 @@ constexpr uintptr_t kResolveEntityRva = 0x007BA630u;
 constexpr uintptr_t kFragInstanceRva = 0x04E258F0u;
 constexpr uintptr_t kDisableBreakingRva = 0x00A0AA20u;
 constexpr uintptr_t kDisableFragDamageRva = 0x0268C0F0u;
+constexpr uintptr_t kAttachPartRva = 0x02685530u; // not called: its bytes hold the part list's offsets
 
 struct CodeCheck {
     uintptr_t rva;
@@ -30,6 +31,9 @@ constexpr CodeCheck kChecks[] = {
     // mov al,[rcx+0x1B8]; shl dl,6; and al,0x3F; or dl,al; or dl,0x80
     {kDisableFragDamageRva, {0x8A, 0x81, 0xB8, 0x01, 0x00, 0x00, 0xC0, 0xE2, 0x06, 0x24, 0x3F, 0x08,
                              0xC2, 0x80, 0xCA, 0x80}},
+    // mov rax,[rdx+0x488]; test rax,rax; je ...; mov [rcx+0x478],rax
+    {kAttachPartRva, {0x48, 0x8B, 0x82, 0x88, 0x04, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x2C, 0x48,
+                      0x89, 0x81, 0x78}},
 };
 
 struct ResolveCall {
@@ -52,7 +56,7 @@ struct alignas(16) SetCall {
     uint64_t handle[2]{}; // first, so 16-byte aligned like a script handle cell
     FragBreakingNative* native = nullptr;
     bool can_break = true;
-    bool applied = false;
+    int32_t applied = 0; // fragment instances set
 };
 
 float* break_scale(void* frag) noexcept
@@ -60,18 +64,15 @@ float* break_scale(void* frag) noexcept
     return reinterpret_cast<float*>(static_cast<unsigned char*>(frag) + frag_break_scale_offset);
 }
 
-void set_thunk(void* user)
+unsigned char* pointer_at(const unsigned char* object, uint32_t offset) noexcept
 {
-    auto& call = *static_cast<SetCall*>(user);
-    auto& native = *call.native;
+    return *reinterpret_cast<unsigned char* const*>(object + offset);
+}
+
+void set_instance(FragBreakingNative& native, void* frag, bool can_break)
+{
     const FragBreakingGame& game = native.game;
-    void* entity = game.resolve_entity(call.handle);
-    if (!entity)
-        return;
-    void* frag = game.frag_instance(entity);
-    if (!frag)
-        return;
-    const bool disabled = !call.can_break;
+    const bool disabled = !can_break;
     game.set_disable_breaking(frag, disabled);
     game.set_disable_frag_damage(frag, disabled);
 
@@ -96,7 +97,30 @@ void set_thunk(void* user)
         if (slot)
             *slot = {};
     }
-    call.applied = true;
+}
+
+void set_thunk(void* user)
+{
+    auto& call = *static_cast<SetCall*>(user);
+    auto& native = *call.native;
+    void* entity = native.game.resolve_entity(call.handle);
+    if (!entity)
+        return;
+    void* frag = native.game.frag_instance(entity);
+    if (!frag)
+        return;
+    set_instance(native, frag, call.can_break);
+    call.applied = 1;
+
+    const unsigned char* cache = pointer_at(static_cast<unsigned char*>(frag), frag_cache_offset);
+    const unsigned char* part = cache ? pointer_at(cache, cache_first_part_offset) : nullptr;
+    for (uint32_t i = 0u; part && i < frag_parts_max; ++i) {
+        if (void* part_frag = pointer_at(part, cache_instance_offset)) {
+            set_instance(native, part_frag, call.can_break);
+            ++call.applied;
+        }
+        part = pointer_at(part, cache_next_part_offset);
+    }
 }
 
 } // namespace
@@ -144,7 +168,7 @@ vise_status_t frag_breaking_native(void* user, NativeCallContext& ctx) noexcept
             native.on_fault(reinterpret_cast<const void*>(native.game.frag_instance), report);
         return VISE_ERR_UNAVAILABLE;
     }
-    ctx.set_return_i32(call.applied ? 1 : 0);
+    ctx.set_return_i32(call.applied);
     return VISE_OK;
 }
 

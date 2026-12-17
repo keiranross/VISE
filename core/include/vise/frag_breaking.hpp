@@ -7,7 +7,8 @@
 //   entity     any entity's handle (a vehicle, an object, a ped)
 //   can_break  false: its pieces (a police car's light bar, for one) stay on;
 //              true: the game decides again, as before
-//   returns    1 when the entity has a fragment instance and was set, else 0
+//   returns    how many fragment instances were set: the entity's own and one
+//              for each attached part that has its own; 0 when it has none
 //
 // The game's own PHYSICS::SET_DISABLE_BREAKING, PHYSICS::SET_DISABLE_FRAG_DAMAGE
 // and OBJECT::_SET_OBJECT_FRAG_BREAK_SCALE do this for objects only: each
@@ -20,7 +21,10 @@
 // game's own setters, 0x00A0AA20 and 0x0268C0F0, bits 4 and 6 of +0x1B8 with
 // their "set" bits 5 and 7) and the break scale at +0x1D4 (0 = nothing
 // breaks; can_break true puts back the value it had before this native set
-// it, or 1).
+// it, or 1). It does the same for every part attached to the entity that has
+// a fragment instance of its own, as a vehicle's mod items do: those break by
+// their own switches, not the vehicle's. A part attached later is not set, so
+// call it again after the vehicle changes.
 
 #include <vise.h>
 #include <vise/fault_guard.hpp>
@@ -37,6 +41,16 @@ inline constexpr uint32_t frag_breaking_native_args = 3u; // entity (2 cells), c
 
 // The fragment instance's break scale (float), as OBJECT::_SET_OBJECT_FRAG_BREAK_SCALE writes it.
 inline constexpr uint32_t frag_break_scale_offset = 0x1D4u;
+
+// The parts attached to the entity that have a fragment instance of their own
+// (a vehicle's mod items: a police car's light bar). The instance's cache heads
+// a list of the parts' caches (0x02685530 adds one); a cache knows its instance.
+inline constexpr uint32_t frag_cache_offset = 0x170u;       // instance -> its cache
+inline constexpr uint32_t cache_instance_offset = 0x100u;   // cache -> its instance
+inline constexpr uint32_t cache_first_part_offset = 0x488u; // cache -> first part's cache
+inline constexpr uint32_t cache_next_part_offset = 0x478u;  // part's cache -> the next part's
+// The most parts walked, so a damaged list can't hold the game up.
+inline constexpr uint32_t frag_parts_max = 256u;
 
 // The game functions the native calls, at their addresses in the running game
 // (or fakes, in tests).

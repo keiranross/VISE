@@ -121,6 +121,64 @@ bool test_keeps_pieces_on_and_back()
     return true;
 }
 
+// The game's list of parts attached to a car: the car's fragment cache holds
+// the first part's cache, each cache the next one and its own instance.
+struct alignas(16) FakeCache {
+    unsigned char bytes[0x520]{};
+};
+
+void set_ptr(unsigned char* bytes, uint32_t offset, const void* value)
+{
+    std::memcpy(bytes + offset, &value, sizeof(value));
+}
+
+bool test_attached_parts_too()
+{
+    FragBreakingNative native{};
+    reset(native);
+    FakeCache car{}, bar{}, plate{}, empty{};
+    FakeFrag bar_frag{}, plate_frag{};
+    set_scale(bar_frag, 0.5f);
+    set_scale(plate_frag, 1.0f);
+    set_ptr(g_frag.bytes, frag_cache_offset, &car);
+    set_ptr(car.bytes, cache_first_part_offset, &bar);
+    set_ptr(bar.bytes, cache_next_part_offset, &empty);
+    set_ptr(bar.bytes, cache_instance_offset, &bar_frag);
+    set_ptr(empty.bytes, cache_next_part_offset, &plate); // no instance: skipped
+    set_ptr(plate.bytes, cache_instance_offset, &plate_frag);
+
+    NativeCallContext off = call(kCar, 7u, false);
+    CHECK(frag_breaking_native(&native, off) == VISE_OK);
+    CHECK(off.return_i32() == 3); // the car and its two parts
+    CHECK(g_frag.bytes[0x1B8] == 0xF0u && scale_of(g_frag) == 0.0f);
+    CHECK(bar_frag.bytes[0x1B8] == 0xF0u && scale_of(bar_frag) == 0.0f);
+    CHECK(plate_frag.bytes[0x1B8] == 0xF0u && scale_of(plate_frag) == 0.0f);
+
+    NativeCallContext on = call(kCar, 7u, true);
+    CHECK(frag_breaking_native(&native, on) == VISE_OK);
+    CHECK(on.return_i32() == 3);
+    CHECK(bar_frag.bytes[0x1B8] == 0xA0u && scale_of(bar_frag) == 0.5f);
+    CHECK(plate_frag.bytes[0x1B8] == 0xA0u && scale_of(plate_frag) == 1.0f);
+    CHECK(scale_of(g_frag) == 0.85f);
+    return true;
+}
+
+bool test_part_list_that_loops_ends()
+{
+    FragBreakingNative native{};
+    reset(native);
+    FakeCache car{}, bar{};
+    FakeFrag bar_frag{};
+    set_ptr(g_frag.bytes, frag_cache_offset, &car);
+    set_ptr(car.bytes, cache_first_part_offset, &bar);
+    set_ptr(bar.bytes, cache_next_part_offset, &bar);
+    set_ptr(bar.bytes, cache_instance_offset, &bar_frag);
+    NativeCallContext off = call(kCar, 7u, false);
+    CHECK(frag_breaking_native(&native, off) == VISE_OK);
+    CHECK(off.return_i32() == static_cast<int32_t>(frag_parts_max) + 1);
+    return true;
+}
+
 bool test_no_entity_or_no_frag()
 {
     FragBreakingNative native{};
@@ -175,6 +233,8 @@ int main()
     };
     const Test tests[] = {
         {"keeps_pieces_on_and_back", test_keeps_pieces_on_and_back},
+        {"attached_parts_too", test_attached_parts_too},
+        {"part_list_that_loops_ends", test_part_list_that_loops_ends},
         {"no_entity_or_no_frag", test_no_entity_or_no_frag},
         {"unresolved_game_is_unavailable", test_unresolved_game_is_unavailable},
         {"refuses_other_code", test_refuses_other_code},
