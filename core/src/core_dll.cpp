@@ -27,6 +27,7 @@
 #include <vise/near_hook.hpp>
 #include <vise/objective_text.hpp>
 #include <vise/subtitle.hpp>
+#include <vise/frag_breaking.hpp>
 #include <vise/gps_route.hpp>
 #include <vise/story_flow.hpp>
 #include <vise/cash.hpp>
@@ -4975,6 +4976,7 @@ private:
             vise::core::SubtitleNative subtitle_state{};
             vise::core::GpsRouteNative gps_route_state{};
             vise::core::CashNative cash_state{};
+            vise::core::FragBreakingNative frag_breaking_state{};
             vise::core::ClothingInventoryNative clothing_inventory_state{};
             vise::core::StoryFlow story_state{};
             bool text_labels_offered = false;
@@ -5761,6 +5763,31 @@ private:
             } else {
                 log(VISE_LOG_INFO, std::string(vise::core::gps_route_native_name) +
                                        " not offered");
+            }
+
+            // VISE::_SET_ENTITY_CAN_BREAK: 1.0.2.1 only, the fragment code checked byte for byte.
+            if (matched_profile->build == "1.0.2.1" &&
+                !native_registry.contains(vise::core::frag_breaking_native_hash)) {
+                if (const char* refused = vise::core::resolve_frag_breaking(
+                        static_cast<uintptr_t>(matched_base), frag_breaking_state.game)) {
+                    log(VISE_LOG_WARN, std::string(vise::core::frag_breaking_native_name) +
+                                           " not offered: " + refused);
+                } else {
+                    frag_breaking_state.on_fault = [](const void* target,
+                                                      const vise::core::FaultReport& report) noexcept {
+                        try {
+                            log_runtime_fault(std::string(vise::core::frag_breaking_native_name) +
+                                                  ": game call faulted; it is off until the game restarts",
+                                              target, report);
+                        } catch (...) {
+                        }
+                    };
+                    if (native_registry.register_native(vise::core::frag_breaking_native_hash,
+                                                        &vise::core::frag_breaking_native,
+                                                        &frag_breaking_state,
+                                                        vise::core::frag_breaking_native_name) == VISE_OK)
+                        log(VISE_LOG_INFO, std::string(vise::core::frag_breaking_native_name) + " ready");
+                }
             }
 
             // VISE::_ADD_CASH: 1.0.2.1 only, its inventory code checked byte for byte.

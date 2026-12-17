@@ -1,0 +1,190 @@
+// VISE::_SET_ENTITY_CAN_BREAK against a fake game: a handle resolves to an
+// entity, the entity to a fragment instance, and the game's setters write the
+// fragment's switch byte the way 1.0.2.1 does (+0x1B8).
+
+#include <vise/frag_breaking.hpp>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+using namespace vise::core;
+
+#define CHECK(...)                                                                \
+    do {                                                                          \
+        if (!(__VA_ARGS__)) {                                                     \
+            std::fprintf(stderr, "%s:%d: %s\n", __func__, __LINE__, #__VA_ARGS__); \
+            return false;                                                         \
+        }                                                                         \
+    } while (false)
+
+struct alignas(16) FakeFrag {
+    unsigned char bytes[0x200]{};
+};
+
+struct FakeEntity {
+    FakeFrag* frag = nullptr;
+};
+
+constexpr uint64_t kCar = 0x1111u;
+constexpr uint64_t kNoFrag = 0x2222u;
+
+FakeFrag g_frag;
+FakeEntity g_car{&g_frag};
+FakeEntity g_bare{nullptr};
+int g_resolves = 0;
+
+void* fake_resolve(const void* handle)
+{
+    ++g_resolves;
+    uint64_t lo = 0u;
+    std::memcpy(&lo, handle, sizeof(lo));
+    if (lo == kCar)
+        return &g_car;
+    if (lo == kNoFrag)
+        return &g_bare;
+    return nullptr;
+}
+
+void* fake_frag_instance(void* entity)
+{
+    return static_cast<FakeEntity*>(entity)->frag;
+}
+
+// As 0x00A0AA20 / 0x0268C0F0: value bit plus its "set" bit.
+void fake_disable_breaking(void* frag, bool disabled)
+{
+    auto& b = static_cast<FakeFrag*>(frag)->bytes[0x1B8];
+    b = static_cast<unsigned char>((disabled ? 0x10u : 0u) | (b & 0xCFu) | 0x20u);
+}
+
+void fake_disable_frag_damage(void* frag, bool disabled)
+{
+    auto& b = static_cast<FakeFrag*>(frag)->bytes[0x1B8];
+    b = static_cast<unsigned char>((disabled ? 0x40u : 0u) | (b & 0x3Fu) | 0x80u);
+}
+
+float scale_of(const FakeFrag& f)
+{
+    float v = 0.0f;
+    std::memcpy(&v, f.bytes + frag_break_scale_offset, sizeof(v));
+    return v;
+}
+
+void set_scale(FakeFrag& f, float v)
+{
+    std::memcpy(f.bytes + frag_break_scale_offset, &v, sizeof(v));
+}
+
+void reset(FragBreakingNative& native)
+{
+    g_frag = {};
+    set_scale(g_frag, 0.85f);
+    g_resolves = 0;
+    native.game.resolve_entity = &fake_resolve;
+    native.game.frag_instance = &fake_frag_instance;
+    native.game.set_disable_breaking = &fake_disable_breaking;
+    native.game.set_disable_frag_damage = &fake_disable_frag_damage;
+}
+
+NativeCallContext call(uint64_t lo, uint64_t hi, bool can_break)
+{
+    NativeCallContext ctx{};
+    ctx.push_u64(lo);
+    ctx.push_u64(hi);
+    ctx.push_u64(can_break ? 1u : 0u);
+    return ctx;
+}
+
+bool test_keeps_pieces_on_and_back()
+{
+    FragBreakingNative native{};
+    reset(native);
+    NativeCallContext off = call(kCar, 7u, false);
+    CHECK(frag_breaking_native(&native, off) == VISE_OK);
+    CHECK(off.return_i32() == 1);
+    CHECK(g_frag.bytes[0x1B8] == 0xF0u); // both switches on, both "set" bits
+    CHECK(scale_of(g_frag) == 0.0f);
+
+    // Again: the scale it had first is still the one put back.
+    NativeCallContext again = call(kCar, 7u, false);
+    CHECK(frag_breaking_native(&native, again) == VISE_OK);
+    CHECK(scale_of(g_frag) == 0.0f);
+
+    NativeCallContext on = call(kCar, 7u, true);
+    CHECK(frag_breaking_native(&native, on) == VISE_OK);
+    CHECK(on.return_i32() == 1);
+    CHECK(g_frag.bytes[0x1B8] == 0xA0u); // switches off, still set
+    CHECK(scale_of(g_frag) == 0.85f);
+    return true;
+}
+
+bool test_no_entity_or_no_frag()
+{
+    FragBreakingNative native{};
+    reset(native);
+    NativeCallContext none = call(0u, 0u, false);
+    CHECK(frag_breaking_native(&native, none) == VISE_OK);
+    CHECK(none.return_i32() == 0);
+    CHECK(g_resolves == 0);
+
+    NativeCallContext unknown = call(0x9999u, 1u, false);
+    CHECK(frag_breaking_native(&native, unknown) == VISE_OK);
+    CHECK(unknown.return_i32() == 0);
+
+    NativeCallContext bare = call(kNoFrag, 1u, false);
+    CHECK(frag_breaking_native(&native, bare) == VISE_OK);
+    CHECK(bare.return_i32() == 0);
+    CHECK(g_frag.bytes[0x1B8] == 0u && scale_of(g_frag) == 0.85f);
+    return true;
+}
+
+bool test_unresolved_game_is_unavailable()
+{
+    FragBreakingNative native{};
+    NativeCallContext ctx = call(kCar, 1u, false);
+    CHECK(frag_breaking_native(&native, ctx) == VISE_ERR_UNAVAILABLE);
+    reset(native);
+    NativeCallContext few{};
+    few.push_u64(kCar);
+    CHECK(frag_breaking_native(&native, few) == VISE_ERR_INVALID_ARG);
+    return true;
+}
+
+bool test_refuses_other_code()
+{
+    // An image whose bytes are not 1.0.2.1's: nothing resolved.
+    static unsigned char image[0x4E25900]{};
+    FragBreakingGame game{};
+    const char* why = resolve_frag_breaking(reinterpret_cast<uintptr_t>(image), game);
+    CHECK(why != nullptr);
+    CHECK(game.resolve_entity == nullptr);
+    CHECK(resolve_frag_breaking(0u, game) != nullptr);
+    return true;
+}
+
+} // namespace
+
+int main()
+{
+    struct Test {
+        const char* name;
+        bool (*fn)();
+    };
+    const Test tests[] = {
+        {"keeps_pieces_on_and_back", test_keeps_pieces_on_and_back},
+        {"no_entity_or_no_frag", test_no_entity_or_no_frag},
+        {"unresolved_game_is_unavailable", test_unresolved_game_is_unavailable},
+        {"refuses_other_code", test_refuses_other_code},
+    };
+    int failed = 0;
+    for (const Test& t : tests) {
+        const bool ok = t.fn();
+        std::printf("%s %s\n", ok ? "PASS" : "FAIL", t.name);
+        if (!ok)
+            ++failed;
+    }
+    return failed == 0 ? 0 : 1;
+}
