@@ -12,6 +12,16 @@
 #include <iostream>
 #include <stdexcept>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 VISE_PLUGIN_ENTRY(const vise_host_api_v1*, vise_plugin_info_v1*);
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1*);
 
@@ -495,12 +505,28 @@ struct KeepAside {
     }
 };
 
+// The folder the plugin takes vise.log from: the parent of the folder its own
+// module is in (here the test executable, which the plugin is linked into), or
+// the current folder where it can't tell. Not the current folder on Windows: a
+// single-config build (Ninja) runs the test from the executable's own folder,
+// a Visual Studio build from one above it.
+std::filesystem::path pluginRoot()
+{
+#ifdef _WIN32
+    wchar_t path[32768]{};
+    const auto n = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    if (n && n < std::size(path))
+        return std::filesystem::path(path).parent_path().parent_path();
+#endif
+    return std::filesystem::current_path();
+}
+
 void fileLogTests()
 {
     // Without read_log the console follows vise.log beside plugins/. The plugin
     // finds that folder itself (beside the executable on Windows), so keep any
     // vise.log already there aside for the test.
-    const auto path = std::filesystem::current_path() / "vise.log";
+    const auto path = pluginRoot() / "vise.log";
     const KeepAside kept(path);
     std::ofstream(path, std::ios::binary) << std::string(20 * 1024, 'x') << "\n[INFO] old\r\n[WARN] half";
     LogHost host(false);
