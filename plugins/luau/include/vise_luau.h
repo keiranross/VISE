@@ -286,8 +286,9 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_test_pad_fn)(vise_str_view_t nam
 /* DevBridge: evaluate a Luau expression or statement chunk on the script tick thread
  * with standard execution/memory budgets and print(...) capture.
  * timeout_ms == 0 defaults to 2000 ms; non-zero values are clamped to 50..10000 ms.
- * Writes UTF-8 JSON to out_json. If out_cap is too small, writes required byte count
- * including the trailing NUL terminator to *out_len and returns VISE_ERR_OUT_OF_MEMORY. */
+ * Writes UTF-8 JSON to out_json. If out_cap is too small, writes the buffer size to retry
+ * with to *out_len and returns VISE_ERR_OUT_OF_MEMORY. That size includes the trailing NUL
+ * and a little room, since the retry runs the code again and its timing can be longer. */
 typedef vise_status_t (VISE_CALL *vise_luau_dev_eval_fn)(
     const char *code,
     size_t code_len,

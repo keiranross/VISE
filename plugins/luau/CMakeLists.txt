@@ -32,6 +32,13 @@ endif()
 foreach(_luau_target IN ITEMS Luau.Common Luau.Ast Luau.Bytecode Luau.Compiler Luau.VM)
     if(TARGET ${_luau_target})
         set_target_properties(${_luau_target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        # Luau's headers are third-party: luaL_error pastes a comma before __VA_ARGS__,
+        # which Clang's -Wpedantic reports in every file of ours that uses it.
+        get_target_property(_luau_includes ${_luau_target} INTERFACE_INCLUDE_DIRECTORIES)
+        if(_luau_includes)
+            set_property(TARGET ${_luau_target} APPEND PROPERTY
+                INTERFACE_SYSTEM_INCLUDE_DIRECTORIES ${_luau_includes})
+        endif()
     endif()
 endforeach()
 

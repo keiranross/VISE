@@ -335,6 +335,7 @@ constexpr uint32_t kDevEvalDefaultTimeoutMs = 2000u;
 constexpr uint32_t kDevEvalMinTimeoutMs = 50u;
 constexpr uint32_t kDevEvalMaxTimeoutMs = 10000u;
 constexpr std::size_t kDevEvalMaxQueuedJobs = 32u;
+constexpr std::size_t kDevEvalRetrySlackBytes = 32u;
 
 std::size_t valid_utf8_seq_len(std::string_view text, std::size_t pos) noexcept
 {
@@ -12531,7 +12532,11 @@ VISE_LUAU_DEV_EVAL(const char* code, size_t code_len, uint32_t timeout_ms, char*
         }
 
         const std::string json = build_dev_eval_json(ok, result_json, prints, error, elapsed_ms);
-        return write_dev_json_out(json, out_json, out_cap, out_len);
+        const vise_status_t status = write_dev_json_out(json, out_json, out_cap, out_len);
+        // A retry runs the code again, and its elapsed_ms can have more digits than this one's.
+        if (status == VISE_ERR_OUT_OF_MEMORY && out_len)
+            *out_len += kDevEvalRetrySlackBytes;
+        return status;
     } catch (const std::bad_alloc&) {
         return VISE_ERR_OUT_OF_MEMORY;
     } catch (...) {
