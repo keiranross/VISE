@@ -9876,6 +9876,7 @@ void test_wave9_firstperson_clear_area_and_weapon_loadouts() {
             uint32_t pop_type = 4u; // 4 = ambient, 7 = story mission
             bool exists = true;
             vise::NativeHandle driver{};
+            bool engine_clears = false; // CLEAR_AREA_OF_PEDS deletes it, like the game's own cleanup
         };
 
         struct ClearMock {
@@ -9889,8 +9890,13 @@ void test_wave9_firstperson_clear_area_and_weapon_loadouts() {
             vise::NativeHandle near_veh{0xC107ULL, 0xD107ULL};
             vise::NativeHandle near_driver{0xC108ULL, 0xD108ULL};
             vise::NativeHandle far_veh{0xC109ULL, 0xD109ULL};
+            vise::NativeHandle engine_npc{0xC10AULL, 0xD10AULL};
 
             std::vector<EntState> ents;
+            // Natives called on a deleted entity's handle. On 1.0.2.1 the handle
+            // still finds the freed entity, so each of these faults in the game
+            // (hundreds of them crashed it on Clear Area).
+            int freed_touches = 0;
             std::vector<uint64_t> ped_scr_array;
             std::vector<uint64_t> veh_scr_array;
             std::vector<uint64_t> called_hashes;
@@ -9934,6 +9940,12 @@ void test_wave9_firstperson_clear_area_and_weapon_loadouts() {
                 auto* st = static_cast<ClearMock*>(ctx);
                 st->called_hashes.push_back(hash);
                 nc->return_count = 0u;
+                if (nc->arg_count >= 2u) {
+                    const EntState* touched = st->find_ent({nc->args[0], nc->args[1]});
+                    if (touched != nullptr && !touched->exists) {
+                        ++st->freed_touches;
+                    }
+                }
 
                 auto ret_u64 = [&](uint64_t v) { nc->returns[0] = v; nc->return_count = 1u; };
                 auto ret_handle = [&](vise::NativeHandle h) {
@@ -10011,6 +10023,12 @@ void test_wave9_firstperson_clear_area_and_weapon_loadouts() {
                     if (EntState* e = st->find_ent(arg_h())) {
                         e->exists = false;
                     }
+                } else if (hash == natives::hash::CLEAR_AREA_OF_PEDS) {
+                    for (auto& e : st->ents) {
+                        if (e.engine_clears) {
+                            e.exists = false;
+                        }
+                    }
                 }
                 return VISE_OK;
             }
@@ -10028,6 +10046,7 @@ void test_wave9_firstperson_clear_area_and_weapon_loadouts() {
             {mock.near_veh,    {30.0f, 0.0f, 0.0f},   false, true,  false, 4u, true, mock.near_driver},
             {mock.near_driver, {30.0f, 0.0f, 0.0f},   true,  false, false, 4u, true, {}},
             {mock.far_veh,     {150.0f, 0.0f, 0.0f},  false, true,  false, 4u, true, {}},
+            {mock.engine_npc,  {25.0f, 0.0f, 0.0f},   true,  false, false, 4u, true, {}, true},
         };
 
         vise_host_api_v1 host{};
@@ -10077,6 +10096,7 @@ void test_wave9_firstperson_clear_area_and_weapon_loadouts() {
         clr_peds->on_activate();
         trainer.on_script_tick(0.016);
         CHECK(!mock.find_ent(mock.near_npc)->exists);
+        CHECK(!mock.find_ent(mock.engine_npc)->exists);
         CHECK(mock.find_ent(mock.far_npc)->exists);      // 80m > 50m -> untouched
         CHECK(mock.find_ent(mock.mission_ped)->exists);  // pop_type 7 spared
         CHECK(mock.find_ent(mock.player_ped)->exists);   // NEVER deleted
@@ -10113,6 +10133,10 @@ void test_wave9_firstperson_clear_area_and_weapon_loadouts() {
         CHECK(mock.find_ent(mock.player_veh)->exists);
         CHECK(mock.find_ent(mock.last_veh)->exists);
         CHECK(mock.find_ent(mock.orig_protag)->exists);
+
+        // No native was ever called on a handle after its entity was deleted
+        // (by the menu or by the game's own area cleanup).
+        CHECK(mock.freed_touches == 0);
 
         trainer.shutdown_restore();
         trainer.detach_host();

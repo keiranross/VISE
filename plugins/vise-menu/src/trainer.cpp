@@ -2542,41 +2542,54 @@ ClearAreaResult Trainer::clear_area_entities(ClearAreaMode mode, float radius, b
         return false;
     };
 
-    // 3. Engine area cleanup calls (verified 1.0.2.1 signatures).
-    if (mode == ClearAreaMode::Everything) {
-        inv_.call<void>(natives::hash::CLEAR_AREA, center, safe_radius, kClearAreaAllFlagsMask);
-        inv_.call<void>(natives::hash::CLEAR_AREA_OF_PEDS, center, safe_radius, true, false, static_cast<int32_t>(0));
-        inv_.call<void>(natives::hash::STOP_FIRE_IN_RANGE, center, safe_radius);
-        inv_.call<void>(natives::hash::REMOVE_DECALS_IN_RANGE, center, safe_radius);
-    } else if (mode == ClearAreaMode::Peds) {
-        inv_.call<void>(natives::hash::CLEAR_AREA_OF_PEDS, center, safe_radius, true, false, static_cast<int32_t>(0));
-    }
+    // A deleted entity's handle still finds the freed entity in the game's
+    // handle table on 1.0.2.1, so ANY native on it afterwards (DOES_ENTITY_EXIST
+    // included) reads freed memory: the live trampoline faults, and after a few
+    // hundred faults the game crashes. So each handle is deleted at most once,
+    // no native is called on it again, and the game's own area cleanup (which
+    // deletes entities too) runs only after the menu's deletions.
+    std::vector<vise::NativeHandle> deleted;
+    deleted.reserve(cand_peds.size() + cand_vehs.size());
+    auto was_deleted = [&](vise::NativeHandle h) noexcept -> bool {
+        return contains_handle(deleted, h);
+    };
 
+    // The delete natives zero the handle they were given when the entity is gone.
     auto delete_world_entity = [&](vise::NativeHandle h, bool is_ped, bool is_veh) noexcept -> bool {
-        if (!h.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
+        if (!h.valid() || was_deleted(h)) {
+            return true;
+        }
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
             return true;
         }
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, h, true, true);
-        if (is_ped) {
-            natives::delete_ped_safe(inv_, h);
-        } else if (is_veh) {
+        if (is_veh) {
             remove_spawned_vehicle_blip(h);
-            natives::delete_vehicle_safe(inv_, h);
-        } else {
-            natives::delete_entity_safe(inv_, h);
         }
-        if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
-            natives::delete_entity_safe(inv_, h);
+        natives::AlignedHandle aligned(h);
+        inv_.call<void>(is_ped ? natives::hash::DELETE_PED
+                        : is_veh ? natives::hash::DELETE_VEHICLE
+                                 : natives::hash::DELETE_ENTITY,
+                        &aligned);
+        if (aligned.to_handle().valid()) {
+            // Not deleted by the typed call: the handle is still live, try the generic one.
+            natives::AlignedHandle again(h);
+            inv_.call<void>(natives::hash::DELETE_ENTITY, &again);
+            if (again.to_handle().valid()) {
+                return false;
+            }
         }
-        if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
-            inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, h);
-        }
-        return !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h);
+        deleted.push_back(h);
+        return true;
     };
 
     // 4. Delete non-protected peds within radius.
     if (do_peds) {
         for (const auto& p : cand_peds) {
+            if (was_deleted(p)) {
+                ++result.peds_removed;
+                continue;
+            }
             if (is_protected_ped(p) || is_in_kept_vehicle(p)) {
                 ++result.kept_protected;
                 continue;
@@ -2604,7 +2617,7 @@ ClearAreaResult Trainer::clear_area_entities(ClearAreaMode mode, float radius, b
             }
             for (int32_t seat = -1; seat <= 2; ++seat) {
                 const auto occ = inv_.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT, v, seat);
-                if (occ.valid() && !is_protected_ped(occ) &&
+                if (occ.valid() && !was_deleted(occ) && !is_protected_ped(occ) &&
                     inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, occ)) {
                     (void)delete_world_entity(occ, true, false);
                 }
@@ -2613,6 +2626,18 @@ ClearAreaResult Trainer::clear_area_entities(ClearAreaMode mode, float radius, b
                 ++result.vehicles_removed;
             }
         }
+    }
+
+    // 6. Engine area cleanup calls (verified 1.0.2.1 signatures), after the
+    //    menu's own deletions: they delete entities too, which would leave the
+    //    candidate lists full of freed handles.
+    if (mode == ClearAreaMode::Everything) {
+        inv_.call<void>(natives::hash::CLEAR_AREA, center, safe_radius, kClearAreaAllFlagsMask);
+        inv_.call<void>(natives::hash::CLEAR_AREA_OF_PEDS, center, safe_radius, true, false, static_cast<int32_t>(0));
+        inv_.call<void>(natives::hash::STOP_FIRE_IN_RANGE, center, safe_radius);
+        inv_.call<void>(natives::hash::REMOVE_DECALS_IN_RANGE, center, safe_radius);
+    } else if (mode == ClearAreaMode::Peds) {
+        inv_.call<void>(natives::hash::CLEAR_AREA_OF_PEDS, center, safe_radius, true, false, static_cast<int32_t>(0));
     }
 
     if (!silent) {
