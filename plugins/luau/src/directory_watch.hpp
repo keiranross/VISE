@@ -3,6 +3,7 @@
 #include "luau_config.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -11,6 +12,21 @@
 #include <vector>
 
 namespace vise::luau {
+
+// A file's size and write time. When neither has changed since the file was read, and the
+// write time was already old then, the file still holds the bytes that were read.
+struct FileStamp {
+    std::uintmax_t size = 0;
+    std::filesystem::file_time_type modified{};
+
+    bool operator==(const FileStamp&) const = default;
+};
+
+std::optional<FileStamp> read_file_stamp(const std::filesystem::path& path) noexcept;
+// False for a file written within the last seconds (or stamped in the future): a second
+// write could still carry the same time on a filesystem with coarse timestamps, so such a
+// file is read again instead of trusted.
+bool file_stamp_settled(const FileStamp& stamp) noexcept;
 
 class DirectoryWatch {
 public:
@@ -46,6 +62,15 @@ private:
         bool operator==(const Snapshot&) const = default;
     };
 
+    // What the last read of a script file found. poll() runs on the host's tick, so a file
+    // whose stamp is settled and unchanged is not opened again: its bytes come from here.
+    struct Cached {
+        FileStamp stamp;
+        bool oversized = false;
+        std::string source;
+        std::size_t seen = 0;
+    };
+
     std::optional<Snapshot> read_snapshot();
 
     std::filesystem::path directory_;
@@ -53,6 +78,12 @@ private:
     std::size_t max_source_bytes_ = default_max_source_bytes;
     std::optional<Snapshot> observed_;
     std::vector<char> read_buffer_;
+    std::map<std::u8string, Cached> cache_;
+    // One file a poll is read whatever its stamp says, in turn: an edit that kept both the
+    // size and the write time is still found, a little later.
+    std::size_t verify_cursor_ = 0;
+    std::size_t scripts_last_poll_ = 0;
+    std::size_t poll_serial_ = 0;
     double until_poll_ = 0;
     bool pending_ = false;
     Unavailable unavailable_ = Unavailable::no;

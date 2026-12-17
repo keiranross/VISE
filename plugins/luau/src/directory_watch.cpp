@@ -1,6 +1,7 @@
 #include "directory_watch.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <utility>
@@ -16,6 +17,7 @@ namespace vise::luau {
 
 namespace {
 constexpr double poll_seconds = 0.25;
+constexpr auto stamp_settle_time = std::chrono::seconds(2);
 constexpr std::size_t min_directory_limit = 64;
 
 std::filesystem::path normalize_watch_directory(std::filesystem::path dir)
@@ -31,6 +33,32 @@ std::filesystem::path normalize_watch_directory(std::filesystem::path dir)
     }
     return dir;
 }
+}
+
+std::optional<FileStamp> read_file_stamp(const std::filesystem::path& path) noexcept
+{
+    try {
+        std::error_code error;
+        const std::filesystem::directory_entry entry(path, error);
+        if (error)
+            return std::nullopt;
+        FileStamp stamp;
+        stamp.size = entry.file_size(error);
+        if (error)
+            return std::nullopt;
+        stamp.modified = entry.last_write_time(error);
+        if (error)
+            return std::nullopt;
+        return stamp;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+bool file_stamp_settled(const FileStamp& stamp) noexcept
+{
+    const auto now = std::filesystem::file_time_type::clock::now();
+    return stamp.modified <= now && now - stamp.modified > stamp_settle_time;
 }
 
 DirectoryWatch::DirectoryWatch(std::filesystem::path directory, std::size_t max_scripts,
@@ -67,7 +95,11 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
     Sources& sources = snapshot.sources;
     std::size_t scanned = 0;
     std::size_t loadable = 0;
+    std::size_t scripts = 0;
     const std::size_t directory_limit = entry_limit();
+    const std::size_t serial = ++poll_serial_;
+    const std::size_t verify_at =
+        scripts_last_poll_ != 0u ? verify_cursor_++ % scripts_last_poll_ : 0u;
     auto& contents = read_buffer_;
     for (; !error && it != end; it.increment(error)) {
         if (++scanned > directory_limit) {
@@ -83,6 +115,36 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
             return std::nullopt;
         if (!std::filesystem::is_regular_file(status))
             continue;
+
+        // The directory entry's own size and write time: no file is opened to learn them.
+        std::u8string name = path.filename().u8string();
+        std::optional<FileStamp> stamp;
+        {
+            std::error_code stamp_error;
+            FileStamp read;
+            read.size = it->file_size(stamp_error);
+            if (!stamp_error)
+                read.modified = it->last_write_time(stamp_error);
+            if (!stamp_error)
+                stamp = read;
+        }
+        const bool verify = scripts++ == verify_at;
+        if (const auto cached = cache_.find(name); cached != cache_.end()) {
+            if (stamp && !verify && cached->second.stamp == *stamp) {
+                cached->second.seen = serial;
+                if (cached->second.oversized) {
+                    snapshot.oversized.insert(std::move(name));
+                    continue;
+                }
+                if (++loadable > max_scripts_)
+                    continue;
+                sources.emplace(std::move(name), cached->second.source);
+                continue;
+            }
+            cache_.erase(cached);
+        }
+        // Kept only when the stamp is settled: a file still being written is read each poll.
+        const bool keep = stamp && file_stamp_settled(*stamp);
         // Reuse the bounded buffer across polls. Empty folders never need it.
         if (contents.empty())
             contents.resize(max_source_bytes_ + 1u);
@@ -122,14 +184,19 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
         if (!read_ok)
             return std::nullopt;
         if (total_read > max_source_bytes_) {
-            snapshot.oversized.insert(path.filename().u8string());
+            if (keep)
+                cache_[name] = Cached{*stamp, true, {}, serial};
+            snapshot.oversized.insert(std::move(name));
             continue;
         }
         // Keep counting past the limit so the log can say how many scripts the folder has.
         if (++loadable > max_scripts_)
             continue;
 
-        sources.emplace(path.filename().u8string(), std::string(contents.data(), total_read));
+        std::string source(contents.data(), total_read);
+        if (keep)
+            cache_[name] = Cached{*stamp, false, source, serial};
+        sources.emplace(std::move(name), std::move(source));
 #else
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open())
@@ -138,17 +205,23 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
         if (file.bad())
             return std::nullopt;
         if (!file.eof() || file.gcount() > static_cast<std::streamsize>(max_source_bytes_)) {
-            snapshot.oversized.insert(path.filename().u8string());
+            if (keep)
+                cache_[name] = Cached{*stamp, true, {}, serial};
+            snapshot.oversized.insert(std::move(name));
             continue;
         }
         // Keep counting past the limit so the log can say how many scripts the folder has.
         if (++loadable > max_scripts_)
             continue;
 
-        sources.emplace(path.filename().u8string(),
-                        std::string(contents.data(), static_cast<std::size_t>(file.gcount())));
+        std::string source(contents.data(), static_cast<std::size_t>(file.gcount()));
+        if (keep)
+            cache_[name] = Cached{*stamp, false, source, serial};
+        sources.emplace(std::move(name), std::move(source));
 #endif
     }
+    scripts_last_poll_ = scripts;
+    std::erase_if(cache_, [serial](const auto& entry) { return entry.second.seen != serial; });
     if (error)
         return std::nullopt;
     if (loadable > max_scripts_) {

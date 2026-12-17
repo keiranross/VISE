@@ -1092,6 +1092,13 @@ using ModuleVersion = std::optional<std::size_t>;
 using ModuleVersions = std::map<std::string, ModuleVersion>;
 constexpr std::size_t max_watched_modules_per_script = 64;
 
+// What the last read of a watched module found, and the file's stamp when it was read.
+struct WatchedModule {
+    std::filesystem::path path;
+    vise::luau::FileStamp stamp;
+    ModuleVersion version;
+};
+
 const char* read_module(const std::filesystem::path& directory, std::string_view name,
                         std::size_t limit, std::string& source, std::string* file_key = nullptr)
 {
@@ -5960,6 +5967,14 @@ struct Runtime {
         // so fixing a newly introduced import retries the edit without losing the live VM.
         ModuleVersions current;
         std::string buffer;
+        // One module a poll is read whatever its stamp says, in turn.
+        std::string verify_key;
+        if (!watched_modules.empty()) {
+            auto pick = watched_modules.begin();
+            std::advance(pick, static_cast<std::ptrdiff_t>(module_verify_cursor++ %
+                                                           watched_modules.size()));
+            verify_key = pick->first;
+        }
         for (const auto& [name, source] : *sources) {
             auto& entry = watched[name];
             const bool running = entry.loaded_source == source;
@@ -5967,9 +5982,8 @@ struct Runtime {
             if (running || rejected_edit) {
                 auto version_for = [&](const std::string& key) {
                     auto [it, inserted] = current.try_emplace(key);
-                    if (inserted && !read_module(directory->directory(), key,
-                                                 limits.max_source_bytes, buffer))
-                        it->second = std::hash<std::string>{}(buffer);
+                    if (inserted)
+                        it->second = module_version(key, key == verify_key, buffer);
                     return it->second;
                 };
                 auto matches = [&](const ModuleVersions& dependencies) {
@@ -6021,7 +6035,34 @@ struct Runtime {
                 entry.rejected_source = std::move(candidate_source);
             }
         }
+        std::erase_if(watched_modules,
+                      [&](const auto& module) { return !current.contains(module.first); });
         directory->accept();
+    }
+
+    // The fingerprint of a module's bytes. Polls run on the host's tick, and a script can
+    // require dozens of modules: one whose stamp is settled and unchanged since it was read
+    // is not opened again. `verify` reads it whatever the stamp says.
+    ModuleVersion module_version(const std::string& key, bool verify, std::string& buffer)
+    {
+        if (const auto known = watched_modules.find(key); known != watched_modules.end()) {
+            if (!verify) {
+                const auto stamp = vise::luau::read_file_stamp(known->second.path);
+                if (stamp && *stamp == known->second.stamp)
+                    return known->second.version;
+            }
+            watched_modules.erase(known);
+        }
+        // The stamp first: a write between the two leaves an old stamp on new bytes, and
+        // the next poll reads the file again.
+        const auto path = vise::luau::resolve_module_path(directory->directory(), key);
+        const auto stamp = path ? vise::luau::read_file_stamp(*path) : std::nullopt;
+        ModuleVersion version;
+        if (!read_module(directory->directory(), key, limits.max_source_bytes, buffer))
+            version = std::hash<std::string>{}(buffer);
+        if (version && stamp && vise::luau::file_stamp_settled(*stamp))
+            watched_modules.emplace(key, WatchedModule{*path, *stamp, version});
+        return version;
     }
 
     // Scripts that are running keep running; new files and edits wait until the folder is usable.
@@ -6174,6 +6215,9 @@ struct Runtime {
     std::optional<vise::luau::DirectoryWatch> directory;
     vise::luau::LuauLimits limits;
     std::map<std::u8string, WatchedScript> watched;
+    // Modules the running scripts required, as last read (module_version()).
+    std::map<std::string, WatchedModule> watched_modules;
+    std::size_t module_verify_cursor = 0;
     // Oversized files already reported; the value is whether a running version was kept.
     std::map<std::u8string, bool> oversized_reported;
 };
@@ -10965,6 +11009,7 @@ VISE_LUAU_WATCH_DIRECTORY(vise_str_view_t directory)
         runtime->queued_storage.set_max_bytes(runtime->limits.max_storage_bytes);
         runtime->directory.emplace(std::move(path), runtime->limits.max_scripts,
                                    runtime->limits.max_source_bytes);
+        runtime->watched_modules.clear();
         return VISE_OK;
     } catch (const std::bad_alloc&) {
         return VISE_ERR_OUT_OF_MEMORY;

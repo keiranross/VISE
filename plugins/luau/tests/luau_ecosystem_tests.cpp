@@ -4934,6 +4934,27 @@ bool module_reload()
     CHECK(std::count(logs.begin(), logs.end(), "consumer init") == 3);
     CHECK(std::count(logs.begin(), logs.end(), "independent init") == 1);
     CHECK(host.logs.tick_failures == 0);
+
+    // A module written long ago is not opened again while its size and write time stay
+    // the same; an edit that changes either still reloads its consumer.
+    const auto long_ago =
+        std::filesystem::file_time_type::clock::now() - std::chrono::seconds(30);
+    CHECK(dir.write("lib/wrapper.luau", "return 'old'"));
+    std::filesystem::last_write_time(dir.path / "lib/wrapper.luau", long_ago);
+    CHECK(poll() && poll());
+    CHECK(host.logs.last_info() == "old");
+    CHECK(poll() && poll() && host.logs.last_info() == "old");
+    CHECK(dir.write("lib/wrapper.luau", "return 'newer'"));
+    std::filesystem::last_write_time(dir.path / "lib/wrapper.luau", long_ago);
+    CHECK(poll() && poll());
+    CHECK(host.logs.last_info() == "newer");
+    // Same size, same write time: found when the module's turn to be read in full comes.
+    CHECK(dir.write("lib/wrapper.luau", "return 'later'"));
+    std::filesystem::last_write_time(dir.path / "lib/wrapper.luau", long_ago);
+    for (int i = 0; i < 8 && host.logs.last_info() != "later"; ++i)
+        CHECK(poll());
+    CHECK(host.logs.last_info() == "later");
+    CHECK(host.logs.tick_failures == 0);
     host.plugin.stop();
     return true;
 }
@@ -6554,6 +6575,33 @@ bool directory_watch_unit_tests()
         CHECK(snapshot != nullptr);
         CHECK(snapshot->size() == 2u);
         CHECK(watch.oversized().empty());
+
+        // A file written long ago is not opened again while its size and write time stay
+        // the same. A change to either is seen on the next poll.
+        const auto long_ago =
+            std::filesystem::file_time_type::clock::now() - std::chrono::seconds(30);
+        CHECK(dir.write("ok.luau", "return 3\n"));
+        std::filesystem::last_write_time(dir.path / "ok.luau", long_ago);
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && snapshot->at(u8"ok.luau") == "return 3\n");
+        CHECK(watch.poll(0.25) == nullptr);
+        CHECK(dir.write("ok.luau", "return 33\n"));
+        std::filesystem::last_write_time(dir.path / "ok.luau", long_ago);
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && snapshot->at(u8"ok.luau") == "return 33\n");
+
+        // Same size and the same old write time: found when the file's turn to be read
+        // in full comes round.
+        CHECK(dir.write("ok.luau", "return 44\n"));
+        std::filesystem::last_write_time(dir.path / "ok.luau", long_ago);
+        bool found = false;
+        for (int i = 0; i < 8 && !found; ++i) {
+            const auto* seen = watch.poll(0.25);
+            found = seen != nullptr && seen->at(u8"ok.luau") == "return 44\n";
+        }
+        CHECK(found);
     }
 
     // 3. Symlinked watch directory must be rejected even with a trailing separator.
