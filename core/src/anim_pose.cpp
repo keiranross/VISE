@@ -1,4 +1,5 @@
 #include <vise/anim_pose.hpp>
+#include <vise/atomic_shared_ptr.hpp>
 
 #include <atomic>
 #include <cmath>
@@ -202,7 +203,7 @@ bool PoseSnapshot::contains_ped(std::uint64_t ped) const noexcept
 }
 
 struct AnimPoseManager::State {
-    std::atomic<std::shared_ptr<const PoseSnapshot::Core>> published;
+    AtomicSharedPtr<const PoseSnapshot::Core> published;
 };
 
 AnimPoseManager::AnimPoseManager() : state_(std::make_unique<State>()) {}

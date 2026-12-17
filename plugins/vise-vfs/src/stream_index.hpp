@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vise/atomic_shared_ptr.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>

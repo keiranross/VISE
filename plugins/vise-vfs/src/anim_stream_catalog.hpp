@@ -795,5 +795,5 @@ private:
     mutable std::shared_mutex mutex_{};
     std::vector<AnimCatalogEntry> entries_{};
     std::atomic<uint64_t> generation_{0u};
-    std::atomic<std::shared_ptr<const AnimCatalogSnapshot>> published_{};
+    vise::AtomicSharedPtr<const AnimCatalogSnapshot> published_{};
 };

@@ -53,6 +53,7 @@ if(BUILD_TESTING)
         tests/vfs_tests.cpp
     )
     target_include_directories(vise_vfs_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/core/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
     )
