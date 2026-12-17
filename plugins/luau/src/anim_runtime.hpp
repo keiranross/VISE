@@ -52,30 +52,34 @@ struct VfsAnimCatalogV1 {
     std::size_t (VISE_CALL* copy_snapshot_json)(char* dst, std::size_t cap) = nullptr;
 };
 
+inline constexpr float kDefaultBlendDurationSec = 0.25f;
+inline constexpr float kMaxLegacyBlendRate = 32.0f;
+
 struct alignas(16) ScriptedAnimParams {
-    uint64_t header = 0u;
-    uint32_t anim_dict_hash = 0u;
-    uint32_t anim_clip_hash = 0u;
-    float blend_in_delta = 4.0f;
-    float blend_out_delta = 4.0f;
-    float playback_rate = 1.0f;
-    int32_t duration_ms = -1;
-    float start_phase = 0.0f;
-    float weight = 1.0f;
-    uint8_t pad_28[0x10]{};
-    uint64_t anim_flags = 0u;
-    uint64_t secondary_flags = 0u;
-    uint64_t ik_control_flags = 0u;
-    uint8_t pad_50[0x08]{};
-    float initial_pos[3]{};
-    uint32_t pad_64 = 0u;
-    float initial_rot[3]{};
-    uint8_t pad_74[0x08]{};
-    uint32_t filter_hash_lo = 0u;
-    uint32_t filter_hash_hi = 0u;
-    uint32_t pad_84 = 0u;
-    uint8_t b_flag = 0u;
-    uint8_t pad_89[7]{};
+    uint64_t header = 0u;              // +0x00: reserved 8-byte header (unread)
+    uint32_t anim_dict_hash = 0u;      // +0x08: JOAAT32 anim dict hash ([r14+0x70])
+    uint32_t anim_clip_hash = 0u;      // +0x0C: JOAAT32 anim clip hash ([r14+0x74])
+    float start_phase = 0.0f;          // +0x10: initial phase [0..1] ([r14+0x78], SetPhase)
+    float playback_rate = 1.0f;        // +0x14: speed multiplier ([r14+0x7C], SetRate)
+    float weight = 1.0f;               // +0x18: blend weight [0..1] ([r14+0x94])
+    uint32_t filter_hash = 0u;         // +0x1C: JOAAT32 bone/frame filter hash ([r14+0xC0], SetFilter)
+    float blend_in_duration = 0.25f;   // +0x20: blend-in duration in seconds ([task+0xA94]/[r14+0xDC])
+    float blend_out_duration = 0.25f;  // +0x24: blend-out duration in seconds ([task+0xA98]/[r14+0xFC])
+    int32_t duration_ms = -1;          // +0x28: duration in ms (-1 = full/loop, [r14+0x1A0])
+    uint8_t pad_2c[0x0C]{};            // +0x2C..+0x37: sync/time flags ([r14+0x1C4]) & extra flags ([task+0x518])
+    uint64_t anim_flags = 0u;          // +0x38: eAnimFlags 64-bit bitfield ([task+0x500])
+    uint64_t secondary_flags = 0u;     // +0x40: secondary anim flags ([task+0x510])
+    uint64_t ik_control_flags = 0u;    // +0x48: eIkControlFlags 64-bit bitfield ([task+0x508])
+    float blend_in_override = -1.0f;   // +0x50: [task+0xAA0]; <0 lets State 0 (0x0111638E) use +0x20
+    uint32_t pad_54 = 0u;              // +0x54: [task+0xAF8]
+    float initial_pos[3]{};            // +0x58: optional world position
+    uint32_t pad_64 = 0u;              // +0x64
+    float initial_rot[3]{};            // +0x68: optional world rotation (degrees)
+    uint32_t pad_74 = 0u;              // +0x74
+    uint32_t facial_clip_hash = 0u;    // +0x78: optional facial clip hash ([r14+0x19C])
+    uint32_t pad_7c[3]{};              // +0x7C..+0x87 (+0x7C -> [r14+0x188])
+    uint8_t b_flag = 0u;               // +0x88: b_use_clip_set (0 = anim dict mode, 1 = clip set mode)
+    uint8_t pad_89[7]{};               // +0x89..+0x8F
 };
 
 static_assert(sizeof(ScriptedAnimParams) == 0x90u, "ScriptedAnimParams must be 0x90 bytes");
@@ -83,19 +87,20 @@ static_assert(alignof(ScriptedAnimParams) == 16u);
 static_assert(offsetof(ScriptedAnimParams, header) == 0x00u);
 static_assert(offsetof(ScriptedAnimParams, anim_dict_hash) == 0x08u);
 static_assert(offsetof(ScriptedAnimParams, anim_clip_hash) == 0x0Cu);
-static_assert(offsetof(ScriptedAnimParams, blend_in_delta) == 0x10u);
-static_assert(offsetof(ScriptedAnimParams, blend_out_delta) == 0x14u);
-static_assert(offsetof(ScriptedAnimParams, playback_rate) == 0x18u);
-static_assert(offsetof(ScriptedAnimParams, duration_ms) == 0x1Cu);
-static_assert(offsetof(ScriptedAnimParams, start_phase) == 0x20u);
-static_assert(offsetof(ScriptedAnimParams, weight) == 0x24u);
+static_assert(offsetof(ScriptedAnimParams, start_phase) == 0x10u);
+static_assert(offsetof(ScriptedAnimParams, playback_rate) == 0x14u);
+static_assert(offsetof(ScriptedAnimParams, weight) == 0x18u);
+static_assert(offsetof(ScriptedAnimParams, filter_hash) == 0x1Cu);
+static_assert(offsetof(ScriptedAnimParams, blend_in_duration) == 0x20u);
+static_assert(offsetof(ScriptedAnimParams, blend_out_duration) == 0x24u);
+static_assert(offsetof(ScriptedAnimParams, duration_ms) == 0x28u);
 static_assert(offsetof(ScriptedAnimParams, anim_flags) == 0x38u);
 static_assert(offsetof(ScriptedAnimParams, secondary_flags) == 0x40u);
 static_assert(offsetof(ScriptedAnimParams, ik_control_flags) == 0x48u);
+static_assert(offsetof(ScriptedAnimParams, blend_in_override) == 0x50u);
 static_assert(offsetof(ScriptedAnimParams, initial_pos) == 0x58u);
 static_assert(offsetof(ScriptedAnimParams, initial_rot) == 0x68u);
-static_assert(offsetof(ScriptedAnimParams, filter_hash_lo) == 0x7Cu);
-static_assert(offsetof(ScriptedAnimParams, filter_hash_hi) == 0x80u);
+static_assert(offsetof(ScriptedAnimParams, facial_clip_hash) == 0x78u);
 static_assert(offsetof(ScriptedAnimParams, b_flag) == 0x88u);
 
 struct AnimPlayOptions {
@@ -224,18 +229,30 @@ struct HashParse {
     return std::clamp(value, lo, hi);
 }
 
+[[nodiscard]] inline float sanitize_blend_duration_sec(float value,
+                                                       float fallback_sec = kDefaultBlendDurationSec) noexcept
+{
+    if (!std::isfinite(value))
+        return fallback_sec;
+    const float mag = std::fabs(value);
+    if (mag > 1.0f)
+        return 1.0f / std::min(mag, kMaxLegacyBlendRate);
+    return mag;
+}
+
 [[nodiscard]] inline ScriptedAnimParams build_scripted_anim_params(uint32_t dict_hash, uint32_t clip_hash,
                                                                    const AnimPlayOptions& opts) noexcept
 {
     ScriptedAnimParams params{};
     params.anim_dict_hash = dict_hash;
     params.anim_clip_hash = clip_hash;
-    params.blend_in_delta = sanitize_unit_float(opts.blend_in, 4.0f, 0.1f, 32.0f);
-    params.blend_out_delta = sanitize_unit_float(opts.blend_out, 4.0f, 0.1f, 32.0f);
-    params.playback_rate = sanitize_unit_float(opts.rate, 1.0f, 0.05f, 8.0f);
-    params.duration_ms = opts.duration_ms;
     params.start_phase = sanitize_unit_float(opts.start_phase, 0.0f, 0.0f, 1.0f);
+    params.playback_rate = sanitize_unit_float(opts.rate, 1.0f, 0.05f, 8.0f);
     params.weight = sanitize_unit_float(opts.weight, 1.0f, 0.0f, 1.0f);
+    params.filter_hash = opts.filter_hash_lo;
+    params.blend_in_duration = sanitize_blend_duration_sec(opts.blend_in);
+    params.blend_out_duration = sanitize_blend_duration_sec(opts.blend_out);
+    params.duration_ms = opts.duration_ms;
     uint64_t flags = opts.extra_flags;
     if (opts.loop)
         flags |= kFlagLoop;
@@ -252,8 +269,7 @@ struct HashParse {
     params.anim_flags = flags;
     params.secondary_flags = opts.secondary_flags;
     params.ik_control_flags = opts.ik_flags;
-    params.filter_hash_lo = opts.filter_hash_lo;
-    params.filter_hash_hi = opts.filter_hash_hi;
+    params.blend_in_override = -1.0f;
     params.initial_pos[0] = std::isfinite(opts.pos[0]) ? opts.pos[0] : 0.0f;
     params.initial_pos[1] = std::isfinite(opts.pos[1]) ? opts.pos[1] : 0.0f;
     params.initial_pos[2] = std::isfinite(opts.pos[2]) ? opts.pos[2] : 0.0f;

@@ -122,6 +122,12 @@ def _walk_buckets(b, size, base_off, count, what):
             _need(b, node, 0x18, f"{what} node")
             key = _u32(b, node)
             pad = _u32(b, node + 4)
+            expected_slot = (((pad << 32) | key) % count) if count else 0
+            if slot != expected_slot:
+                raise Invalid(
+                    f"{what} node key=0x{key:08X} pad=0x{pad:08X} is in bucket {slot}, "
+                    f"expected bucket {expected_slot} (((pad<<32)|key) % {count})"
+                )
             obj = _ptr(b, node + 8, size, f"{what} node object", 0)
             if obj is None:
                 raise Invalid(f"{what} node at 0x{node:X} has a null object")
@@ -310,6 +316,12 @@ def _clip(b, size, off):
     kind = _u32(b, off + 0x20)
     if kind != 2:
         raise Invalid(f"clip at 0x{off:X} kind {kind} is not 2")
+    tags = _ptr(b, off + 0x40, size, "clip crTags", 0x28)
+    if tags is None:
+        raise Invalid(f"clip at 0x{off:X} +0x40 crTags pointer is null (playback at 0x021365CF crashes)")
+    props = _ptr(b, off + 0x48, size, "clip crProperties", 0x28)
+    if props is None:
+        raise Invalid(f"clip at 0x{off:X} +0x48 crProperties pointer is null")
     name = _cstr(b, _ptr(b, off + 0x28, size, "clip name"))
     parts_n = _u16(b, off + 0x70)
     parts_p = _ptr(b, off + 0x68, size, "clip parts", 0x18 * parts_n if parts_n else 0)

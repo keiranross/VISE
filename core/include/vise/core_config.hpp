@@ -25,6 +25,7 @@ inline constexpr uint32_t text_label_max_overrides_upper = 1024u;
 inline constexpr uint32_t text_label_default_store_kib = 256u;
 inline constexpr uint32_t text_label_min_store_kib = 64u;
 inline constexpr uint32_t text_label_max_store_kib = 1024u;
+inline constexpr uint16_t dev_bridge_default_port = 19660u;
 
 struct CoreConfig {
     uint32_t tick_hz = 60;
@@ -45,6 +46,10 @@ struct CoreConfig {
     std::string profiles_dir = "profiles";
     std::string plugins_dir = "plugins";
     std::string scripts_dir = "scripts";
+    // Opt-in loopback-only DevBridge HTTP/JSON debug daemon ([dev_bridge]).
+    bool dev_bridge_enabled = false;
+    uint16_t dev_bridge_port = dev_bridge_default_port;
+    std::string dev_bridge_token;
 };
 
 struct CoreConfigResult {
@@ -56,5 +61,6 @@ struct CoreConfigResult {
 
 CoreConfigResult parse_core_config(std::string_view ini_text);
 CoreConfigResult load_core_config_file(const std::filesystem::path& path);
+void apply_dev_bridge_env_overrides(CoreConfig& config);
 
 } // namespace vise::core

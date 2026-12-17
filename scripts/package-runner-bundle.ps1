@@ -34,6 +34,12 @@ param(
 
     [switch]$IncludeViceHook = $true,
 
+    # Optional upstream Kerosene archive to sanitize and pack as optional/kerosene.zip.
+    [string]$KeroseneZip = '',
+
+    # Optional tag label recorded in vise-bundle.json (defaults to packaging/kerosene.json tag).
+    [string]$KeroseneTag = '',
+
     # Used by package-kelvaroq-bundle.ps1 for script-hook installs.
     [switch]$Kelvaroq
 )
@@ -164,6 +170,91 @@ $includeMenuBool     = [bool]$IncludeMenu
 $includeVfsBool      = [bool]$IncludeVfs
 $includeMnkBool      = [bool]$IncludeMnk
 $includeViceHookBool = [bool]$IncludeViceHook
+$bundledKeroseneVersion = ''
+
+function New-SanitizedKerosenePayload {
+    param([Parameter(Mandatory = $true)][string]$ZipPath)
+
+    if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
+        throw "Kerosene archive not found at '$ZipPath'."
+    }
+
+    $srcZip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    $selected = [System.Collections.Generic.List[object]]::new()
+    $licenseBytes = $null
+    $hasAsi = $false
+    try {
+        foreach ($entry in $srcZip.Entries) {
+            $norm = ($entry.FullName -replace '\\', '/').TrimStart('/')
+            if ([string]::IsNullOrWhiteSpace($norm) -or $norm.EndsWith('/')) { continue }
+            if ($norm -match '[:\x00-\x1f]|(^|/)(\.{1,2})(/|$)|//|[. ](/|$)') { continue }
+
+            $leaf = $norm.Substring($norm.LastIndexOf('/') + 1)
+            if ($leaf -in @('ViceHook.dll', 'xinput1_4.dll', 'SDL3.dll')) { continue }
+
+            $targetRel = ''
+            $isAsi = $false
+            if ($norm -imatch '^(?:[^/]+/)?mods/Kerosene\.asi$' -or $norm -ieq 'Kerosene.asi') {
+                $targetRel = 'mods/Kerosene.asi'
+                $isAsi = $true
+            } elseif ($norm -imatch '^(?:[^/]+/)?mods/Kerosene/(.+)$' -or $norm -imatch '^Kerosene/(.+)$') {
+                $sub = $Matches[1]
+                if ([string]::IsNullOrWhiteSpace($sub) -or
+                    $sub -match '(^|/)(\.data|updater)(/|$)' -or
+                    $sub -imatch '^update\.(bat|sh)$') {
+                    continue
+                }
+                $targetRel = "mods/Kerosene/$sub"
+            } elseif ($norm -imatch '^(?:[^/]+/)?licenses/Kerosene-LICENSE\.txt$') {
+                $licenseBytes = Read-ZipEntryBytes -Entry $entry
+                $targetRel = 'licenses/Kerosene-LICENSE.txt'
+            } else {
+                continue
+            }
+
+            $entryBytes = Read-ZipEntryBytes -Entry $entry
+            if ($isAsi) {
+                Assert-PeX64Bytes -Bytes $entryBytes -Label "Kerosene binary '$($entry.FullName)'"
+                $hasAsi = $true
+            }
+            $selected.Add([PSCustomObject]@{
+                RelPath = $targetRel
+                Bytes   = $entryBytes
+            })
+        }
+    } finally {
+        $srcZip.Dispose()
+    }
+
+    if (-not $hasAsi) {
+        throw "Kerosene archive '$ZipPath' does not contain mods/Kerosene.asi."
+    }
+
+    $ms = [System.IO.MemoryStream]::new()
+    try {
+        $outZip = [System.IO.Compression.ZipArchive]::new($ms, [System.IO.Compression.ZipArchiveMode]::Create, $true)
+        try {
+            foreach ($item in ($selected | Sort-Object -Property RelPath)) {
+                $outEntry = $outZip.CreateEntry($item.RelPath, [System.IO.Compression.CompressionLevel]::Optimal)
+                $outStream = $outEntry.Open()
+                try {
+                    $outStream.Write($item.Bytes, 0, $item.Bytes.Length)
+                } finally {
+                    $outStream.Dispose()
+                }
+            }
+        } finally {
+            $outZip.Dispose()
+        }
+        return [PSCustomObject]@{
+            ZipBytes     = $ms.ToArray()
+            LicenseBytes = $licenseBytes
+            EntryCount   = $selected.Count
+        }
+    } finally {
+        $ms.Dispose()
+    }
+}
 
 $viseIniText = @(
     '[vise]'
@@ -475,6 +566,41 @@ if (-not $Kelvaroq) {
         Bytes      = $null
         IsPeX64    = $false
     })
+    if (-not [string]::IsNullOrWhiteSpace($KeroseneZip)) {
+        $resolvedKeroseneZip = if ([System.IO.Path]::IsPathRooted($KeroseneZip)) {
+            [System.IO.Path]::GetFullPath($KeroseneZip)
+        } else {
+            [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $KeroseneZip))
+        }
+        $kerosenePayload = New-SanitizedKerosenePayload -ZipPath $resolvedKeroseneZip
+        $items.Add([PSCustomObject]@{
+            RelPath    = 'optional/kerosene.zip'
+            SourcePath = $null
+            Bytes      = $kerosenePayload.ZipBytes
+            IsPeX64    = $false
+        })
+        if ($null -ne $kerosenePayload.LicenseBytes) {
+            $items.Add([PSCustomObject]@{
+                RelPath    = 'licenses/Kerosene.txt'
+                SourcePath = $null
+                Bytes      = $kerosenePayload.LicenseBytes
+                IsPeX64    = $false
+            })
+        }
+        $bundledKeroseneVersion = $KeroseneTag.Trim()
+        if ([string]::IsNullOrWhiteSpace($bundledKeroseneVersion)) {
+            $kManifestPath = Join-Path $RepoRoot 'packaging/kerosene.json'
+            if (Test-Path -LiteralPath $kManifestPath -PathType Leaf) {
+                $kMeta = Get-Content -LiteralPath $kManifestPath -Raw | ConvertFrom-Json
+                if ($null -ne $kMeta -and $kMeta.PSObject.Properties['tag']) {
+                    $bundledKeroseneVersion = [string]$kMeta.tag
+                }
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($bundledKeroseneVersion)) {
+            $bundledKeroseneVersion = 'bundled'
+        }
+    }
 }
 $items.Add([PSCustomObject]@{
     RelPath    = 'vise.ini'
@@ -597,6 +723,13 @@ $bundleManifestText = @(
     '  "core_library": "vise_core.dll",'
     "  `"compat_libraries`": $compatLibrariesJson,"
     "  `"bundled_plugins`": $bundledPluginsJson,"
+    if (-not [string]::IsNullOrWhiteSpace($bundledKeroseneVersion)) {
+        $escapedKVer = $bundledKeroseneVersion.Replace('\', '\\').Replace('"', '\"')
+        '  "bundled_kerosene": {'
+        '    "archive": "optional/kerosene.zip",'
+        "    `"version`": `"$escapedKVer`""
+        '  },'
+    }
     "  `"preserved_user_files`": $preservedUserFilesJson"
     '}'
 ) -join "`n"

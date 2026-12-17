@@ -27,6 +27,7 @@
 #include <atomic>
 #include <bit>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -59,6 +60,7 @@
 #endif
 #include <windows.h>
 #else
+#include <condition_variable>
 #include <mutex>
 #include <pthread.h>
 #endif
@@ -277,6 +279,15 @@ std::uint64_t current_thread_token() noexcept
 }
 
 std::atomic<std::uint64_t> g_next_spawn_owner_id{1u};
+std::atomic<std::uint64_t> g_next_pose_owner_id{1u};
+
+constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
+
+[[nodiscard]] bool pose_api_usable(const vise_anim_pose_api_v1* api) noexcept
+{
+    return api && api->ctx && api->size >= sizeof(vise_anim_pose_api_v1) && api->set_override &&
+           api->clear_ped && api->clear_owner && api->is_hook_active;
+}
 // 0 is a text_set claim that has not been committed yet. Live scripts start at 1.
 std::atomic<std::uint64_t> g_next_text_owner_id{1u};
 
@@ -311,6 +322,525 @@ private:
     LightweightMutex& mutex_;
     bool acquired_;
 };
+
+constexpr std::size_t kDevEvalMaxJsonBytes = 1024u * 1024u;
+constexpr std::size_t kDevEvalMaxDepth = 12u;
+constexpr std::size_t kDevEvalMaxNodes = 4096u;
+constexpr std::size_t kDevEvalMaxStringBytes = 64u * 1024u;
+constexpr std::size_t kDevEvalMaxPrints = 256u;
+constexpr std::size_t kDevEvalMaxPrintLineBytes = 4096u;
+constexpr std::size_t kDevEvalMaxPrintTotalBytes = 256u * 1024u;
+constexpr std::size_t kDevEvalMaxErrorBytes = 4096u;
+constexpr uint32_t kDevEvalDefaultTimeoutMs = 2000u;
+constexpr uint32_t kDevEvalMinTimeoutMs = 50u;
+constexpr uint32_t kDevEvalMaxTimeoutMs = 10000u;
+constexpr std::size_t kDevEvalMaxQueuedJobs = 32u;
+
+std::size_t valid_utf8_seq_len(std::string_view text, std::size_t pos) noexcept
+{
+    const auto b0 = static_cast<unsigned char>(text[pos]);
+    if (b0 < 0x80u)
+        return 1u;
+    const std::size_t rem = text.size() - pos;
+    if (b0 >= 0xC2u && b0 <= 0xDFu && rem >= 2u) {
+        const auto b1 = static_cast<unsigned char>(text[pos + 1u]);
+        if ((b1 & 0xC0u) == 0x80u)
+            return 2u;
+        return 0u;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu && rem >= 3u) {
+        const auto b1 = static_cast<unsigned char>(text[pos + 1u]);
+        const auto b2 = static_cast<unsigned char>(text[pos + 2u]);
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u)
+            return 0u;
+        if (b0 == 0xE0u && b1 < 0xA0u)
+            return 0u;
+        if (b0 == 0xEDu && b1 >= 0xA0u)
+            return 0u; // UTF-16 surrogates are invalid UTF-8
+        return 3u;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u && rem >= 4u) {
+        const auto b1 = static_cast<unsigned char>(text[pos + 1u]);
+        const auto b2 = static_cast<unsigned char>(text[pos + 2u]);
+        const auto b3 = static_cast<unsigned char>(text[pos + 3u]);
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u)
+            return 0u;
+        if (b0 == 0xF0u && b1 < 0x90u)
+            return 0u;
+        if (b0 == 0xF4u && b1 > 0x8Fu)
+            return 0u;
+        return 4u;
+    }
+    return 0u;
+}
+
+void dev_json_append_string(std::string& out, std::string_view text,
+                            std::size_t max_string_bytes = kDevEvalMaxStringBytes)
+{
+    static constexpr char hex[] = "0123456789abcdef";
+    const bool truncated = text.size() > max_string_bytes;
+    const std::string_view slice = truncated ? text.substr(0u, max_string_bytes) : text;
+    out.push_back('"');
+    for (std::size_t i = 0u; i < slice.size();) {
+        const auto ch = static_cast<unsigned char>(slice[i]);
+        switch (ch) {
+        case '"':
+            out.append("\\\"");
+            ++i;
+            break;
+        case '\\':
+            out.append("\\\\");
+            ++i;
+            break;
+        case '\b':
+            out.append("\\b");
+            ++i;
+            break;
+        case '\f':
+            out.append("\\f");
+            ++i;
+            break;
+        case '\n':
+            out.append("\\n");
+            ++i;
+            break;
+        case '\r':
+            out.append("\\r");
+            ++i;
+            break;
+        case '\t':
+            out.append("\\t");
+            ++i;
+            break;
+        default:
+            if (ch < 0x20u) {
+                const char esc[6] = {'\\', 'u', '0', '0', hex[(ch >> 4u) & 0x0Fu], hex[ch & 0x0Fu]};
+                out.append(esc, sizeof(esc));
+                ++i;
+            } else if (ch < 0x80u) {
+                out.push_back(static_cast<char>(ch));
+                ++i;
+            } else {
+                const std::size_t seq = valid_utf8_seq_len(slice, i);
+                if (seq > 0u) {
+                    out.append(slice.data() + i, seq);
+                    i += seq;
+                } else {
+                    const char esc[6] = {'\\', 'u', '0', '0', hex[(ch >> 4u) & 0x0Fu],
+                                         hex[ch & 0x0Fu]};
+                    out.append(esc, sizeof(esc));
+                    ++i;
+                }
+            }
+            break;
+        }
+    }
+    if (truncated)
+        out.append("...");
+    out.push_back('"');
+}
+
+void dev_json_append_uint64(std::string& out, std::uint64_t val)
+{
+    char buf[32]{};
+    const auto res = std::to_chars(buf, buf + sizeof(buf), val);
+    if (res.ec == std::errc{})
+        out.append(buf, static_cast<std::size_t>(res.ptr - buf));
+    else
+        out.push_back('0');
+}
+
+void dev_json_append_number(std::string& out, double num)
+{
+    if (std::isnan(num)) {
+        out.append("\"NaN\"");
+        return;
+    }
+    if (std::isinf(num)) {
+        out.append(num < 0.0 ? "\"-Infinity\"" : "\"Infinity\"");
+        return;
+    }
+    if (num == 0.0)
+        num = 0.0;
+    constexpr double kMaxExactInt = 9007199254740992.0; // 2^53
+    if (std::trunc(num) == num && num >= -kMaxExactInt && num <= kMaxExactInt) {
+        const auto iv = static_cast<std::int64_t>(num);
+        char buf[32]{};
+        const auto res = std::to_chars(buf, buf + sizeof(buf), iv);
+        if (res.ec == std::errc{}) {
+            out.append(buf, static_cast<std::size_t>(res.ptr - buf));
+            return;
+        }
+    }
+    char buf[64]{};
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+    const auto res = std::to_chars(buf, buf + sizeof(buf), num);
+    if (res.ec == std::errc{}) {
+        out.append(buf, static_cast<std::size_t>(res.ptr - buf));
+        return;
+    }
+#endif
+    const int written = std::snprintf(buf, sizeof(buf), "%.17g", num);
+    if (written > 0 && static_cast<std::size_t>(written) < sizeof(buf)) {
+        for (int i = 0; i < written; ++i) {
+            if (buf[i] == ',')
+                buf[i] = '.';
+        }
+        out.append(buf, static_cast<std::size_t>(written));
+    } else {
+        out.append("null");
+    }
+}
+
+void dev_json_append_lua_value(lua_State* vm, int idx, std::string& out, std::size_t depth,
+                               std::size_t& nodes, std::vector<const void*>& active_tables)
+{
+    if (out.size() >= kDevEvalMaxJsonBytes) {
+        out.append("\"<truncated>\"");
+        return;
+    }
+    if (++nodes > kDevEvalMaxNodes) {
+        out.append("\"<truncated>\"");
+        return;
+    }
+    const int abs_idx = lua_absindex(vm, idx);
+    const int tp = lua_type(vm, abs_idx);
+    switch (tp) {
+    case LUA_TNONE:
+    case LUA_TNIL:
+        out.append("null");
+        return;
+    case LUA_TBOOLEAN:
+        out.append(lua_toboolean(vm, abs_idx) != 0 ? "true" : "false");
+        return;
+    case LUA_TNUMBER:
+        dev_json_append_number(out, lua_tonumber(vm, abs_idx));
+        return;
+    case LUA_TSTRING: {
+        std::size_t len = 0u;
+        const char* text = lua_tolstring(vm, abs_idx, &len);
+        dev_json_append_string(out, std::string_view(text ? text : "", len));
+        return;
+    }
+    case LUA_TVECTOR: {
+        const float* v = lua_tovector(vm, abs_idx);
+        if (!v) {
+            out.append("null");
+            return;
+        }
+        out.push_back('[');
+        dev_json_append_number(out, static_cast<double>(v[0]));
+        out.push_back(',');
+        dev_json_append_number(out, static_cast<double>(v[1]));
+        out.push_back(',');
+        dev_json_append_number(out, static_cast<double>(v[2]));
+        out.push_back(']');
+        return;
+    }
+    case LUA_TBUFFER: {
+        std::size_t len = 0u;
+        (void)lua_tobuffer(vm, abs_idx, &len);
+        out.append("\"<buffer:");
+        dev_json_append_uint64(out, static_cast<std::uint64_t>(len));
+        out.append(" bytes>\"");
+        return;
+    }
+    case LUA_TTABLE: {
+        if (depth >= kDevEvalMaxDepth) {
+            out.append("\"<max depth>\"");
+            return;
+        }
+        const void* ptr = lua_topointer(vm, abs_idx);
+        if (ptr != nullptr &&
+            std::find(active_tables.begin(), active_tables.end(), ptr) != active_tables.end()) {
+            out.append("\"<cycle>\"");
+            return;
+        }
+        if (!lua_checkstack(vm, 6)) {
+            out.append("\"<stack limit>\"");
+            return;
+        }
+        struct ActiveGuard {
+            std::vector<const void*>& stack;
+            bool pushed = false;
+            ActiveGuard(std::vector<const void*>& s, const void* p) : stack(s)
+            {
+                if (p != nullptr) {
+                    stack.push_back(p);
+                    pushed = true;
+                }
+            }
+            ~ActiveGuard()
+            {
+                if (pushed)
+                    stack.pop_back();
+            }
+        } guard(active_tables, ptr);
+
+        bool all_array_indices = true;
+        std::size_t count = 0u;
+        std::size_t max_index = 0u;
+        lua_pushnil(vm);
+        while (lua_next(vm, abs_idx) != 0) {
+            ++count;
+            if (all_array_indices) {
+                if (lua_type(vm, -2) == LUA_TNUMBER) {
+                    const double k = lua_tonumber(vm, -2);
+                    if (std::isfinite(k) && std::trunc(k) == k && k >= 1.0 &&
+                        k <= static_cast<double>(kDevEvalMaxNodes)) {
+                        const auto iv = static_cast<std::size_t>(k);
+                        if (iv > max_index)
+                            max_index = iv;
+                    } else {
+                        all_array_indices = false;
+                    }
+                } else {
+                    all_array_indices = false;
+                }
+            }
+            lua_pop(vm, 1);
+            if (count > kDevEvalMaxNodes)
+                break;
+        }
+
+        if (count == 0u) {
+            out.append("{}");
+            return;
+        }
+
+        if (all_array_indices && max_index == count) {
+            out.push_back('[');
+            for (std::size_t i = 0u; i < count; ++i) {
+                if (i > 0u)
+                    out.push_back(',');
+                if (out.size() >= kDevEvalMaxJsonBytes || nodes >= kDevEvalMaxNodes) {
+                    out.append("\"<truncated>\"");
+                    break;
+                }
+                lua_rawgeti(vm, abs_idx, static_cast<int>(i + 1u));
+                dev_json_append_lua_value(vm, -1, out, depth + 1u, nodes, active_tables);
+                lua_pop(vm, 1);
+            }
+            out.push_back(']');
+            return;
+        }
+
+        struct TableField {
+            std::string key;
+            int key_ref = LUA_NOREF;
+        };
+        std::vector<TableField> fields;
+        fields.reserve(std::min(count, kDevEvalMaxNodes));
+        lua_pushnil(vm);
+        while (lua_next(vm, abs_idx) != 0) {
+            TableField field;
+            const int kt = lua_type(vm, -2);
+            if (kt == LUA_TSTRING) {
+                std::size_t klen = 0u;
+                const char* ks = lua_tolstring(vm, -2, &klen);
+                field.key.assign(ks ? ks : "", std::min(klen, kDevEvalMaxStringBytes));
+            } else if (kt == LUA_TNUMBER) {
+                dev_json_append_number(field.key, lua_tonumber(vm, -2));
+            } else if (kt == LUA_TBOOLEAN) {
+                field.key = lua_toboolean(vm, -2) != 0 ? "true" : "false";
+            } else {
+                field.key = std::string("<") + lua_typename(vm, kt) + ">";
+            }
+            field.key_ref = lua_ref(vm, -2);
+            fields.push_back(std::move(field));
+            lua_pop(vm, 1);
+            if (fields.size() >= kDevEvalMaxNodes) {
+                lua_pop(vm, 1);
+                break;
+            }
+        }
+        std::sort(fields.begin(), fields.end(),
+                  [](const TableField& a, const TableField& b) { return a.key < b.key; });
+
+        out.push_back('{');
+        bool first = true;
+        for (const auto& field : fields) {
+            if (out.size() >= kDevEvalMaxJsonBytes || nodes >= kDevEvalMaxNodes)
+                break;
+            if (!first)
+                out.push_back(',');
+            first = false;
+            dev_json_append_string(out, field.key);
+            out.push_back(':');
+            lua_getref(vm, field.key_ref);
+            lua_rawget(vm, abs_idx);
+            dev_json_append_lua_value(vm, -1, out, depth + 1u, nodes, active_tables);
+            lua_pop(vm, 1);
+        }
+        for (const auto& field : fields)
+            lua_unref(vm, field.key_ref);
+        out.push_back('}');
+        return;
+    }
+    default:
+        out.append("\"<");
+        out.append(lua_typename(vm, tp));
+        out.append(">\"");
+        return;
+    }
+}
+
+vise_status_t write_dev_json_out(std::string_view json, char* out_json, size_t out_cap,
+                                 size_t* out_len) noexcept
+{
+    if (!out_json && out_cap != 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!out_json && !out_len)
+        return VISE_ERR_INVALID_ARG;
+    const std::size_t required = json.size() + 1u;
+    if (!out_json || out_cap < required) {
+        if (out_len)
+            *out_len = required;
+        return VISE_ERR_OUT_OF_MEMORY;
+    }
+    if (!json.empty())
+        std::memcpy(out_json, json.data(), json.size());
+    out_json[json.size()] = '\0';
+    if (out_len)
+        *out_len = json.size();
+    return VISE_OK;
+}
+
+struct DevEvalJob {
+    std::string code;
+    bool done = false;
+    bool cancelled = false;
+    bool ok = false;
+    std::string result_json = "null";
+    std::vector<std::string> prints;
+    std::string error;
+    double elapsed_ms = 0.0;
+};
+
+struct DevReloadJob {
+    bool done = false;
+    bool ok = false;
+    std::size_t reloaded = 0u;
+    std::string message;
+};
+
+// Synchronizes DevBridge requests with Runtime::tick. Uses SRWLOCK + CONDITION_VARIABLE on
+// Windows so vise-luau.asi keeps strictly KERNEL32.dll-only static imports.
+struct DevBridgeState {
+    DevBridgeState() noexcept
+    {
+#ifdef _WIN32
+        ::InitializeSRWLock(&lock);
+        ::InitializeConditionVariable(&cv);
+#endif
+    }
+
+    void lock_state() noexcept
+    {
+#ifdef _WIN32
+        ::AcquireSRWLockExclusive(&lock);
+#else
+        lock.lock();
+#endif
+    }
+
+    void unlock_state() noexcept
+    {
+#ifdef _WIN32
+        ::ReleaseSRWLockExclusive(&lock);
+#else
+        lock.unlock();
+#endif
+    }
+
+    void wake_all() noexcept
+    {
+#ifdef _WIN32
+        ::WakeAllConditionVariable(&cv);
+#else
+        cv.notify_all();
+#endif
+    }
+
+    bool wait_until_done(const bool& done_flag, uint32_t timeout_ms) noexcept
+    {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+#ifdef _WIN32
+        ::AcquireSRWLockExclusive(&lock);
+        while (!done_flag) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+                break;
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            const DWORD wait_ms =
+                remaining <= 0 ? 1u : static_cast<DWORD>(std::min<long long>(remaining, 10000LL));
+            (void)::SleepConditionVariableSRW(&cv, &lock, wait_ms, 0u);
+        }
+        const bool finished = done_flag;
+        ::ReleaseSRWLockExclusive(&lock);
+        return finished;
+#else
+        std::unique_lock<std::mutex> guard(lock);
+        return cv.wait_until(guard, deadline, [&]() { return done_flag; });
+#endif
+    }
+
+#ifdef _WIN32
+    SRWLOCK lock = SRWLOCK_INIT;
+    CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
+#else
+    std::mutex lock;
+    std::condition_variable cv;
+#endif
+    std::vector<std::shared_ptr<DevEvalJob>> eval_queue;
+    std::vector<std::shared_ptr<DevReloadJob>> reload_queue;
+    bool force_reload_pending = false;
+    bool shutdown = false;
+};
+
+std::string build_dev_eval_json(bool ok, std::string_view result_json,
+                                const std::vector<std::string>& prints, std::string_view error,
+                                double elapsed_ms)
+{
+    std::string out;
+    out.reserve(128u + result_json.size() + error.size());
+    out.append("{\"ok\":");
+    out.append(ok ? "true" : "false");
+    out.append(",\"result\":");
+    out.append(result_json.empty() ? "null" : result_json);
+    out.append(",\"prints\":[");
+    for (std::size_t i = 0u; i < prints.size(); ++i) {
+        if (i > 0u)
+            out.push_back(',');
+        dev_json_append_string(out, prints[i], kDevEvalMaxPrintLineBytes);
+    }
+    out.append("],\"error\":");
+    dev_json_append_string(out, error, kDevEvalMaxErrorBytes);
+    out.append(",\"elapsed_ms\":");
+    const double rounded_ms =
+        (std::isfinite(elapsed_ms) && elapsed_ms >= 0.0)
+            ? std::round(elapsed_ms * 1000.0) / 1000.0
+            : 0.0;
+    dev_json_append_number(out, rounded_ms);
+    out.push_back('}');
+    return out;
+}
+
+std::string build_dev_reload_json(bool ok, std::size_t reloaded, std::string_view message)
+{
+    std::string out;
+    out.reserve(96u + message.size());
+    out.append("{\"ok\":");
+    out.append(ok ? "true" : "false");
+    out.append(",\"reloaded\":");
+    dev_json_append_uint64(out, static_cast<std::uint64_t>(reloaded));
+    out.append(",\"message\":");
+    dev_json_append_string(out, message, kDevEvalMaxErrorBytes);
+    out.push_back('}');
+    return out;
+}
 
 // Case-insensitive ASCII Jenkins One-At-A-Time hash (RAGE engine convention).
 uint32_t compute_joaat(std::string_view text) noexcept
@@ -1249,6 +1779,7 @@ public:
         hud_handlers_.fill(LUA_NOREF);
         unload_handlers_.fill(LUA_NOREF);
         spawn_owner_id_ = g_next_spawn_owner_id.fetch_add(1u, std::memory_order_relaxed);
+        pose_owner_id_ = g_next_pose_owner_id.fetch_add(1u, std::memory_order_relaxed);
         text_owner_id_ = g_next_text_owner_id.fetch_add(1u, std::memory_order_relaxed);
         if (shared_storage) {
             storage_ = shared_storage;
@@ -1270,6 +1801,7 @@ public:
         release_spawn_entries();
         release_owned_canvases();
         release_anim_resources();
+        release_pose_overrides();
         // Sounds started while loading, by a script whose load then failed.
         vise::luau::spatial_stop_all(this);
         if (event_bus_)
@@ -1284,6 +1816,10 @@ public:
     enum class UnloadReason { reload, removed, shutdown };
 
     bool load(const std::string& source, const char* chunk = "=offline Luau");
+    bool dev_eval(std::string_view code, std::string& out_result_json,
+                  std::vector<std::string>& out_prints, std::string& out_error);
+    std::size_t memory_bytes() const noexcept { return used_; }
+    const std::string& last_error() const noexcept { return last_error_; }
 
     // What a refused allocation is reported as: the budget, and where it is set.
     std::string memory_budget_message() const
@@ -1307,13 +1843,16 @@ public:
     void release_gameui_entries() noexcept;
     void release_gameui_text_keys() noexcept;
     void release_gameui_text_sets() noexcept;
+    void release_gameui_settings_sections() noexcept;
     void release_gameui_settings_rows() noexcept;
+    void release_owned_notices() noexcept;
     void release_gameui_pictures() noexcept;
     // `teardown` drops a handle even when clear returns false: the script is
     // going away and nothing will retry it. Unload keeps a failed handle so the
     // destructor can try once more.
     void release_owned_subtitles(bool teardown) noexcept;
     void release_anim_resources() noexcept;
+    void release_pose_overrides() noexcept;
     bool hold_gameui_picture(const vise_gameui_api_v1& bridge, uint64_t key) noexcept;
     bool outside_tick() const noexcept { return loading_ || (!current_ && !in_tick_event_); }
     void release_spawn_entries() noexcept;
@@ -1447,6 +1986,7 @@ private:
                           std::size_t new_size) noexcept;
     static void interrupt(lua_State*, int gc);
     static int install_api(lua_State*);
+    static int dev_eval_print(lua_State*);
     static int require_module(lua_State*);
     static int log(lua_State*);
     static int register_tick(lua_State*);
@@ -1492,6 +2032,11 @@ private:
     static int anim_stop(lua_State*);
     static int anim_is_playing(lua_State*);
     static int anim_list_custom(lua_State*);
+    static int anim_pose_set(lua_State*);
+    static int anim_pose_clear(lua_State*);
+    static int anim_pose_clear_all(lua_State*);
+    static int anim_pose_is_available(lua_State*);
+    static const vise_anim_pose_api_v1* pose_api(lua_State* vm);
     static int native_interface_call(lua_State*);
     static int memory_read(lua_State*);
     static int memory_read_string(lua_State*);
@@ -1727,6 +2272,8 @@ private:
     int clip_stack_depth_ = 0;
     int clip_stack_floor_ = 0;
     std::vector<uint32_t> owned_canvases_;
+    // Notice and raw HUD message ids. Both are taken down with notice_cancel.
+    std::vector<uint32_t> owned_notices_;
     std::vector<uint32_t> owned_prompts_;
     std::vector<uint32_t> owned_pause_rows_;
     std::vector<uint32_t> owned_groups_;
@@ -1766,6 +2313,9 @@ private:
         uint32_t id = 0u;
     };
     std::vector<OwnedSettingsRow> owned_settings_rows_;
+    // Settings sections this script added. The core keeps one live section;
+    // unload removes whichever of these ids is still that section.
+    std::vector<uint32_t> owned_settings_sections_;
     std::vector<uint64_t> texture_sets_used_; // game texture sets this script asked for
     vise_status_t release_texture_set(uint64_t key, bool discard) noexcept;
     std::map<uint32_t, uint32_t> gameui_text_keys_;
@@ -1825,12 +2375,16 @@ private:
         Script* owner = nullptr;
     };
     uint64_t spawn_owner_id_ = 0u;
+    uint64_t pose_owner_id_ = 0u;
     uint64_t next_spawn_token_ = 1u;
     bool in_spawn_filter_ = false;
     std::vector<std::unique_ptr<SpawnFilterEntry>> spawn_filters_;
     std::map<std::string, int> module_cache_;         // by the name passed to require()
     std::map<std::string, int> module_file_cache_;    // by the module file (see read_module)
     std::vector<std::string> module_loading_stack_;   // module files being loaded
+    std::string last_error_;
+    std::vector<std::string>* dev_eval_prints_ = nullptr;
+    std::size_t dev_eval_print_bytes_ = 0u;
 };
 
 std::size_t EventBus::emit(Script* emitter, std::string_view name,
@@ -1885,7 +2439,10 @@ void* Script::allocate(void* userdata, void* block, std::size_t old_size,
                        std::size_t new_size) noexcept
 {
     auto& self = *static_cast<Script*>(userdata);
-    const auto retained = self.used_ - (block ? old_size : 0);
+    // A bad old_size must not wrap used_ and pin the script over budget forever.
+    std::size_t retained = self.used_;
+    if (block != nullptr)
+        retained = old_size >= self.used_ ? 0u : self.used_ - old_size;
     if (new_size == 0) {
         std::free(block);
         self.used_ = retained;
@@ -2010,6 +2567,174 @@ bool Script::load(const std::string& source, const char* chunk)
     return true;
 }
 
+int Script::dev_eval_print(lua_State* vm)
+{
+    auto& self = script(vm);
+    if (!self.dev_eval_prints_)
+        return 0;
+    if (self.dev_eval_prints_->size() >= kDevEvalMaxPrints ||
+        self.dev_eval_print_bytes_ >= kDevEvalMaxPrintTotalBytes) {
+        return 0;
+    }
+    const int n = lua_gettop(vm);
+    std::string line;
+    for (int i = 1; i <= n; ++i) {
+        if (i > 1)
+            line.push_back('\t');
+        std::size_t len = 0u;
+        const char* s = luaL_tolstring(vm, i, &len);
+        if (s != nullptr && len > 0u) {
+            const std::size_t room =
+                line.size() < kDevEvalMaxPrintLineBytes ? kDevEvalMaxPrintLineBytes - line.size() : 0u;
+            const std::size_t take = std::min(len, room);
+            line.append(s, take);
+        }
+        lua_pop(vm, 1);
+        if (line.size() >= kDevEvalMaxPrintLineBytes)
+            break;
+    }
+    self.dev_eval_print_bytes_ += line.size();
+    self.dev_eval_prints_->push_back(std::move(line));
+    return 0;
+}
+
+bool Script::dev_eval(std::string_view code, std::string& out_result_json,
+                      std::vector<std::string>& out_prints, std::string& out_error)
+{
+    out_result_json = "null";
+    out_prints.clear();
+    out_error.clear();
+
+    if (!vm_) {
+        out_error = "cannot create Luau VM";
+        return false;
+    }
+
+    identity_ = "=dev_eval";
+    chunk_ = "=dev_eval";
+    auto* vm = vm_.get();
+    auto* callbacks = lua_callbacks(vm);
+    callbacks->userdata = this;
+    callbacks->interrupt = interrupt;
+    reset_execution();
+
+    struct EvalScopeGuard {
+        Script& self;
+        bool prev_loading;
+        bool prev_in_tick;
+        std::vector<std::string>* prev_prints;
+        std::size_t prev_print_bytes;
+        explicit EvalScopeGuard(Script& s, std::vector<std::string>* prints) noexcept
+            : self(s), prev_loading(s.loading_), prev_in_tick(s.in_tick_event_),
+              prev_prints(s.dev_eval_prints_), prev_print_bytes(s.dev_eval_print_bytes_)
+        {
+            self.loading_ = false;
+            self.in_tick_event_ = true;
+            self.dev_eval_prints_ = prints;
+            self.dev_eval_print_bytes_ = 0u;
+        }
+        ~EvalScopeGuard() noexcept
+        {
+            self.loading_ = prev_loading;
+            self.in_tick_event_ = prev_in_tick;
+            self.dev_eval_prints_ = prev_prints;
+            self.dev_eval_print_bytes_ = prev_print_bytes;
+        }
+    } scope(*this, &out_prints);
+
+    if (lua_cpcall(vm, install_api, nullptr) != LUA_OK) {
+        if (lua_type(vm, -1) == LUA_TSTRING) {
+            std::size_t len = 0u;
+            const char* s = lua_tolstring(vm, -1, &len);
+            out_error.assign(s ? s : "", std::min(len, kDevEvalMaxErrorBytes));
+        } else {
+            out_error = "failed to initialize Luau eval environment";
+        }
+        lua_settop(vm, 0);
+        return false;
+    }
+
+    const int base_top = lua_gettop(vm);
+    bool loaded = false;
+
+    // Try compiling as an expression first (`return <code>`), falling back to a statement chunk.
+    std::string expr_source;
+    expr_source.reserve(7u + code.size());
+    expr_source.append("return ");
+    expr_source.append(code.data(), code.size());
+    std::size_t expr_bc_len = 0u;
+    const std::unique_ptr<char, FreeDeleter> expr_bc(
+        luau_compile(expr_source.data(), expr_source.size(), nullptr, &expr_bc_len));
+    if (expr_bc && luau_load(vm, "=dev_eval", expr_bc.get(), expr_bc_len, 0) == LUA_OK) {
+        loaded = true;
+    } else {
+        lua_settop(vm, base_top);
+        std::size_t stmt_bc_len = 0u;
+        const std::unique_ptr<char, FreeDeleter> stmt_bc(
+            luau_compile(code.data(), code.size(), nullptr, &stmt_bc_len));
+        if (!stmt_bc) {
+            out_error = "cannot allocate Luau bytecode";
+            return false;
+        }
+        if (luau_load(vm, "=dev_eval", stmt_bc.get(), stmt_bc_len, 0) == LUA_OK) {
+            loaded = true;
+        } else {
+            if (lua_type(vm, -1) == LUA_TSTRING) {
+                std::size_t len = 0u;
+                const char* s = lua_tolstring(vm, -1, &len);
+                out_error.assign(s ? s : "", std::min(len, kDevEvalMaxErrorBytes));
+            } else {
+                out_error = "Luau syntax error";
+            }
+            lua_settop(vm, base_top);
+            return false;
+        }
+    }
+
+    if (!loaded) {
+        out_error = "Luau compile failed";
+        lua_settop(vm, base_top);
+        return false;
+    }
+
+    reset_execution();
+    const int status = lua_pcall(vm, 0, LUA_MULTRET, 0);
+    if (status != LUA_OK) {
+        if (allocation_denied_) {
+            out_error = memory_budget_message();
+        } else if (lua_type(vm, -1) == LUA_TSTRING) {
+            std::size_t len = 0u;
+            const char* s = lua_tolstring(vm, -1, &len);
+            out_error.assign(s ? s : "", std::min(len, kDevEvalMaxErrorBytes));
+        } else {
+            out_error = "Luau runtime error";
+        }
+        lua_settop(vm, base_top);
+        return false;
+    }
+
+    const int nret = lua_gettop(vm) - base_top;
+    out_result_json.clear();
+    std::size_t nodes = 0u;
+    std::vector<const void*> active_tables;
+    if (nret <= 0) {
+        out_result_json = "null";
+    } else if (nret == 1) {
+        dev_json_append_lua_value(vm, base_top + 1, out_result_json, 0u, nodes, active_tables);
+    } else {
+        out_result_json.push_back('[');
+        for (int i = 0; i < nret; ++i) {
+            if (i > 0)
+                out_result_json.push_back(',');
+            dev_json_append_lua_value(vm, base_top + 1 + i, out_result_json, 0u, nodes,
+                                      active_tables);
+        }
+        out_result_json.push_back(']');
+    }
+    lua_settop(vm, base_top);
+    return true;
+}
+
 void Script::activate()
 {
     if (pending_pages_) {
@@ -2072,8 +2797,8 @@ void attach_anim_flag_tables(lua_State* vm)
 int Script::install_api(lua_State* vm)
 {
     open_library(vm, "", luaopen_base);
-    // Keep host log sink as the sole output channel.
-    lua_pushcfunction(vm, removed_print, "print");
+    // Keep host log sink as the sole output channel (capture print() during DevBridge eval).
+    lua_pushcfunction(vm, script(vm).dev_eval_prints_ ? dev_eval_print : removed_print, "print");
     lua_setglobal(vm, "print");
     open_library(vm, LUA_MATHLIBNAME, luaopen_math);
     open_library(vm, LUA_STRLIBNAME, luaopen_string);
@@ -2198,7 +2923,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "wardrobe");
 
-    lua_createtable(vm, 0, 11);
+    lua_createtable(vm, 0, 12);
     lua_pushcfunction(vm, anim_hash, "vise.anim.hash");
     lua_setfield(vm, -2, "hash");
     lua_pushcfunction(vm, anim_dict_exists, "vise.anim.dict_exists");
@@ -2217,6 +2942,17 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "is_playing");
     lua_pushcfunction(vm, anim_list_custom, "vise.anim.list_custom");
     lua_setfield(vm, -2, "list_custom");
+    lua_createtable(vm, 0, 4);
+    lua_pushcfunction(vm, anim_pose_set, "vise.anim.pose.set");
+    lua_setfield(vm, -2, "set");
+    lua_pushcfunction(vm, anim_pose_clear, "vise.anim.pose.clear");
+    lua_setfield(vm, -2, "clear");
+    lua_pushcfunction(vm, anim_pose_clear_all, "vise.anim.pose.clear_all");
+    lua_setfield(vm, -2, "clear_all");
+    lua_pushcfunction(vm, anim_pose_is_available, "vise.anim.pose.is_available");
+    lua_setfield(vm, -2, "is_available");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "pose");
     attach_anim_flag_tables(vm);
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "anim");
@@ -3933,6 +4669,197 @@ int Script::anim_list_custom(lua_State* vm)
     return 1;
 }
 
+namespace {
+
+int push_pose_unavailable(lua_State* vm)
+{
+    lua_pushboolean(vm, 0);
+    lua_pushliteral(vm, "anim pose service unavailable");
+    return 2;
+}
+
+[[nodiscard]] bool read_pose_ped(lua_State* vm, int index, uint64_t& out)
+{
+    if (!read_exact_u64(vm, index, out) || out == 0u)
+        luaL_error(vm, "ped must be a non-zero integer");
+    return true;
+}
+
+[[nodiscard]] bool read_pose_bone(lua_State* vm, int index, uint32_t& out)
+{
+    const int type = lua_type(vm, index);
+    if (type == LUA_TSTRING) {
+        std::size_t length = 0;
+        const char* text = lua_tolstring(vm, index, &length);
+        if (!text || length == 0u)
+            luaL_error(vm, "bone name is empty");
+        out = compute_joaat(std::string_view(text, length));
+        return true;
+    }
+    if (type == LUA_TNUMBER) {
+        const double value = lua_tonumber(vm, index);
+        if (!std::isfinite(value) || value < 0.0 || value > 4294967295.0 || std::floor(value) != value)
+            luaL_error(vm, "bone hash must be a uint32");
+        out = static_cast<uint32_t>(value);
+        return true;
+    }
+    luaL_typeerror(vm, index, "string or number");
+}
+
+[[nodiscard]] bool read_finite_f32(double value, float& out)
+{
+    if (!std::isfinite(value) || value > static_cast<double>(std::numeric_limits<float>::max()) ||
+        value < -static_cast<double>(std::numeric_limits<float>::max())) {
+        return false;
+    }
+    out = static_cast<float>(value);
+    return std::isfinite(out);
+}
+
+void read_pose_component(lua_State* vm, const char* key, int axis, float& out)
+{
+    lua_getfield(vm, -1, key);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        lua_rawgeti(vm, -1, axis);
+    }
+    if (lua_type(vm, -1) != LUA_TNUMBER)
+        luaL_error(vm, "pose component must be a number");
+    if (!read_finite_f32(lua_tonumber(vm, -1), out))
+        luaL_error(vm, "pose component must be finite");
+    lua_pop(vm, 1);
+}
+
+} // namespace
+
+int Script::anim_pose_is_available(lua_State* vm)
+{
+    const auto* api = pose_api(vm);
+    lua_pushboolean(vm, (api != nullptr && api->is_hook_active(api->ctx) != 0) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_pose_set(lua_State* vm)
+{
+    const auto* api = pose_api(vm);
+    if (!api)
+        return push_pose_unavailable(vm);
+
+    uint64_t ped = 0u;
+    uint32_t bone = 0u;
+    (void)read_pose_ped(vm, 1, ped);
+    (void)read_pose_bone(vm, 2, bone);
+
+    vise_anim_pose_override_v1 override{};
+    override.size = sizeof(override);
+    override.bone = bone;
+    override.weight = 1.0f;
+    override.rot_w = 1.0f;
+
+    if (!lua_isnoneornil(vm, 3)) {
+        if (lua_type(vm, 3) != LUA_TTABLE)
+            luaL_typeerror(vm, 3, "table");
+
+        lua_getfield(vm, 3, "weight");
+        if (!lua_isnil(vm, -1)) {
+            if (lua_type(vm, -1) != LUA_TNUMBER)
+                luaL_error(vm, "pose option 'weight' must be a number");
+            float weight = 0.0f;
+            if (!read_finite_f32(lua_tonumber(vm, -1), weight) || weight < 0.0f || weight > 1.0f)
+                luaL_error(vm, "pose option 'weight' must be from 0 to 1");
+            override.weight = weight;
+        }
+        lua_pop(vm, 1);
+
+        bool additive = false;
+        (void)read_opt_bool_field(vm, 3, "additive", additive);
+        if (additive)
+            override.flags |= VISE_ANIM_POSE_ADDITIVE;
+
+        lua_getfield(vm, 3, "ttl");
+        if (!lua_isnil(vm, -1)) {
+            if (lua_type(vm, -1) != LUA_TNUMBER)
+                luaL_error(vm, "pose option 'ttl' must be an integer");
+            const double value = lua_tonumber(vm, -1);
+            if (!std::isfinite(value) || value < 0.0 || value > static_cast<double>(kPoseMaxTtlMs) ||
+                std::floor(value) != value) {
+                luaL_error(vm, "pose option 'ttl' is out of range");
+            }
+            override.ttl_ms = static_cast<int64_t>(value);
+        }
+        lua_pop(vm, 1);
+
+        lua_getfield(vm, 3, "rot");
+        if (!lua_isnil(vm, -1)) {
+            if (lua_type(vm, -1) != LUA_TTABLE)
+                luaL_error(vm, "pose option 'rot' must be a table");
+            read_pose_component(vm, "x", 1, override.rot_x);
+            read_pose_component(vm, "y", 2, override.rot_y);
+            read_pose_component(vm, "z", 3, override.rot_z);
+            read_pose_component(vm, "w", 4, override.rot_w);
+            override.flags |= VISE_ANIM_POSE_WRITE_ROTATION;
+        }
+        lua_pop(vm, 1);
+
+        lua_getfield(vm, 3, "pos");
+        if (!lua_isnil(vm, -1)) {
+            if (lua_type(vm, -1) != LUA_TTABLE)
+                luaL_error(vm, "pose option 'pos' must be a table");
+            read_pose_component(vm, "x", 1, override.pos_x);
+            read_pose_component(vm, "y", 2, override.pos_y);
+            read_pose_component(vm, "z", 3, override.pos_z);
+            override.flags |= VISE_ANIM_POSE_WRITE_TRANSLATION;
+        }
+        lua_pop(vm, 1);
+    }
+
+    if ((override.flags & (VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION)) == 0u)
+        luaL_error(vm, "pose options need rot or pos");
+
+    auto& self = script(vm);
+    const auto status = api->set_override(api->ctx, ped, self.pose_owner_id_, &override);
+    if (status != VISE_OK) {
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::anim_pose_clear(lua_State* vm)
+{
+    const auto* api = pose_api(vm);
+    if (!api)
+        return push_pose_unavailable(vm);
+    uint64_t ped = 0u;
+    (void)read_pose_ped(vm, 1, ped);
+    const auto status = api->clear_ped(api->ctx, ped);
+    if (status != VISE_OK) {
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::anim_pose_clear_all(lua_State* vm)
+{
+    const auto* api = pose_api(vm);
+    if (!api)
+        return push_pose_unavailable(vm);
+    auto& self = script(vm);
+    const auto status = api->clear_owner(api->ctx, self.pose_owner_id_);
+    if (status != VISE_OK) {
+        lua_pushboolean(vm, 0);
+        lua_pushstring(vm, vise_status_name(status));
+        return 2;
+    }
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
 void Script::release_anim_resources() noexcept
 {
     vise::luau::anim::release_script_anims(host_, anim_resources_);
@@ -4437,10 +5364,10 @@ bool Script::invoke_export(int fn_ref, const std::vector<vise::luau::DataValue>&
         error = std::move(ctx.error);
     }
     lua_settop(vm, saved_top);
-    if (!same_script) {
+    // A caught export error must not leave the caller's budget flag stuck.
+    allocation_denied_ = prev_alloc_denied;
+    if (!same_script)
         interrupts_ = prev_interrupts;
-        allocation_denied_ = prev_alloc_denied;
-    }
     return status == LUA_OK && error.empty();
 }
 
@@ -5148,11 +6075,13 @@ bool Script::report(lua_State* vm, std::string_view phase)
     host_.log(VISE_LOG_ERROR, phase);
     bool traced = false;
     if (allocation_denied_) {
-        host_.log(VISE_LOG_ERROR, memory_budget_message());
+        last_error_ = memory_budget_message();
+        host_.log(VISE_LOG_ERROR, last_error_);
     } else if (lua_type(vm, -1) == LUA_TSTRING) {
         std::size_t length = 0;
         const char* text = lua_tolstring(vm, -1, &length);
         const std::string_view message(text, length);
+        last_error_.assign(message.data(), std::min(length, kDevEvalMaxErrorBytes));
         host_.log(VISE_LOG_ERROR, message.substr(0, std::min(length, log_length)));
         if (!budget_trace_.empty() &&
             message.find(budget_exceeded_message) != std::string_view::npos) {
@@ -5162,6 +6091,8 @@ bool Script::report(lua_State* vm, std::string_view phase)
             log_trace(budget_trace_);
             traced = true;
         }
+    } else {
+        last_error_.assign(phase.data(), std::min(phase.size(), kDevEvalMaxErrorBytes));
     }
     budget_trace_.clear();
     return traced;
@@ -5280,10 +6211,11 @@ void Script::invoke_event_listener(int fn_ref, const vise::luau::DataValue& payl
     if (status != LUA_OK)
         report(vm, "Luau event handler failed");
     lua_settop(vm, saved_top);
-    if (!same_script) {
+    // Same-script listeners share the interrupt budget, but a caught error
+    // must not leave allocation_denied_ set for the rest of the caller's tick.
+    allocation_denied_ = prev_alloc_denied;
+    if (!same_script)
         interrupts_ = prev_interrupts;
-        allocation_denied_ = prev_alloc_denied;
-    }
 }
 
 bool Script::invoke_timer_callback(int fn_ref)
@@ -5303,6 +6235,7 @@ bool Script::invoke_timer_callback(int fn_ref)
     if (status != LUA_OK)
         report(vm, "Luau timer failed");
     lua_settop(vm, saved_top);
+    allocation_denied_ = false;
     return status == LUA_OK;
 }
 
@@ -5513,6 +6446,7 @@ void Script::unload(UnloadReason reason)
     storage_frozen_ = false;
     release_owned_canvases();
     release_anim_resources();
+    release_pose_overrides();
     stop_script_audio();
     vise::luau::spatial_stop_all(this);
 }
@@ -5835,8 +6769,13 @@ struct Runtime {
             } else if (pending) {
                 auto source = std::move(*pending);
                 pending.reset();
-                replace(active, source, "=offline Luau", &queued_storage, std::nullopt, false);
+                if (replace(active, source, "=offline Luau", &queued_storage, std::nullopt, false,
+                            nullptr, &queued_last_error)) {
+                    queued_source = std::move(source);
+                    queued_last_error.clear();
+                }
             }
+            process_dev_reload_locked();
         } catch (const std::bad_alloc&) {
             host.log(VISE_LOG_ERROR, "Luau reload rejected: allocation failed");
         } catch (const std::filesystem::filesystem_error&) {
@@ -5848,6 +6787,7 @@ struct Runtime {
             if (entry.second.active)
                 entry.second.active->tick(dt);
         }
+        process_dev_evals_locked();
         const auto tick_end = std::chrono::steady_clock::now();
         const double elapsed_us =
             std::chrono::duration<double, std::micro>(tick_end - tick_start).count();
@@ -5880,7 +6820,8 @@ struct Runtime {
     bool replace(std::unique_ptr<Script>& script, const std::string& source, const char* chunk,
                  vise::luau::ScriptStorage* shared_storage,
                  std::optional<std::filesystem::path> owned_storage_path,
-                 bool storage_path_rejected, ModuleVersions* rejected_modules = nullptr)
+                 bool storage_path_rejected, ModuleVersions* rejected_modules = nullptr,
+                 std::string* out_error = nullptr)
     {
         auto candidate = std::make_unique<Script>(
             host, this, menus, &ui_bridge, &event_bus, shared_storage, std::move(owned_storage_path),
@@ -5909,8 +6850,14 @@ struct Runtime {
         if (!loaded) {
             if (rejected_modules)
                 *rejected_modules = std::move(candidate->dependencies);
+            if (out_error) {
+                *out_error = candidate->last_error().empty() ? "Luau reload rejected"
+                                                             : candidate->last_error();
+            }
             return false;
         }
+        if (out_error)
+            out_error->clear();
         rollback_guard.candidate_ptr = nullptr;
         candidate->publish_gameui_map_sprite_swaps();
 
@@ -5930,10 +6877,17 @@ struct Runtime {
         return true;
     }
 
-    void poll_directory(double dt)
+    void poll_directory(double dt, bool force_reload = false, std::size_t* reloaded_out = nullptr)
     {
         const bool was_unavailable = directory->unavailable();
-        const auto* sources = directory->poll(dt, true);
+        if (force_reload) {
+            // Asked for by name: read every file, whatever its size and write time say.
+            directory->forget();
+            watched_modules.clear();
+        }
+        const auto* sources = directory->poll(force_reload ? 1.0 : dt, true);
+        if (force_reload && !sources && !directory->unavailable())
+            sources = directory->poll(1.0, true);
         if (!was_unavailable && directory->unavailable())
             report_directory_unavailable();
         if (!sources)
@@ -5979,7 +6933,7 @@ struct Runtime {
             auto& entry = watched[name];
             const bool running = entry.loaded_source == source;
             const bool rejected_edit = entry.rejected_source == source;
-            if (running || rejected_edit) {
+            if (!force_reload && (running || rejected_edit)) {
                 auto version_for = [&](const std::string& key) {
                     auto [it, inserted] = current.try_emplace(key);
                     if (inserted)
@@ -6014,6 +6968,11 @@ struct Runtime {
                 if (rejected_edit)
                     remember(entry.rejected_modules);
                 if (entry.pending_modules != observed) {
+                    // The next poll confirms the edit from the files, not from these. A script
+                    // that just loaded newer bytes than the watch remembers is settled the
+                    // same way, instead of being reloaded until the module's turn comes.
+                    for (const auto& dependency : observed)
+                        watched_modules.erase(dependency.first);
                     entry.pending_modules = std::move(observed);
                     continue;
                 }
@@ -6027,10 +6986,13 @@ struct Runtime {
             auto storage_path = vise::luau::resolve_storage_path(directory->directory(), stem);
             const bool rejected = !storage_path.has_value();
             if (replace(entry.active, source, chunk.c_str(), nullptr, std::move(storage_path),
-                        rejected, &entry.rejected_modules)) {
+                        rejected, &entry.rejected_modules, &entry.last_error)) {
                 entry.rejected_modules.clear();
                 entry.loaded_source = std::move(candidate_source);
                 entry.rejected_source.reset();
+                entry.last_error.clear();
+                if (reloaded_out)
+                    ++(*reloaded_out);
             } else {
                 entry.rejected_source = std::move(candidate_source);
             }
@@ -6063,6 +7025,210 @@ struct Runtime {
         if (version && stamp && vise::luau::file_stamp_settled(*stamp))
             watched_modules.emplace(key, WatchedModule{*path, *stamp, version});
         return version;
+    }
+
+    bool force_reload_locked(std::size_t& reloaded_out, std::string& message_out) noexcept
+    {
+        reloaded_out = 0u;
+        try {
+            if (directory) {
+                poll_directory(1.0, true, &reloaded_out);
+                if (directory->unavailable()) {
+                    message_out = "watched scripts directory is unavailable";
+                    return false;
+                }
+                message_out = "reloaded " + std::to_string(reloaded_out) + " script(s)";
+                return true;
+            }
+            if (pending) {
+                auto source = std::move(*pending);
+                pending.reset();
+                if (replace(active, source, "=offline Luau", &queued_storage, std::nullopt, false,
+                            nullptr, &queued_last_error)) {
+                    queued_source = std::move(source);
+                    queued_last_error.clear();
+                    reloaded_out = 1u;
+                    message_out = "reloaded 1 script";
+                    return true;
+                }
+                message_out =
+                    queued_last_error.empty() ? "script reload failed" : queued_last_error;
+                return false;
+            }
+            if (active && !queued_source.empty()) {
+                if (replace(active, queued_source, "=offline Luau", &queued_storage, std::nullopt,
+                            false, nullptr, &queued_last_error)) {
+                    queued_last_error.clear();
+                    reloaded_out = 1u;
+                    message_out = "reloaded 1 script";
+                    return true;
+                }
+                message_out =
+                    queued_last_error.empty() ? "script reload failed" : queued_last_error;
+                return false;
+            }
+            message_out = "no watched directory or active script";
+            return true;
+        } catch (const std::bad_alloc&) {
+            message_out = "Luau reload rejected: allocation failed";
+            return false;
+        } catch (const std::filesystem::filesystem_error&) {
+            message_out = "Luau directory scan failed";
+            return false;
+        }
+    }
+
+    void process_dev_reload_locked() noexcept
+    {
+        if (!dev_bridge)
+            return;
+        std::vector<std::shared_ptr<DevReloadJob>> pending_reloads;
+        bool should_reload = false;
+        dev_bridge->lock_state();
+        should_reload = dev_bridge->force_reload_pending || !dev_bridge->reload_queue.empty();
+        dev_bridge->force_reload_pending = false;
+        pending_reloads.swap(dev_bridge->reload_queue);
+        dev_bridge->unlock_state();
+
+        if (!should_reload)
+            return;
+
+        std::size_t reloaded = 0u;
+        std::string message;
+        const bool ok = force_reload_locked(reloaded, message);
+
+        if (!pending_reloads.empty()) {
+            dev_bridge->lock_state();
+            for (auto& job : pending_reloads) {
+                if (!job)
+                    continue;
+                job->ok = ok;
+                job->reloaded = reloaded;
+                job->message = message;
+                job->done = true;
+            }
+            dev_bridge->wake_all();
+            dev_bridge->unlock_state();
+        }
+    }
+
+    void process_dev_evals_locked() noexcept
+    {
+        if (!dev_bridge)
+            return;
+        std::vector<std::shared_ptr<DevEvalJob>> jobs;
+        dev_bridge->lock_state();
+        jobs.swap(dev_bridge->eval_queue);
+        dev_bridge->unlock_state();
+
+        for (auto& job : jobs) {
+            if (!job)
+                continue;
+            dev_bridge->lock_state();
+            const bool cancelled = job->cancelled;
+            dev_bridge->unlock_state();
+            if (cancelled)
+                continue;
+
+            const auto start = std::chrono::steady_clock::now();
+            bool ok = false;
+            std::string result_json = "null";
+            std::vector<std::string> prints;
+            std::string error;
+            try {
+                Script eval_script(host, this, menus, &ui_bridge, &event_bus, nullptr,
+                                   std::nullopt, false, limits.max_storage_bytes,
+                                   directory.has_value(), limits.max_memory_bytes);
+                ok = eval_script.dev_eval(job->code, result_json, prints, error);
+            } catch (const std::bad_alloc&) {
+                ok = false;
+                result_json = "null";
+                error = "Luau evaluation out of memory";
+            } catch (...) {
+                ok = false;
+                result_json = "null";
+                error = "Luau evaluation threw an unexpected exception";
+            }
+            const auto end = std::chrono::steady_clock::now();
+            const double elapsed_ms =
+                std::chrono::duration<double, std::milli>(end - start).count();
+
+            dev_bridge->lock_state();
+            job->ok = ok;
+            job->result_json = std::move(result_json);
+            job->prints = std::move(prints);
+            job->error = std::move(error);
+            job->elapsed_ms = (std::isfinite(elapsed_ms) && elapsed_ms >= 0.0) ? elapsed_ms : 0.0;
+            job->done = true;
+            dev_bridge->wake_all();
+            dev_bridge->unlock_state();
+        }
+    }
+
+    std::string snapshot_dev_scripts_json() const
+    {
+        std::string out;
+        out.reserve(256u);
+        out.append("{\"ok\":true,\"scripts\":[");
+        bool first = true;
+        auto emit_entry = [&](std::string_view name, std::string_view path, bool is_active,
+                              std::string_view last_err, std::size_t mem_bytes) {
+            if (!first)
+                out.push_back(',');
+            first = false;
+            out.append("{\"name\":");
+            dev_json_append_string(out, name);
+            out.append(",\"path\":");
+            dev_json_append_string(out, path);
+            out.append(",\"active\":");
+            out.append(is_active ? "true" : "false");
+            out.append(",\"last_error\":");
+            dev_json_append_string(out, last_err, kDevEvalMaxErrorBytes);
+            out.append(",\"memory_bytes\":");
+            dev_json_append_uint64(out, static_cast<std::uint64_t>(mem_bytes));
+            out.push_back('}');
+        };
+
+        if (directory) {
+            for (const auto& [u8name, entry] : watched) {
+                const std::string name(reinterpret_cast<const char*>(u8name.data()), u8name.size());
+                const std::u8string full_u8 =
+                    (directory->directory() / std::filesystem::path(u8name)).u8string();
+                const std::string full_path(reinterpret_cast<const char*>(full_u8.data()),
+                                            full_u8.size());
+                const bool is_active = entry.active != nullptr;
+                const std::string_view last_err =
+                    !entry.last_error.empty()
+                        ? std::string_view(entry.last_error)
+                        : (entry.active ? std::string_view(entry.active->last_error())
+                                        : std::string_view{});
+                const std::size_t mem_bytes = entry.active ? entry.active->memory_bytes() : 0u;
+                emit_entry(name, full_path, is_active, last_err, mem_bytes);
+            }
+            for (const auto& [u8name, kept] : oversized_reported) {
+                (void)kept;
+                if (watched.contains(u8name))
+                    continue;
+                const std::string name(reinterpret_cast<const char*>(u8name.data()), u8name.size());
+                const std::u8string full_u8 =
+                    (directory->directory() / std::filesystem::path(u8name)).u8string();
+                const std::string full_path(reinterpret_cast<const char*>(full_u8.data()),
+                                            full_u8.size());
+                emit_entry(name, full_path, false, "exceeds max_source_bytes", 0u);
+            }
+        } else {
+            if (active) {
+                const std::string_view last_err =
+                    !queued_last_error.empty() ? std::string_view(queued_last_error)
+                                               : std::string_view(active->last_error());
+                emit_entry(active->display_name(), "", true, last_err, active->memory_bytes());
+            } else if (!queued_last_error.empty()) {
+                emit_entry("=offline Luau", "", false, queued_last_error, 0u);
+            }
+        }
+
+        out.append("]}");
+        return out;
     }
 
     // Scripts that are running keep running; new files and edits wait until the folder is usable.
@@ -6160,6 +7326,16 @@ struct Runtime {
         }
     }
 
+    void release_pose_resources() noexcept
+    {
+        if (active)
+            active->release_pose_overrides();
+        for (auto& entry : watched) {
+            if (entry.second.active)
+                entry.second.active->release_pose_overrides();
+        }
+    }
+
     void unload_all(Script::UnloadReason reason) noexcept
     {
         if (active)
@@ -6175,6 +7351,7 @@ struct Runtime {
         std::optional<std::string> rejected_source;
         ModuleVersions rejected_modules;
         ModuleVersions pending_modules;
+        std::string last_error;
         std::unique_ptr<Script> active;
     };
 
@@ -6195,6 +7372,7 @@ struct Runtime {
     std::atomic<const vise_gameui_api_v1*> gameui{nullptr};
     uint32_t gameui_generation = 0u; // serialized with dispatch by runtime_mutex
     std::atomic<const vise_spawn_intercept_api_v1*> spawn_bridge{nullptr};
+    std::atomic<const vise_anim_pose_api_v1*> pose_api{nullptr};
     std::atomic<std::uint64_t> script_thread_token{0u};
     // How many scripts use each game texture set VISE holds: the hold goes
     // back to the game only when the last of them releases it.
@@ -6211,6 +7389,8 @@ struct Runtime {
     EventBus event_bus;
     vise::luau::ScriptStorage queued_storage;
     std::optional<std::string> pending;
+    std::string queued_source;
+    std::string queued_last_error;
     std::unique_ptr<Script> active;
     std::optional<vise::luau::DirectoryWatch> directory;
     vise::luau::LuauLimits limits;
@@ -6220,6 +7400,7 @@ struct Runtime {
     std::size_t module_verify_cursor = 0;
     // Oversized files already reported; the value is whether a running version was kept.
     std::map<std::u8string, bool> oversized_reported;
+    std::shared_ptr<DevBridgeState> dev_bridge = std::make_shared<DevBridgeState>();
 };
 
 // A file's extension in lower case, dot included.
@@ -7443,12 +8624,20 @@ int Script::gameui_notice(lua_State* vm)
         lua_pushliteral(vm, "answers must be an array of at most 4 strings");
         return 2;
     }
+    auto& owned = script(vm).owned_notices_;
+    try {
+        owned.reserve(owned.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
     uint32_t id = 0u;
     const vise_status_t status =
         bridge->notice_show(bridge->ctx, kind, title, body, picture,
                             static_cast<float>(seconds),
                             answers.empty() ? nullptr : answers.data(),
                             static_cast<uint32_t>(answers.size()), &id);
+    if (status == VISE_OK && id != 0u)
+        owned.push_back(id);
     return push_gameui_id(vm, status, id);
 }
 
@@ -7476,12 +8665,20 @@ int Script::gameui_hud(lua_State* vm)
         lua_pushliteral(vm, "answers must be an array of at most 4 strings");
         return 2;
     }
+    auto& owned = script(vm).owned_notices_;
+    try {
+        owned.reserve(owned.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
     uint32_t id = 0u;
     const vise_status_t status =
         bridge->hud_show(bridge->ctx, type, title, body, picture,
                          static_cast<float>(seconds),
                          answers.empty() ? nullptr : answers.data(),
                          static_cast<uint32_t>(answers.size()), &id);
+    if (status == VISE_OK && id != 0u)
+        owned.push_back(id);
     return push_gameui_id(vm, status, id);
 }
 
@@ -7509,7 +8706,14 @@ int Script::gameui_cancel(lua_State* vm)
     if (!bridge->notice_cancel)
         return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
-    return push_gameui_ok(vm, bridge->notice_cancel(bridge->ctx, id));
+    const vise_status_t status = bridge->notice_cancel(bridge->ctx, id);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        auto& owned = script(vm).owned_notices_;
+        const auto it = std::find(owned.begin(), owned.end(), id);
+        if (it != owned.end())
+            owned.erase(it);
+    }
+    return push_gameui_ok(vm, status);
 }
 
 bool read_gameui_id(lua_State* vm, int index, uint32_t& id)
@@ -8252,8 +9456,60 @@ void Script::release_gameui_text_sets() noexcept
     gameui_text_sets_.clear();
 }
 
+void Script::release_owned_notices() noexcept
+{
+    if (owned_notices_.empty())
+        return;
+    std::vector<uint32_t> ids;
+    ids.swap(owned_notices_);
+    const auto* bridge = bound_gameui();
+    if (!bridge || !bridge->notice_cancel)
+        return;
+    for (const uint32_t id : ids) {
+        const vise_status_t status = bridge->notice_cancel(bridge->ctx, id);
+        if (status != VISE_OK && status != VISE_ERR_NOT_FOUND) {
+            try {
+                owned_notices_.push_back(id);
+            } catch (...) {
+            }
+        }
+    }
+}
+
+void Script::release_gameui_settings_sections() noexcept
+{
+    if (owned_settings_sections_.empty())
+        return;
+    std::vector<uint32_t> ids;
+    ids.swap(owned_settings_sections_);
+    const auto* bridge = bound_gameui();
+    if (!bridge || !bridge->settings_section_remove)
+        return;
+    for (std::size_t i = ids.size(); i-- > 0;) {
+        const uint32_t id = ids[i];
+        const vise_status_t status = bridge->settings_section_remove(bridge->ctx, id);
+        if (status != VISE_OK && status != VISE_ERR_NOT_FOUND) {
+            try {
+                owned_settings_sections_.push_back(id);
+            } catch (...) {
+            }
+            continue;
+        }
+        std::erase_if(owned_settings_rows_, [id](const OwnedSettingsRow& row) {
+            return row.section == id;
+        });
+        if (!vm_)
+            continue;
+        for (auto& entry : gameui_setting_rows_) {
+            if (entry.section == id && entry.callback != LUA_NOREF)
+                lua_unref(vm_.get(), std::exchange(entry.callback, LUA_NOREF));
+        }
+    }
+}
+
 void Script::release_gameui_settings_rows() noexcept
 {
+    release_gameui_settings_sections();
     if (owned_settings_rows_.empty())
         return;
     std::vector<OwnedSettingsRow> rows;
@@ -8311,6 +9567,7 @@ void Script::release_gameui_entries() noexcept
     release_gameui_text_keys();
     release_gameui_text_sets();
     release_gameui_settings_rows();
+    release_owned_notices();
     release_gameui_pictures();
     if (runtime_ && vm_) {
         const auto& owners = runtime_->station_owners;
@@ -8863,8 +10120,16 @@ int Script::gameui_settings_section_add(lua_State* vm)
     if (!bridge->settings_section_add)
         return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     const char* name = luaL_checkstring(vm, 1);
+    auto& owned = script(vm).owned_settings_sections_;
+    try {
+        owned.reserve(owned.size() + 1u);
+    } catch (...) {
+        return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+    }
     uint32_t id = 0u;
     const vise_status_t status = bridge->settings_section_add(bridge->ctx, name, &id);
+    if (status == VISE_OK && id != 0u)
+        owned.push_back(id);
     return push_gameui_id(vm, status, id);
 }
 
@@ -8878,9 +10143,11 @@ int Script::gameui_settings_section_remove(lua_State* vm)
     const auto id = static_cast<uint32_t>(luaL_checkinteger(vm, 1));
     const vise_status_t status = bridge->settings_section_remove(bridge->ctx, id);
     if (status == VISE_OK || status == VISE_ERR_NOT_FOUND) {
+        auto& self = script(vm);
+        std::erase_if(self.owned_settings_sections_, [id](uint32_t section) { return section == id; });
         // The core drops every row of a removed section. Forget those ids so
         // unload does not call settings_row_remove for rows that are already gone.
-        std::erase_if(script(vm).owned_settings_rows_, [id](const OwnedSettingsRow& row) {
+        std::erase_if(self.owned_settings_rows_, [id](const OwnedSettingsRow& row) {
             return row.section == id;
         });
         for (auto& entry : script(vm).gameui_setting_rows_) {
@@ -10376,6 +11643,23 @@ void Script::release_spawn_entries() noexcept
     spawn_filters_.clear();
 }
 
+const vise_anim_pose_api_v1* Script::pose_api(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    if (!rt)
+        return nullptr;
+    const auto* api = rt->pose_api.load(std::memory_order_acquire);
+    return pose_api_usable(api) ? api : nullptr;
+}
+
+void Script::release_pose_overrides() noexcept
+{
+    const auto* api = runtime_ ? runtime_->pose_api.load(std::memory_order_acquire) : nullptr;
+    if (!pose_api_usable(api) || pose_owner_id_ == 0u)
+        return;
+    (void)api->clear_owner(api->ctx, pose_owner_id_);
+}
+
 int Script::call_spawn_filter_trampoline(lua_State* vm)
 {
     auto* ctx = static_cast<SpawnFilterCallCtx*>(lua_touserdata(vm, 1));
@@ -10924,20 +12208,49 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     vise_handle_t tick_handle{};
     vise_handle_t event_handle{};
     vise_handle_t anim_event_handle{};
+    std::shared_ptr<DevBridgeState> bridge;
     {
         ScopedLock lock(runtime_mutex);
         if (!runtime || runtime->host.get() != host || runtime->shutting_down)
             return;
         runtime->shutting_down = true;
+        bridge = runtime->dev_bridge;
         runtime->release_all_owned_canvases();
         runtime->ui_bridge.reset();
         runtime->release_gameui_resources();
         runtime->gameui.store(nullptr, std::memory_order_release);
         runtime->release_spawn_resources();
         runtime->spawn_bridge.store(nullptr, std::memory_order_release);
+        runtime->release_pose_resources();
+        runtime->pose_api.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
         event_handle = runtime->event_handle;
         anim_event_handle = runtime->anim_event_handle;
+    }
+    if (bridge) {
+        bridge->lock_state();
+        bridge->shutdown = true;
+        for (auto& job : bridge->eval_queue) {
+            if (job && !job->done) {
+                job->ok = false;
+                job->result_json = "null";
+                job->error = "Luau runtime shutting down";
+                job->done = true;
+            }
+        }
+        bridge->eval_queue.clear();
+        for (auto& job : bridge->reload_queue) {
+            if (job && !job->done) {
+                job->ok = false;
+                job->reloaded = 0u;
+                job->message = "Luau runtime shutting down";
+                job->done = true;
+            }
+        }
+        bridge->reload_queue.clear();
+        bridge->force_reload_pending = false;
+        bridge->wake_all();
+        bridge->unlock_state();
     }
     const vise::Host api(host);
     if (vise_handle_valid(anim_event_handle))
@@ -11032,6 +12345,20 @@ VISE_LUAU_SET_GAMEUI_BRIDGE(const vise_gameui_api_v1* bridge)
         runtime->release_gameui_resources();
         ++runtime->gameui_generation;
         runtime->gameui.store(bridge, std::memory_order_release);
+    }
+    return VISE_OK;
+}
+
+VISE_LUAU_SET_ANIM_POSE_BRIDGE(const vise_anim_pose_api_v1* bridge)
+{
+    ScopedLock lock(runtime_mutex);
+    if (!runtime || runtime->shutting_down)
+        return VISE_ERR_UNAVAILABLE;
+    if (bridge && !pose_api_usable(bridge))
+        return VISE_ERR_ABI_MISMATCH;
+    if (runtime->pose_api.load(std::memory_order_acquire) != bridge) {
+        runtime->release_pose_resources();
+        runtime->pose_api.store(bridge, std::memory_order_release);
     }
     return VISE_OK;
 }
@@ -11140,4 +12467,162 @@ VISE_LUAU_DISPATCH_UI(int overlay_open)
         return VISE_ERR_UNAVAILABLE;
     runtime->dispatch_ui_locked(overlay_open != 0);
     return VISE_OK;
+}
+
+VISE_LUAU_DEV_EVAL(const char* code, size_t code_len, uint32_t timeout_ms, char* out_json,
+                   size_t out_cap, size_t* out_len)
+{
+    if (!code && code_len != 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!out_json && out_cap != 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!out_json && !out_len)
+        return VISE_ERR_INVALID_ARG;
+
+    const uint32_t wait_ms =
+        timeout_ms == 0u ? kDevEvalDefaultTimeoutMs
+                         : std::clamp(timeout_ms, kDevEvalMinTimeoutMs, kDevEvalMaxTimeoutMs);
+
+    std::shared_ptr<DevBridgeState> bridge;
+    std::shared_ptr<DevEvalJob> job;
+    try {
+        {
+            ScopedLock lock(runtime_mutex);
+            if (!runtime || runtime->shutting_down || !runtime->dev_bridge)
+                return VISE_ERR_UNAVAILABLE;
+            if (code_len > runtime->limits.max_source_bytes)
+                return VISE_ERR_INVALID_ARG;
+            bridge = runtime->dev_bridge;
+            job = std::make_shared<DevEvalJob>();
+            job->code.assign(code ? code : "", code_len);
+            bridge->lock_state();
+            if (bridge->shutdown || bridge->eval_queue.size() >= kDevEvalMaxQueuedJobs) {
+                bridge->unlock_state();
+                return VISE_ERR_UNAVAILABLE;
+            }
+            bridge->eval_queue.push_back(job);
+            bridge->unlock_state();
+        }
+
+        const auto wait_start = std::chrono::steady_clock::now();
+        const bool finished = bridge->wait_until_done(job->done, wait_ms);
+
+        bool ok = false;
+        std::string result_json = "null";
+        std::vector<std::string> prints;
+        std::string error;
+        double elapsed_ms = 0.0;
+
+        bridge->lock_state();
+        if (finished || job->done) {
+            ok = job->ok;
+            result_json = job->result_json;
+            prints = job->prints;
+            error = job->error;
+            elapsed_ms = job->elapsed_ms;
+            bridge->unlock_state();
+        } else {
+            job->cancelled = true;
+            bridge->unlock_state();
+            elapsed_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - wait_start)
+                             .count();
+            error = "Luau evaluation timed out";
+        }
+
+        const std::string json = build_dev_eval_json(ok, result_json, prints, error, elapsed_ms);
+        return write_dev_json_out(json, out_json, out_cap, out_len);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
+}
+
+VISE_LUAU_DEV_LIST_SCRIPTS(char* out_json, size_t out_cap, size_t* out_len)
+{
+    if (!out_json && out_cap != 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!out_json && !out_len)
+        return VISE_ERR_INVALID_ARG;
+
+    try {
+        std::string json;
+        {
+            ScopedLock lock(runtime_mutex);
+            if (!runtime || runtime->shutting_down)
+                return VISE_ERR_UNAVAILABLE;
+            json = runtime->snapshot_dev_scripts_json();
+        }
+        return write_dev_json_out(json, out_json, out_cap, out_len);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
+}
+
+VISE_LUAU_DEV_RELOAD(char* out_json, size_t out_cap, size_t* out_len)
+{
+    if (!out_json && out_cap != 0u)
+        return VISE_ERR_INVALID_ARG;
+    if (!out_json && !out_len)
+        return VISE_ERR_INVALID_ARG;
+
+    try {
+        std::shared_ptr<DevBridgeState> bridge;
+        std::shared_ptr<DevReloadJob> job;
+        {
+            ScopedLock lock(runtime_mutex);
+            if (!runtime || runtime->shutting_down || !runtime->dev_bridge)
+                return VISE_ERR_UNAVAILABLE;
+
+            const uint64_t script_tid =
+                runtime->script_thread_token.load(std::memory_order_acquire);
+            if (script_tid != 0u && script_tid == current_thread_token()) {
+                std::size_t reloaded = 0u;
+                std::string message;
+                const bool ok = runtime->force_reload_locked(reloaded, message);
+                const std::string json = build_dev_reload_json(ok, reloaded, message);
+                return write_dev_json_out(json, out_json, out_cap, out_len);
+            }
+
+            if (!runtime->directory && !runtime->pending && !runtime->active) {
+                const std::string json =
+                    build_dev_reload_json(true, 0u, "no watched directory or active script");
+                return write_dev_json_out(json, out_json, out_cap, out_len);
+            }
+
+            bridge = runtime->dev_bridge;
+            job = std::make_shared<DevReloadJob>();
+            bridge->lock_state();
+            if (bridge->shutdown) {
+                bridge->unlock_state();
+                return VISE_ERR_UNAVAILABLE;
+            }
+            bridge->force_reload_pending = true;
+            bridge->reload_queue.push_back(job);
+            bridge->unlock_state();
+        }
+
+        const bool finished = bridge->wait_until_done(job->done, kDevEvalDefaultTimeoutMs);
+        bool ok = true;
+        std::size_t reloaded = 0u;
+        std::string message = "reload scheduled for next tick";
+
+        bridge->lock_state();
+        if (finished || job->done) {
+            ok = job->ok;
+            reloaded = job->reloaded;
+            message = job->message;
+        }
+        bridge->unlock_state();
+
+        const std::string json = build_dev_reload_json(ok, reloaded, message);
+        return write_dev_json_out(json, out_json, out_cap, out_len);
+    } catch (const std::bad_alloc&) {
+        return VISE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VISE_ERR_INTERNAL;
+    }
 }

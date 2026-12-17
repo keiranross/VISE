@@ -1094,6 +1094,36 @@ void test_anim_player_state_machine_and_catalog() {
         CHECK(scenario_hashes.count(p.scenario_hash) == 1u);
     }
 
+    // Verified 1.0.2.1 ScriptedAnimParams layout offsets & defaults.
+    static_assert(sizeof(ScriptedAnimParams) == 0x90u);
+    static_assert(alignof(ScriptedAnimParams) == 16u);
+    static_assert(offsetof(ScriptedAnimParams, anim_dict_hash) == 0x08u);
+    static_assert(offsetof(ScriptedAnimParams, anim_clip_hash) == 0x0Cu);
+    static_assert(offsetof(ScriptedAnimParams, start_phase) == 0x10u);
+    static_assert(offsetof(ScriptedAnimParams, playback_rate) == 0x14u);
+    static_assert(offsetof(ScriptedAnimParams, weight) == 0x18u);
+    static_assert(offsetof(ScriptedAnimParams, filter_hash) == 0x1Cu);
+    static_assert(offsetof(ScriptedAnimParams, blend_in_duration) == 0x20u);
+    static_assert(offsetof(ScriptedAnimParams, blend_out_duration) == 0x24u);
+    static_assert(offsetof(ScriptedAnimParams, duration_ms) == 0x28u);
+    static_assert(offsetof(ScriptedAnimParams, anim_flags) == 0x38u);
+    static_assert(offsetof(ScriptedAnimParams, secondary_flags) == 0x40u);
+    static_assert(offsetof(ScriptedAnimParams, ik_control_flags) == 0x48u);
+    static_assert(offsetof(ScriptedAnimParams, blend_in_override) == 0x50u);
+    static_assert(offsetof(ScriptedAnimParams, initial_pos) == 0x58u);
+    static_assert(offsetof(ScriptedAnimParams, initial_rot) == 0x68u);
+    static_assert(offsetof(ScriptedAnimParams, facial_clip_hash) == 0x78u);
+    static_assert(offsetof(ScriptedAnimParams, b_flag) == 0x88u);
+
+    // Blend seconds conversion (direct [0..1] seconds and legacy >1.0 rate -> 1/rate).
+    CHECK(sanitize_blend_duration_sec(std::numeric_limits<float>::quiet_NaN()) == 0.25f);
+    CHECK(sanitize_blend_duration_sec(4.0f) == 0.25f);
+    CHECK(sanitize_blend_duration_sec(-4.0f) == 0.25f);
+    CHECK(sanitize_blend_duration_sec(8.0f) == 0.125f);
+    CHECK(sanitize_blend_duration_sec(0.5f) == 0.5f);
+    CHECK(sanitize_blend_duration_sec(0.0f) == 0.0f);
+    CHECK(sanitize_blend_duration_sec(100.0f) == (1.0f / kMaxLegacyBlendRate));
+
     // Flags & ScriptedAnimParams builder.
     AnimPlaybackOptions opts{};
     opts.loop = true;
@@ -1108,10 +1138,16 @@ void test_anim_player_state_machine_and_catalog() {
 
     const auto params = build_scripted_anim_params(
         0xAABBCCDDu, 0x11223344u, opts, {1.0f, 2.0f, 3.0f}, {0.1f, 0.2f, 0.3f});
-    CHECK(params.blend_out_delta > 0.0f);
     CHECK(params.anim_dict_hash == 0xAABBCCDDu);
     CHECK(params.anim_clip_hash == 0x11223344u);
+    CHECK(params.start_phase == 0.0f);
     CHECK(params.playback_rate == kMaxPlaybackRate);
+    CHECK(params.weight == 1.0f);
+    CHECK(params.filter_hash == 0u);
+    CHECK(params.blend_in_duration == 0.25f);
+    CHECK(params.blend_out_duration == 0.25f);
+    CHECK(params.duration_ms == -1);
+    CHECK(params.blend_in_override == -1.0f);
     CHECK(params.anim_flags == (kAnimFlagLoop | kAnimFlagUpperBody | kAnimFlagSecondary));
     CHECK(params.secondary_flags == 1ULL);
     CHECK(params.initial_pos[0] == 1.0f && params.initial_pos[2] == 3.0f);

@@ -287,19 +287,27 @@ All 24 audited animation, clip-set, scenario, locomotion, driving, and combat ta
 | `params` Offset | `rdi` Offset | Type | Field / Disassembly Proof |
 | :---: | :---: | :--- | :--- |
 | `+0x00` | — | `uint64_t` | Reserved / 8-byte header (`0`, unread by `0x044F2930`/`0x04A4E870`) |
-| `+0x08` | `+0x00` | `uint32_t` | `animDictHash` (`JOAAT32`, `0x04A4F51E`) |
-| `+0x0C` | `+0x04` | `uint32_t` | `animClipHash` (`JOAAT32`, `0x04A4F528`) |
-| `+0x10` / `+0x14` | `+0x08` / `+0x0C` | `float[2]` | `blendInDelta`, `blendOutDelta` (`vmovsd` @ `0x04A4F52F`) |
-| `+0x18` | `+0x10` | `float` | `playbackRate` (`0x04A4F53A`) |
-| `+0x1C` | `+0x14` | `int32_t` | `durationOrMode` (`0x04A4F507`) |
-| `+0x20` / `+0x24` | `+0x18` / `+0x1C` | `float[2]` | `startPhase`, `weight` (`0x04A4F470`, `0x04A4F47E`) |
-| `+0x38` | `+0x30` | `uint64_t` | `eAnimFlags` (`0x04A4F4A4` -> `0x000F2130`) |
-| `+0x40` | `+0x38` | `uint64_t` | `secondaryAnimFlags` (bit 0 also checked at `0x044F2BC0`) |
-| `+0x48` | `+0x40` | `uint64_t` | `eIkControlFlags` (`0x04A4F4EC` -> `0x000F2130`) |
-| `+0x58` | `+0x50` | `float[3]` | `initialPos` (`x, y, z`, `0x04A4F55C..0x04A4F57E`) |
-| `+0x68` | `+0x60` | `float[3]` | `initialRot` (`x, y, z`, `0x04A4F587..0x04A4F59D`) |
-| `+0x7C` | `+0x74` | `uint64_t` | `filterHash` (`0x04A4F6D3`) |
-| `+0x88` | `+0x80` | `uint8_t` | `bFlag` (`0x04A4F112`) |
+| `+0x08` | `+0x00` | `uint32_t` | `animDictHash` (`JOAAT32` -> `[r14+0x70]`, `0x04A4F51E`) |
+| `+0x0C` | `+0x04` | `uint32_t` | `animClipHash` (`JOAAT32` -> `[r14+0x74]`, `0x04A4F528`) |
+| `+0x10` | `+0x08` | `float` | `startPhase` (`[0..1]` -> `[r14+0x78]`, `0x04A4F52F` / `0x01395850` -> `SetPhase 0x01395D00`) |
+| `+0x14` | `+0x0C` | `float` | `playbackRate` (speed multiplier -> `[r14+0x7C]`, `0x04A4F52F` / `0x0139584B` -> `SetRate 0x013EFF20`) |
+| `+0x18` | `+0x10` | `float` | `weight` (`[0..1]` -> `[r14+0x94]`, `0x04A4F53A`, default `1.0f` at `0x04A4F13E`) |
+| `+0x1C` | `+0x14` | `uint32_t` | `filterHash` (`JOAAT32` -> `[r14+0xC0]`, `0x04A4F507` / `0x013958FF` -> `SetFilter 0x01396BC0`) |
+| `+0x20` | `+0x18` | `float` | `blendInDuration` (**seconds**, e.g. `0.25f` -> `[task+0xA94]` `0x04A4ED7A` & `[r14+0xDC]` `0x04A4F470`) |
+| `+0x24` | `+0x1C` | `float` | `blendOutDuration` (**seconds**, e.g. `0.25f` -> `[task+0xA98]` `0x04A4ED7A` & `[r14+0xFC]` `0x04A4F47E`; `0x02136388..0x021363CD` compares against remaining clip seconds!) |
+| `+0x28` | `+0x20` | `int32_t` | `durationMs` (`-1` = full/loop -> `[r14+0x1A0]`, `0x04A4F49A`; **`0` arms a 0 ms timer that exits on tick 1** via `0x01397294` -> `0x04A3BE91`!) |
+| `+0x2C..+0x33` | `+0x24` | `uint64_t` | Sync/time flags (`[r14+0x1C4]`; `0` = normal, non-zero zeroes rate at `0x01395840`) |
+| `+0x34..+0x37` | `+0x2C` | `uint32_t` | Extra flags (`[task+0x518]` / `[r14+0x1B4]`; bit 0 also checked at `0x044F2D11`) |
+| `+0x38` | `+0x30` | `uint64_t` | `eAnimFlags` (`[task+0x500]`, `0x04A4F4A4` / `0x04A4F725`) |
+| `+0x40` | `+0x38` | `uint64_t` | `secondaryAnimFlags` (`[task+0x510]`, bit 0 also checked at `0x044F2BC0`) |
+| `+0x48` | `+0x40` | `uint64_t` | `eIkControlFlags` (`[task+0x508]`, `0x04A4F4EC` / `0x04A4F750`) |
+| `+0x50` | `+0x48` | `float` | `blendInOverride` (`[task+0xAA0]`, `0x04A4ED8D`; set `-1.0f` so State 0 `0x0111638E` uses `+0x20` instead of overriding blend-in to `0.0f`) |
+| `+0x54` | `+0x4C` | `uint32_t` | Aux task field (`[task+0xAF8]`, `0x04A4F7D4`) |
+| `+0x58` | `+0x50` | `float[3]` | `initialPos` (`x, y, z`, `0x04A4EE77`, `0x04A4F55C..0x04A4F57E`) |
+| `+0x68` | `+0x60` | `float[3]` | `initialRot` (`x, y, z`, `0x04A4EED2`, `0x04A4F587..0x04A4F59D`) |
+| `+0x78` | `+0x70` | `uint32_t` | `facialClipHash` (`[r14+0x19C]`, `0x04A4F592`) |
+| `+0x7C` | `+0x74` | `uint64_t` | Aux hash/data (`[r14+0x188]`, `0x04A4F6C1..0x04A4F6D7`) |
+| `+0x88` | `+0x80` | `uint8_t` | `bUseClipSet` (`0` = anim dict mode -> `[task+0x118]=1`, `0x04A4F112`) |
 
 ### 5.3 Verified Packed By-Value Struct (`TASK::TASK_GO_STRAIGHT_TO_COORD` `0x044C5BE0` -> `0x044E7260`)
 

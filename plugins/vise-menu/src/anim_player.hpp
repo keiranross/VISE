@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace vise_menu::anims {
@@ -19,46 +20,51 @@ namespace vise_menu::anims {
 // Zero GC type-header check: safe to pass from raw C++ stack/member memory.
 struct alignas(16) ScriptedAnimParams {
     uint64_t header = 0u;              // +0x00: reserved 8-byte header (unread)
-    uint32_t anim_dict_hash = 0u;      // +0x08: JOAAT32 anim dict hash
-    uint32_t anim_clip_hash = 0u;      // +0x0C: JOAAT32 anim clip hash
-    float    blend_in_delta = 4.0f;    // +0x10: blend-in rate
-    float    blend_out_delta = 4.0f;   // +0x14: blend-out rate
-    float    playback_rate = 1.0f;     // +0x18: speed multiplier
-    int32_t  duration_ms = -1;         // +0x1C: duration in ms (-1 = full/loop)
-    float    start_phase = 0.0f;       // +0x20: initial phase [0..1]
-    float    weight = 1.0f;            // +0x24: blend weight [0..1]
-    uint8_t  pad_28[0x10]{};           // +0x28..+0x37
-    uint64_t anim_flags = 0u;          // +0x38: eAnimFlags 64-bit bitfield
-    uint64_t secondary_flags = 0u;     // +0x40: secondary anim flags
-    uint64_t ik_control_flags = 0u;    // +0x48: eIkControlFlags 64-bit bitfield
-    uint8_t  pad_50[0x08]{};           // +0x50..+0x57
+    uint32_t anim_dict_hash = 0u;      // +0x08: JOAAT32 anim dict hash ([r14+0x70])
+    uint32_t anim_clip_hash = 0u;      // +0x0C: JOAAT32 anim clip hash ([r14+0x74])
+    float    start_phase = 0.0f;       // +0x10: initial phase [0..1] ([r14+0x78], SetPhase)
+    float    playback_rate = 1.0f;     // +0x14: speed multiplier ([r14+0x7C], SetRate)
+    float    weight = 1.0f;            // +0x18: blend weight [0..1] ([r14+0x94])
+    uint32_t filter_hash = 0u;         // +0x1C: JOAAT32 bone/frame filter hash ([r14+0xC0], SetFilter)
+    float    blend_in_duration = 0.25f;// +0x20: blend-in duration in seconds ([task+0xA94]/[r14+0xDC])
+    float    blend_out_duration = 0.25f;// +0x24: blend-out duration in seconds ([task+0xA98]/[r14+0xFC])
+    int32_t  duration_ms = -1;         // +0x28: duration in ms (-1 = full/loop, [r14+0x1A0])
+    uint8_t  pad_2c[0x0C]{};           // +0x2C..+0x37: sync/time flags ([r14+0x1C4]) & extra flags ([task+0x518])
+    uint64_t anim_flags = 0u;          // +0x38: eAnimFlags 64-bit bitfield ([task+0x500])
+    uint64_t secondary_flags = 0u;     // +0x40: secondary anim flags ([task+0x510])
+    uint64_t ik_control_flags = 0u;    // +0x48: eIkControlFlags 64-bit bitfield ([task+0x508])
+    float    blend_in_override = -1.0f;// +0x50: [task+0xAA0]; <0 lets State 0 (0x0111638E) use +0x20
+    uint32_t pad_54 = 0u;              // +0x54: [task+0xAF8]
     float    initial_pos[3]{};         // +0x58: optional world position
     uint32_t pad_64 = 0u;              // +0x64
     float    initial_rot[3]{};         // +0x68: optional world rotation (degrees)
-    uint8_t  pad_74[0x08]{};           // +0x74..+0x7B
-    uint32_t filter_hash_lo = 0u;      // +0x7C: low 32 bits of filterHash (4-byte aligned!)
-    uint32_t filter_hash_hi = 0u;      // +0x80: high 32 bits of filterHash
-    uint32_t pad_84 = 0u;              // +0x84
-    uint8_t  b_flag = 0u;              // +0x88: boolean flag
+    uint32_t pad_74 = 0u;              // +0x74
+    uint32_t facial_clip_hash = 0u;    // +0x78: optional facial clip hash ([r14+0x19C])
+    uint32_t pad_7c[3]{};              // +0x7C..+0x87 (+0x7C -> [r14+0x188])
+    uint8_t  b_flag = 0u;              // +0x88: b_use_clip_set (0 = anim dict mode, 1 = clip set mode)
     uint8_t  pad_89[7]{};              // +0x89..+0x8F
 };
 
 static_assert(sizeof(ScriptedAnimParams) == 0x90u, "ScriptedAnimParams must be 0x90 bytes");
-static_assert(offsetof(ScriptedAnimParams, anim_dict_hash)  == 0x08u);
-static_assert(offsetof(ScriptedAnimParams, anim_clip_hash)  == 0x0Cu);
-static_assert(offsetof(ScriptedAnimParams, blend_in_delta)  == 0x10u);
-static_assert(offsetof(ScriptedAnimParams, blend_out_delta) == 0x14u);
-static_assert(offsetof(ScriptedAnimParams, playback_rate)   == 0x18u);
-static_assert(offsetof(ScriptedAnimParams, duration_ms)     == 0x1Cu);
-static_assert(offsetof(ScriptedAnimParams, start_phase)     == 0x20u);
-static_assert(offsetof(ScriptedAnimParams, weight)          == 0x24u);
-static_assert(offsetof(ScriptedAnimParams, anim_flags)      == 0x38u);
-static_assert(offsetof(ScriptedAnimParams, secondary_flags) == 0x40u);
-static_assert(offsetof(ScriptedAnimParams, ik_control_flags)== 0x48u);
-static_assert(offsetof(ScriptedAnimParams, initial_pos)     == 0x58u);
-static_assert(offsetof(ScriptedAnimParams, initial_rot)     == 0x68u);
-static_assert(offsetof(ScriptedAnimParams, filter_hash_lo)  == 0x7Cu);
-static_assert(offsetof(ScriptedAnimParams, b_flag)          == 0x88u);
+static_assert(alignof(ScriptedAnimParams) == 16u);
+static_assert(offsetof(ScriptedAnimParams, header)             == 0x00u);
+static_assert(offsetof(ScriptedAnimParams, anim_dict_hash)     == 0x08u);
+static_assert(offsetof(ScriptedAnimParams, anim_clip_hash)     == 0x0Cu);
+static_assert(offsetof(ScriptedAnimParams, start_phase)        == 0x10u);
+static_assert(offsetof(ScriptedAnimParams, playback_rate)      == 0x14u);
+static_assert(offsetof(ScriptedAnimParams, weight)             == 0x18u);
+static_assert(offsetof(ScriptedAnimParams, filter_hash)        == 0x1Cu);
+static_assert(offsetof(ScriptedAnimParams, blend_in_duration)  == 0x20u);
+static_assert(offsetof(ScriptedAnimParams, blend_out_duration) == 0x24u);
+static_assert(offsetof(ScriptedAnimParams, duration_ms)        == 0x28u);
+static_assert(offsetof(ScriptedAnimParams, anim_flags)         == 0x38u);
+static_assert(offsetof(ScriptedAnimParams, secondary_flags)    == 0x40u);
+static_assert(offsetof(ScriptedAnimParams, ik_control_flags)   == 0x48u);
+static_assert(offsetof(ScriptedAnimParams, blend_in_override)  == 0x50u);
+static_assert(offsetof(ScriptedAnimParams, initial_pos)        == 0x58u);
+static_assert(offsetof(ScriptedAnimParams, initial_rot)        == 0x68u);
+static_assert(offsetof(ScriptedAnimParams, facial_clip_hash)   == 0x78u);
+static_assert(offsetof(ScriptedAnimParams, b_flag)             == 0x88u);
 
 // Standard RAGE eAnimFlags bit positions for ScriptedAnimParams+0x38.
 inline constexpr uint64_t kAnimFlagLoop          = 1ULL << 0u; // Repeat animation continuously
@@ -68,6 +74,8 @@ inline constexpr uint64_t kAnimFlagSecondary     = 1ULL << 5u; // Play on second
 
 inline constexpr float  kMinPlaybackRate = 0.25f;
 inline constexpr float  kMaxPlaybackRate = 2.50f;
+inline constexpr float  kDefaultBlendDurationSec = 0.25f;
+inline constexpr float  kMaxLegacyBlendRate = 32.0f;
 inline constexpr double kAnimDictLoadTimeoutSec = 5.0;
 inline constexpr double kAnimStartTimeoutSec = 2.0;
 
@@ -79,6 +87,7 @@ struct AnimPlaybackOptions {
     bool  play_enter_anim = true;
     bool  use_at_position = false;
     float playback_rate = 1.0f;
+    // Values in [0..1] are durations in seconds; legacy GTA V delta rates > 1.0 (e.g. 4.0) convert via 1/rate.
     float blend_in = 4.0f;
     float blend_out = 4.0f;
 };
@@ -88,6 +97,17 @@ struct AnimPlaybackOptions {
         return 1.0f;
     }
     return std::clamp(rate, kMinPlaybackRate, kMaxPlaybackRate);
+}
+
+[[nodiscard]] inline float sanitize_blend_duration_sec(float value, float fallback_sec = kDefaultBlendDurationSec) noexcept {
+    if (!std::isfinite(value)) {
+        return fallback_sec;
+    }
+    const float mag = std::fabs(value);
+    if (mag > 1.0f) {
+        return 1.0f / std::min(mag, kMaxLegacyBlendRate);
+    }
+    return mag;
 }
 
 [[nodiscard]] constexpr uint64_t compute_anim_flags(const AnimPlaybackOptions& opts) noexcept {
@@ -116,16 +136,17 @@ struct AnimPlaybackOptions {
     ScriptedAnimParams p{};
     p.anim_dict_hash = dict_hash;
     p.anim_clip_hash = clip_hash;
-    p.blend_in_delta = std::isfinite(opts.blend_in) ? std::clamp(opts.blend_in, 0.5f, 16.0f) : 4.0f;
-    // The title's scripted-animation task initializes the out rate to +1.0.
-    p.blend_out_delta = std::isfinite(opts.blend_out) ? std::clamp(std::fabs(opts.blend_out), 0.5f, 16.0f) : 4.0f;
-    p.playback_rate = sanitize_playback_rate(opts.playback_rate);
-    p.duration_ms = -1;
     p.start_phase = 0.0f;
+    p.playback_rate = sanitize_playback_rate(opts.playback_rate);
     p.weight = 1.0f;
+    p.filter_hash = 0u;
+    p.blend_in_duration = sanitize_blend_duration_sec(opts.blend_in);
+    p.blend_out_duration = sanitize_blend_duration_sec(opts.blend_out);
+    p.duration_ms = -1;
     p.anim_flags = compute_anim_flags(opts);
     p.secondary_flags = opts.movable ? 1ULL : 0ULL;
     p.ik_control_flags = 0u;
+    p.blend_in_override = -1.0f;
     p.initial_pos[0] = pos.x;
     p.initial_pos[1] = pos.y;
     p.initial_pos[2] = pos.z;
@@ -218,7 +239,7 @@ inline void release_anim_dict(AnimRequestState& st, auto&& remove_dict) {
 }
 
 template <typename DictLoadedFn, typename LaunchFn, typename PlayingFn, typename RemoveDictFn>
-[[nodiscard]] inline AnimTickOutcome advance_anim_request_tick(
+[[nodiscard]] inline AnimTickOutcome advance_anim_request_tick_impl(
     AnimRequestState& st,
     double dt_sec,
     DictLoadedFn&& is_dict_loaded,
@@ -252,10 +273,47 @@ template <typename DictLoadedFn, typename LaunchFn, typename PlayingFn, typename
         }
     }
     if (st.phase == AnimRequestPhase::PlaybackFailed && st.dict_requested) {
-        release_anim_dict(st, remove_dict);
         return AnimTickOutcome::PlaybackFailed;
     }
     return AnimTickOutcome::NoChange;
+}
+
+template <typename DictLoadedFn, typename LaunchFn, typename PlayingFn, typename RemoveDictFn>
+[[nodiscard]] inline AnimTickOutcome advance_anim_request_tick(
+    AnimRequestState& st,
+    double dt_sec,
+    DictLoadedFn&& is_dict_loaded,
+    LaunchFn&& launch_anim,
+    PlayingFn&& is_playing,
+    RemoveDictFn&& remove_dict,
+    double timeout_sec = kAnimDictLoadTimeoutSec) {
+    const AnimTickOutcome outcome = advance_anim_request_tick_impl(
+        st, dt_sec, std::forward<DictLoadedFn>(is_dict_loaded), std::forward<LaunchFn>(launch_anim),
+        std::forward<PlayingFn>(is_playing), remove_dict, timeout_sec);
+    if (outcome == AnimTickOutcome::PlaybackFailed) {
+        release_anim_dict(st, remove_dict);
+    }
+    return outcome;
+}
+
+template <typename DictLoadedFn, typename LaunchFn, typename PlayingFn, typename RemoveDictFn, typename StopFn>
+[[nodiscard]] inline AnimTickOutcome advance_anim_request_tick(
+    AnimRequestState& st,
+    double dt_sec,
+    DictLoadedFn&& is_dict_loaded,
+    LaunchFn&& launch_anim,
+    PlayingFn&& is_playing,
+    RemoveDictFn&& remove_dict,
+    StopFn&& stop_playback,
+    double timeout_sec = kAnimDictLoadTimeoutSec) {
+    const AnimTickOutcome outcome = advance_anim_request_tick_impl(
+        st, dt_sec, std::forward<DictLoadedFn>(is_dict_loaded), std::forward<LaunchFn>(launch_anim),
+        std::forward<PlayingFn>(is_playing), remove_dict, timeout_sec);
+    if (outcome == AnimTickOutcome::PlaybackFailed) {
+        stop_playback(st);
+        release_anim_dict(st, remove_dict);
+    }
+    return outcome;
 }
 
 template <typename DictExistsFn, typename RequestDictFn, typename RemoveDictFn>
@@ -289,12 +347,34 @@ template <typename DictExistsFn, typename RequestDictFn, typename RemoveDictFn>
     return AnimTickOutcome::NoChange;
 }
 
+template <typename DictExistsFn, typename RequestDictFn, typename RemoveDictFn, typename StopFn>
+[[nodiscard]] inline AnimTickOutcome begin_anim_dict_request(
+    AnimRequestState& st,
+    uint32_t dict_hash,
+    uint32_t clip_hash,
+    std::string dict_label,
+    std::string clip_label,
+    const AnimPlaybackOptions& opts,
+    DictExistsFn&& dict_exists,
+    RequestDictFn&& request_dict,
+    RemoveDictFn&& remove_dict,
+    StopFn&& stop_playback) {
+    if (st.phase == AnimRequestPhase::WaitingPlayback || st.phase == AnimRequestPhase::Playing) {
+        stop_playback(st);
+    }
+    return begin_anim_dict_request(
+        st, dict_hash, clip_hash, std::move(dict_label), std::move(clip_label), opts,
+        std::forward<DictExistsFn>(dict_exists), std::forward<RequestDictFn>(request_dict),
+        std::forward<RemoveDictFn>(remove_dict));
+}
+
 // Live native wrapper: stops any active scripted anim + scenario and unloads requested dict.
 inline void stop_active_animation(const natives::Invoker& inv,
                                   vise::NativeHandle ped,
                                   AnimRequestState& st) noexcept {
     if (inv.ready() && ped.valid()) {
-        if ((st.phase == AnimRequestPhase::Playing || st.phase == AnimRequestPhase::WaitingPlayback) &&
+        if ((st.phase == AnimRequestPhase::Playing || st.phase == AnimRequestPhase::WaitingPlayback ||
+             st.phase == AnimRequestPhase::PlaybackFailed) &&
             st.dict_hash != 0u && st.clip_hash != 0u) {
             inv.call<void>(natives::hash::STOP_ANIM_TASK, ped, st.dict_hash, st.clip_hash, -4.0f);
             inv.call<void>(natives::hash::STOP_ENTITY_ANIM, ped, st.dict_hash, st.clip_hash, -4.0f);

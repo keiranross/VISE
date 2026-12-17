@@ -4,12 +4,23 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 namespace vise::core {
 
@@ -20,6 +31,50 @@ constexpr uint32_t max_tick_hz = 240u;
 constexpr uint32_t min_poll_interval_ms = 5u;
 constexpr uint32_t max_poll_interval_ms = 1000u;
 constexpr std::size_t max_config_file_bytes = 256u * 1024u;
+constexpr std::size_t max_dev_bridge_token_bytes = 512u;
+
+bool is_valid_dev_bridge_token(std::string_view token) noexcept
+{
+    if (token.size() > max_dev_bridge_token_bytes)
+        return false;
+    for (char ch : token) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20u || byte == 0x7Fu)
+            return false;
+    }
+    return true;
+}
+
+std::string_view unquote_ascii(std::string_view value) noexcept
+{
+    if (value.size() >= 2u && value.front() == '"' && value.back() == '"')
+        return value.substr(1u, value.size() - 2u);
+    return value;
+}
+
+bool read_env_var(const char* name, std::string& out)
+{
+    out.clear();
+#ifdef _WIN32
+    SetLastError(0u);
+    const DWORD needed = GetEnvironmentVariableA(name, nullptr, 0u);
+    if (needed == 0u)
+        return GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+    std::string buf(static_cast<std::size_t>(needed), '\0');
+    const DWORD wrote = GetEnvironmentVariableA(name, buf.data(), needed);
+    if (wrote == 0u && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+        return false;
+    buf.resize(static_cast<std::size_t>(wrote));
+    out = std::move(buf);
+    return true;
+#else
+    const char* raw = std::getenv(name);
+    if (raw == nullptr)
+        return false;
+    out.assign(raw);
+    return true;
+#endif
+}
 
 bool is_ascii_whitespace(char ch) noexcept
 {
@@ -224,6 +279,7 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
     enum class Section {
         vise,
         luau,
+        dev_bridge,
     };
 
     CoreConfig parsed{};
@@ -267,6 +323,8 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 active_section = Section::vise;
             else if (section_name == "luau")
                 active_section = Section::luau;
+            else if (section_name == "dev_bridge")
+                active_section = Section::dev_bridge;
             else
                 return make_error(line_number, "unsupported section '[" + std::string(section) + "]'");
             continue;
@@ -284,15 +342,58 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
             note(line_number, "empty key name");
             continue;
         }
+
+        if (active_section == Section::luau) {
+            if (value.empty())
+                note(line_number, "empty value for key '" + std::string(raw_key) + "'");
+            continue;
+        }
+
+        const std::string key = to_ascii_lower(raw_key);
+        if (active_section == Section::dev_bridge) {
+            if (key == "token") {
+                const std::string_view unquoted = unquote_ascii(value);
+                if (!is_valid_dev_bridge_token(unquoted)) {
+                    note(line_number, "dev_bridge token contains control characters or exceeds 512 bytes");
+                    continue;
+                }
+                parsed.dev_bridge_token.assign(unquoted.data(), unquoted.size());
+                continue;
+            }
+            if (value.empty()) {
+                note(line_number, "empty value for key '" + std::string(raw_key) + "'");
+                continue;
+            }
+            if (key == "enabled") {
+                bool enabled = false;
+                if (!parse_bool(value, enabled)) {
+                    note(line_number, "dev_bridge enabled must be true, false, 1, or 0");
+                    continue;
+                }
+                parsed.dev_bridge_enabled = enabled;
+            } else if (key == "port") {
+                uint32_t port = 0u;
+                if (!parse_u32_in_range(value, 1u, 65535u, port)) {
+                    note(line_number, "dev_bridge port must be an integer in [1, 65535]");
+                    continue;
+                }
+                parsed.dev_bridge_port = static_cast<uint16_t>(port);
+            } else if (key == "bind" || key == "host") {
+                const std::string_view bind_addr = unquote_ascii(value);
+                if (bind_addr != "127.0.0.1") {
+                    note(line_number, "dev_bridge only allows loopback bind address 127.0.0.1");
+                    continue;
+                }
+            } else {
+                note(line_number, "unknown key '" + std::string(raw_key) + "' in [dev_bridge]");
+            }
+            continue;
+        }
+
         if (value.empty()) {
             note(line_number, "empty value for key '" + std::string(raw_key) + "'");
             continue;
         }
-
-        if (active_section == Section::luau)
-            continue;
-
-        const std::string key = to_ascii_lower(raw_key);
         if (key == "tick_hz") {
             uint32_t hz = 0u;
             if (!parse_u32_in_range(value, min_tick_hz, max_tick_hz, hz)) {
@@ -462,6 +563,28 @@ CoreConfigResult load_core_config_file(const std::filesystem::path& path)
     result = parse_core_config(contents);
     result.file_found = true;
     return result;
+}
+
+void apply_dev_bridge_env_overrides(CoreConfig& config)
+{
+    std::string raw;
+    if (read_env_var("VISE_DEV_BRIDGE", raw)) {
+        const std::string_view trimmed = trim_ascii(raw);
+        bool enabled = false;
+        if (parse_bool(trimmed, enabled))
+            config.dev_bridge_enabled = enabled;
+    }
+    if (read_env_var("VISE_DEV_BRIDGE_PORT", raw)) {
+        const std::string_view trimmed = trim_ascii(raw);
+        uint32_t port = 0u;
+        if (parse_u32_in_range(trimmed, 1u, 65535u, port))
+            config.dev_bridge_port = static_cast<uint16_t>(port);
+    }
+    if (read_env_var("VISE_DEV_BRIDGE_TOKEN", raw)) {
+        const std::string_view trimmed = trim_ascii(raw);
+        if (is_valid_dev_bridge_token(trimmed))
+            config.dev_bridge_token.assign(trimmed.data(), trimmed.size());
+    }
 }
 
 } // namespace vise::core

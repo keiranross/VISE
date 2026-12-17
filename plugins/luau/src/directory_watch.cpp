@@ -243,11 +243,28 @@ const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds, bool include
 
     auto next = read_snapshot();
     if (!next) {
+        // A scan that stopped part way dropped nothing from the cache. Over the script
+        // limit the scan did finish, and the cache keeps the polls cheap.
+        if (unavailable_ != Unavailable::too_many_scripts)
+            cache_.clear();
         observed_.reset();
         pending_ = false;
         return nullptr;
     }
     if (!observed_ || *observed_ != *next) {
+        // The next poll confirms an edit from the file, not from the bytes just kept.
+        std::erase_if(cache_, [&](const auto& entry) {
+            if (!observed_)
+                return false;
+            const auto before = observed_->sources.find(entry.first);
+            const auto after = next->sources.find(entry.first);
+            const bool same_source =
+                before == observed_->sources.end()
+                    ? after == next->sources.end()
+                    : after != next->sources.end() && before->second == after->second;
+            return !same_source || observed_->oversized.contains(entry.first) !=
+                                       next->oversized.contains(entry.first);
+        });
         observed_ = std::move(next);
         pending_ = true;
         return nullptr;

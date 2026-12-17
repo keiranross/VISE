@@ -30,7 +30,7 @@ TRACKS = {
     "boneRotation": (0x98E1750C, 0, 4),
     "boneTranslation": (0xF791A95F, 2, 3),
     "boneScale": (0x7AAA9F60, 2, 3),
-    "genericControl": (0x2DEEFADD, 1, 1),
+    "genericControl": (0x2DEEFADD, 4, 1),
 }
 DEFAULT_BITS = 12
 
@@ -386,6 +386,9 @@ def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_bloc
             pass
 
     img.align(8)
+    clip_tags_at = [img.zeros(0x30) for _ in prepared]
+    clip_props_at = [img.zeros(0x30) for _ in prepared]
+    img.align(8)
     clip_node_at = [img.zeros(0x18) for _ in prepared]
     anim_node_at = [img.zeros(0x18) for _ in prepared]
     img.align(8)
@@ -449,11 +452,13 @@ def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_bloc
     put(dict_at + 0x90, "<I", len(prepared))
     put(dict_at + 0x94, "<I", 0x01000000)
 
-    # clip buckets, chained on collision. Slot is hash % bucket_count (1 -> slot 0).
+    # clip buckets, chained on collision. crClipDictionary keys nodes by u64
+    # ((dict_hash << 32) | clip_hash) and indexes bucket = key64 % bucket_count.
     next_of = [None] * len(prepared)
     slot_head = [None] * bucket_count
     for i in range(len(prepared)):
-        slot = prepared[i]["hash"] % bucket_count
+        clip_key64 = (dict_hash << 32) | prepared[i]["hash"]
+        slot = clip_key64 % bucket_count
         next_of[i] = slot_head[slot]
         slot_head[slot] = i
     for slot, head in enumerate(slot_head):
@@ -500,6 +505,14 @@ def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_bloc
         img.p64(c + 0x28, clip["clip_off"])
         text = clip["clip_text"]
         put(c + 0x30, "<HHI", len(text), len(text) + 1, 1)
+        # Runtime playback (0x021365CF) dereferences clip+0x40 (crTags) without a null check;
+        # emit valid empty 0x30-byte crTags (+0x40) and crProperties (+0x48) structs.
+        img.p64(c + 0x40, clip_tags_at[i])
+        img.p64(c + 0x48, clip_props_at[i])
+        img.p64(clip_tags_at[i] + 0x10, c)
+        put(clip_tags_at[i] + 0x20, "<Q", 1)
+        img.p64(clip_props_at[i] + 0x10, c)
+        put(clip_props_at[i] + 0x20, "<Q", 1)
         put(c + 0x58, "<II", clip["hash"], dict_hash)
         img.p64(c + 0x68, part_at[i])
         put(c + 0x70, "<HH", 1, 1)
@@ -519,7 +532,7 @@ def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_bloc
         put(a + 0x20, "<HHHH", 0x0140, 0, clip["frames"], clip["frames"])
         put(a + 0x28, "<fI", clip["duration"], 0)
         img.p64(a + 0x30, clip["anim_off"])
-        put(a + 0x48, "<I", clip["blocks"][0][1])
+        put(a + 0x48, "<I", max(len(bl[0]) for bl in clip["blocks"]))
         img.p64(a + 0x50, block_arr_at[i])
         put(a + 0x58, "<HH", len(clip["blocks"]), 1)
         if clip["tracks"]:
@@ -582,13 +595,13 @@ def smoke_clips():
             "keyframes": [[0, 0, 0, 1], [0, 0, 0, 1]],
         }],
     }
-    frames = 30
+    frames = 60
     wave_tracks = []
     for bone, amp, phase in (
         ("skel_r_clavicle", 0.35, 0.0),
-        ("skel_r_upperarm", 0.95, 0.0),
-        ("skel_r_forearm", 1.15, 0.6),
-        ("skel_r_hand", 0.45, 1.2),
+        ("skel_r_upperarm", 1.10, 0.0),
+        ("skel_r_forearm", 1.20, 0.6),
+        ("skel_r_hand", 0.50, 1.2),
     ):
         wave_tracks.append({
             "bone": bone,

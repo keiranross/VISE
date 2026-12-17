@@ -51,6 +51,18 @@ if(BUILD_TESTING)
     add_test(NAME vise.offline.core.config COMMAND vise_core_config_tests)
     set_tests_properties(vise.offline.core.config PROPERTIES TIMEOUT 15)
 
+    add_executable(vise_dev_bridge_tests dev_bridge_tests.cpp)
+    target_link_libraries(vise_dev_bridge_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_dev_bridge_tests)
+    add_test(NAME vise.offline.core.dev_bridge COMMAND vise_dev_bridge_tests)
+    set_tests_properties(vise.offline.core.dev_bridge PROPERTIES TIMEOUT 20)
+
+    add_executable(vise_shop_catalog_tests shop_catalog_tests.cpp)
+    target_link_libraries(vise_shop_catalog_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_shop_catalog_tests)
+    add_test(NAME vise.offline.core.shop_catalog COMMAND vise_shop_catalog_tests)
+    set_tests_properties(vise.offline.core.shop_catalog PROPERTIES TIMEOUT 15)
+
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/native_map_fixture_config.hpp"
         CONTENT "#pragma once\nconstexpr auto natives_1021_path = u8R\"vise(${PROJECT_SOURCE_DIR}/profiles/natives.1.0.2.1.json)vise\";\n")
 
@@ -178,6 +190,18 @@ if(BUILD_TESTING)
 
     add_executable(vise_timecycle_vars_tests timecycle_vars_tests.cpp)
     target_link_libraries(vise_timecycle_vars_tests PRIVATE vise::offline_core)
+
+    add_executable(vise_anim_pose_tests anim_pose_tests.cpp)
+    target_link_libraries(vise_anim_pose_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_anim_pose_tests)
+    add_test(NAME vise.offline.core.anim_pose COMMAND vise_anim_pose_tests)
+    set_tests_properties(vise.offline.core.anim_pose PROPERTIES TIMEOUT 15)
+
+    add_executable(vise_perf_budget_tests perf_budget_tests.cpp)
+    target_link_libraries(vise_perf_budget_tests PRIVATE vise::offline_core)
+    vise_offline_warnings(vise_perf_budget_tests)
+    add_test(NAME vise.offline.core.perf_budget COMMAND vise_perf_budget_tests)
+    set_tests_properties(vise.offline.core.perf_budget PROPERTIES TIMEOUT 15)
     vise_offline_warnings(vise_timecycle_vars_tests)
     add_test(NAME vise.offline.core.timecycle_vars COMMAND vise_timecycle_vars_tests)
     set_tests_properties(vise.offline.core.timecycle_vars PROPERTIES TIMEOUT 15)

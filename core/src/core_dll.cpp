@@ -2,6 +2,7 @@
 
 #include <vise/call_hook.hpp>
 #include <vise/core_config.hpp>
+#include <vise/dev_bridge.hpp>
 #include <vise/compat/vicehook_host.hpp>
 #include <vise/code_locator.hpp>
 #include <vise/core_runtime.h>
@@ -40,6 +41,7 @@
 #include <vise/profile.hpp>
 #include <vise/program_task_cache.hpp>
 #include <vise/script_tick_scheduler.hpp>
+#include <vise/anim_pose.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
@@ -72,6 +74,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -776,6 +779,38 @@ void log_runtime_fault(std::string_view prefix,
                        const vise::core::FaultReport& report) noexcept;
 void log_runtime_info(std::string_view message) noexcept;
 void log_runtime_message(vise_log_level_t level, std::string_view message) noexcept;
+
+// Severe frame only (> one 60 Hz frame). At most one line per 10 s.
+// Caller holds g_core_dispatch_mutex, which serializes the rate-limit clock.
+void note_perf_hitch(const vise::offline::Core& core) noexcept
+{
+    try {
+        const vise::PerfBudgetTracker::Snapshot snap = core.perf_budget();
+        if (snap.last_frame_us <= vise::PerfBudgetTracker::severe_hitch_us)
+            return;
+
+        static std::chrono::steady_clock::time_point last_log{};
+        const auto now = std::chrono::steady_clock::now();
+        if (last_log.time_since_epoch().count() != 0 &&
+            now - last_log < std::chrono::seconds(10))
+            return;
+
+        char line[vise::PerfBudgetTracker::diag_capacity + 32]{};
+        int wrote = 0;
+        if (snap.last_hitch[0] != '\0')
+            wrote = std::snprintf(line, sizeof(line), "perf hitch: %s", snap.last_hitch);
+        else
+            wrote = std::snprintf(line, sizeof(line), "perf hitch: severe %lluus",
+                                  static_cast<unsigned long long>(snap.last_frame_us));
+        if (wrote <= 0)
+            return;
+        last_log = now;
+        const auto level = snap.frame_severe_count > 0u ? VISE_LOG_WARN : VISE_LOG_INFO;
+        log_runtime_message(level, std::string_view(line));
+    } catch (...) {
+    }
+}
+
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 void note_vicehook_overlay_draw_skipped() noexcept
 {
@@ -2112,6 +2147,364 @@ struct SpawnInterceptHooks {
     }
 };
 
+using PoseFkFn = void (*)(void* state, float* frame, const vise::ChannelRecord* records);
+using PedFromHandleFn = void* (*)(const uint64_t* handle_16b);
+using PedSkeletonOfFn = void* (*)(void* ped);
+
+struct AnimPoseHookState {
+    vise::core::JumpHook hook;
+    std::atomic<void*> original{nullptr};
+    std::atomic<bool> disabled{false};
+    std::atomic<bool> has_overrides{false};
+    vise::AnimPoseManager manager{};
+};
+
+// Never freed after hook installation so any FK worker exiting the detour stays valid.
+std::atomic<AnimPoseHookState*> g_anim_pose_hook{nullptr};
+
+struct PoseFkApplyCtx {
+    AnimPoseHookState* bridge = nullptr;
+    void* state = nullptr;
+    float* frame = nullptr;
+    const vise::ChannelRecord* records = nullptr;
+};
+
+void pose_fk_apply_thunk(void* raw)
+{
+    auto& ctx = *static_cast<PoseFkApplyCtx*>(raw);
+    const auto state_addr = reinterpret_cast<uint64_t>(ctx.state);
+    if (!ctx.bridge->manager.acquire().contains_ped(state_addr))
+        return;
+
+    // Sum per-group bone counts from pose_state (+0x14 group count, +0x18 group ptrs, group+0x6C u16 count).
+    uint32_t group_count = 0u;
+    std::memcpy(&group_count, static_cast<const uint8_t*>(ctx.state) + 0x14u, sizeof(group_count));
+    if (group_count == 0u || group_count > 64u)
+        return;
+
+    std::size_t bone_count = 0u;
+    const auto* group_ptrs =
+        reinterpret_cast<const uintptr_t*>(static_cast<const uint8_t*>(ctx.state) + 0x18u);
+    for (uint32_t g = 0u; g < group_count; ++g) {
+        const uintptr_t group = group_ptrs[g];
+        if (group < 0x10000u)
+            return;
+        uint16_t count = 0u;
+        std::memcpy(&count, reinterpret_cast<const uint8_t*>(group) + 0x6Cu, sizeof(count));
+        bone_count += count;
+        if (bone_count > 4096u)
+            return;
+    }
+    if (bone_count == 0u)
+        return;
+
+    // Compute a safe float span upper bound from non-shared channel records.
+    std::size_t frame_floats = 0u;
+    for (std::size_t i = 0u; i < bone_count; ++i) {
+        const vise::ChannelRecord& rec = ctx.records[i];
+        if ((rec.rotation & 0x8000u) == 0u) {
+            const std::size_t end = static_cast<std::size_t>(rec.rotation & 0x7FFFu) + 4u;
+            if (end > frame_floats && end <= 65536u)
+                frame_floats = end;
+        }
+        if ((rec.translation & 0x8000u) == 0u) {
+            const std::size_t end = static_cast<std::size_t>(rec.translation & 0x7FFFu) + 4u;
+            if (end > frame_floats && end <= 65536u)
+                frame_floats = end;
+        }
+    }
+    if (frame_floats == 0u)
+        return;
+
+    (void)ctx.bridge->manager.apply_to_frame(ctx.frame, frame_floats, ctx.records, bone_count,
+                                             state_addr, /*skip_shared_standin=*/true);
+}
+
+void pose_fk_detour(void* state, float* frame, const vise::ChannelRecord* records)
+{
+    auto* const bridge = g_anim_pose_hook.load(std::memory_order_acquire);
+    if (!bridge)
+        return;
+    auto* const original = reinterpret_cast<PoseFkFn>(bridge->original.load(std::memory_order_acquire));
+    if (!original)
+        return;
+    if (!bridge->disabled.load(std::memory_order_acquire) &&
+        bridge->has_overrides.load(std::memory_order_acquire) &&
+        state != nullptr && frame != nullptr && records != nullptr) {
+        PoseFkApplyCtx ctx{bridge, state, frame, records};
+        const auto fault = vise::core::invoke_guarded(&pose_fk_apply_thunk, &ctx);
+        if (fault.faulted) {
+            bridge->disabled.store(true, std::memory_order_release);
+            log_runtime_fault("anim pose FK detour faulted; disabled: ", state, fault);
+        }
+    }
+    original(state, frame, records);
+}
+
+struct AnimPoseBridge {
+    static constexpr uint32_t kPedSkeletonOfRva = 0x04E258A0u;
+    static constexpr uint32_t kPedFromHandleRva = 0x0526E340u;
+    static constexpr std::array<uint8_t, 16> kPedSkeletonPrologue = {
+        0x56u, 0x48u, 0x83u, 0xECu, 0x20u, 0x48u, 0x89u, 0xCEu,
+        0xE8u, 0x43u, 0x00u, 0x00u, 0x00u, 0x48u, 0x85u, 0xC0u,
+    };
+
+    struct PedResolveCtx {
+        PedFromHandleFn ped_from_handle = nullptr;
+        PedSkeletonOfFn ped_skeleton_of = nullptr;
+        uint64_t ped_id = 0u;
+        uint64_t out_state = 0u;
+    };
+
+    static void resolve_pose_state_thunk(void* raw)
+    {
+        auto& ctx = *static_cast<PedResolveCtx*>(raw);
+        void* ped_ptr = nullptr;
+        if (ctx.ped_from_handle) {
+            const uint64_t handle[2] = {ctx.ped_id, 0u};
+            ped_ptr = ctx.ped_from_handle(handle);
+        }
+        if (!ped_ptr && ctx.ped_id >= 0x100000000ULL &&
+            is_readable_addr(static_cast<uintptr_t>(ctx.ped_id), 0x100u)) {
+            ped_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(ctx.ped_id));
+        }
+        if (!ped_ptr || !ctx.ped_skeleton_of)
+            return;
+        void* const state = ctx.ped_skeleton_of(ped_ptr);
+        if (state && is_readable_addr(reinterpret_cast<uintptr_t>(state), 0x200u))
+            ctx.out_state = reinterpret_cast<uint64_t>(state);
+    }
+
+    struct OwnerPedEntry {
+        uint64_t owner = 0u;
+        uint64_t ped_key = 0u;
+        uint64_t state_addr = 0u;
+        float weight = 1.0f;
+        vise::PoseBlend blend = vise::PoseBlend::replace;
+        int64_t ttl_ms = 0;
+        std::vector<vise::BoneOverride> bones;
+    };
+
+    void* fk_target = nullptr;
+    PedFromHandleFn ped_from_handle = nullptr;
+    PedSkeletonOfFn ped_skeleton_of = nullptr;
+    AnimPoseHookState* hook_state = nullptr;
+    std::mutex mutex{};
+    std::vector<OwnerPedEntry> entries{};
+    vise_anim_pose_api_v1 api_table{};
+
+    AnimPoseBridge() noexcept
+    {
+        api_table.size = static_cast<uint32_t>(sizeof(vise_anim_pose_api_v1));
+        api_table.reserved = 0u;
+        api_table.ctx = this;
+        api_table.set_override = &AnimPoseBridge::c_set_override;
+        api_table.clear_ped = &AnimPoseBridge::c_clear_ped;
+        api_table.clear_owner = &AnimPoseBridge::c_clear_owner;
+        api_table.is_hook_active = &AnimPoseBridge::c_is_hook_active;
+    }
+
+    void locate(uint64_t image_base, uint32_t image_size) noexcept
+    {
+        const auto verified = [=](uintptr_t address, std::span<const uint8_t> prologue) -> void* {
+            if (!is_exec_in_image_bounds(address, image_base, image_size) ||
+                prologue.size() > image_base + image_size - address ||
+                !is_readable_addr(address, prologue.size())) {
+                return nullptr;
+            }
+            auto* const code = reinterpret_cast<void*>(address);
+            return std::memcmp(code, prologue.data(), prologue.size()) == 0 ? code : nullptr;
+        };
+        fk_target = verified(image_base + vise::kPoseFkRva,
+                             std::span<const uint8_t>(vise::kPoseFkPrologue, vise::kPoseFkPrologueSize));
+        ped_from_handle = reinterpret_cast<PedFromHandleFn>(
+            verified(image_base + kPedFromHandleRva, vise::core::clothing_ped_from_handle_prologue_1_0_2_1));
+        ped_skeleton_of = reinterpret_cast<PedSkeletonOfFn>(
+            verified(image_base + kPedSkeletonOfRva, kPedSkeletonPrologue));
+    }
+
+    [[nodiscard]] bool ready() const noexcept
+    {
+        return fk_target != nullptr && ped_from_handle != nullptr && ped_skeleton_of != nullptr;
+    }
+
+    [[nodiscard]] bool ensure_installed_locked() noexcept
+    {
+        if (hook_state != nullptr)
+            return !hook_state->disabled.load(std::memory_order_acquire);
+        if (!ready())
+            return false;
+        auto state = std::unique_ptr<AnimPoseHookState>(new (std::nothrow) AnimPoseHookState());
+        if (!state)
+            return false;
+        auto* const prev = g_anim_pose_hook.exchange(state.get(), std::memory_order_acq_rel);
+        std::string err;
+        // First 6 bytes of 0x04DA5740 are push r15; push r14; push r13 (position-independent).
+        if (!state->hook.install(
+                fk_target, reinterpret_cast<void*>(&pose_fk_detour),
+                std::span<const uint8_t>(vise::kPoseFkPrologue, vise::kPoseFkPrologueSize),
+                6u, std::nullopt, &err, &state->original)) {
+            g_anim_pose_hook.store(prev, std::memory_order_release);
+            log_runtime_message(VISE_LOG_WARN,
+                                std::string("anim pose FK hook install failed: ") + err);
+            return false;
+        }
+        hook_state = state.release();
+        log_runtime_info("anim pose FK hook installed at 0x04DA5740");
+        return true;
+    }
+
+    void sync_has_overrides_locked() noexcept
+    {
+        if (hook_state) {
+            hook_state->has_overrides.store(!entries.empty(), std::memory_order_release);
+        }
+    }
+
+    static vise_status_t VISE_CALL c_set_override(void* ctx, uint64_t ped, uint64_t owner_tag,
+                                                  const vise_anim_pose_override_v1* ov) noexcept
+    {
+        if (!ctx || !ov || ov->size < sizeof(vise_anim_pose_override_v1) || ped == 0u || owner_tag == 0u)
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        if (!self.ensure_installed_locked())
+            return VISE_ERR_UNAVAILABLE;
+
+        PedResolveCtx rctx{self.ped_from_handle, self.ped_skeleton_of, ped, 0u};
+        const auto fault = vise::core::invoke_guarded(&resolve_pose_state_thunk, &rctx);
+        if (fault.faulted || rctx.out_state == 0u)
+            return VISE_ERR_NOT_FOUND;
+
+        vise::BoneOverride bone{};
+        bone.bone = ov->bone;
+        bone.write_rotation = (ov->flags & VISE_ANIM_POSE_WRITE_ROTATION) != 0u;
+        bone.write_translation = (ov->flags & VISE_ANIM_POSE_WRITE_TRANSLATION) != 0u;
+        bone.rotation = {ov->rot_x, ov->rot_y, ov->rot_z, ov->rot_w};
+        bone.translation = {ov->pos_x, ov->pos_y, ov->pos_z};
+
+        OwnerPedEntry* target_entry = nullptr;
+        for (auto& e : self.entries) {
+            if (e.owner == owner_tag && (e.ped_key == ped || e.state_addr == rctx.out_state)) {
+                e.ped_key = ped;
+                e.state_addr = rctx.out_state;
+                target_entry = &e;
+                break;
+            }
+        }
+        if (!target_entry) {
+            self.entries.push_back(OwnerPedEntry{owner_tag, ped, rctx.out_state, ov->weight,
+                                                 (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u
+                                                     ? vise::PoseBlend::additive
+                                                     : vise::PoseBlend::replace,
+                                                 ov->ttl_ms, {}});
+            target_entry = &self.entries.back();
+        } else {
+            target_entry->weight = ov->weight;
+            target_entry->blend = (ov->flags & VISE_ANIM_POSE_ADDITIVE) != 0u
+                                      ? vise::PoseBlend::additive
+                                      : vise::PoseBlend::replace;
+            target_entry->ttl_ms = ov->ttl_ms;
+        }
+        bool updated = false;
+        for (auto& b : target_entry->bones) {
+            if (b.bone == bone.bone) {
+                b = bone;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated)
+            target_entry->bones.push_back(bone);
+
+        vise::PoseOverrideDesc desc{};
+        desc.ped = target_entry->state_addr;
+        desc.owner = owner_tag;
+        desc.weight = target_entry->weight;
+        desc.blend = target_entry->blend;
+        desc.mask = vise::PoseMask::full;
+        desc.ttl_ms = target_entry->ttl_ms;
+        desc.bones = target_entry->bones.data();
+        desc.bone_count = target_entry->bones.size();
+        const auto st = self.hook_state->manager.set_override(desc);
+        if (st != vise::PoseStatus::ok)
+            return VISE_ERR_INVALID_ARG;
+        self.sync_has_overrides_locked();
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_clear_ped(void* ctx, uint64_t ped) noexcept
+    {
+        if (!ctx || ped == 0u)
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        uint64_t state_addr = 0u;
+        if (self.ready()) {
+            PedResolveCtx rctx{self.ped_from_handle, self.ped_skeleton_of, ped, 0u};
+            const auto fault = vise::core::invoke_guarded(&resolve_pose_state_thunk, &rctx);
+            if (!fault.faulted)
+                state_addr = rctx.out_state;
+        }
+        for (auto it = self.entries.begin(); it != self.entries.end();) {
+            if (it->ped_key == ped || (state_addr != 0u && it->state_addr == state_addr)) {
+                if (self.hook_state)
+                    (void)self.hook_state->manager.clear_ped(it->state_addr);
+                it = self.entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (self.hook_state && state_addr != 0u)
+            (void)self.hook_state->manager.clear_ped(state_addr);
+        self.sync_has_overrides_locked();
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_clear_owner(void* ctx, uint64_t owner_tag) noexcept
+    {
+        if (!ctx || owner_tag == 0u)
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<AnimPoseBridge*>(ctx);
+        std::lock_guard<std::mutex> lock(self.mutex);
+        for (auto it = self.entries.begin(); it != self.entries.end();) {
+            if (it->owner == owner_tag)
+                it = self.entries.erase(it);
+            else
+                ++it;
+        }
+        if (self.hook_state)
+            (void)self.hook_state->manager.clear_owner(owner_tag);
+        self.sync_has_overrides_locked();
+        return VISE_OK;
+    }
+
+    static int32_t VISE_CALL c_is_hook_active(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0;
+        const auto& self = *static_cast<const AnimPoseBridge*>(ctx);
+        if (!self.ready())
+            return 0;
+        if (self.hook_state && self.hook_state->disabled.load(std::memory_order_acquire))
+            return 0;
+        return 1;
+    }
+
+    const vise_anim_pose_api_v1* api() const noexcept { return &api_table; }
+
+    ~AnimPoseBridge() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        entries.clear();
+        if (hook_state) {
+            hook_state->has_overrides.store(false, std::memory_order_release);
+            hook_state->disabled.store(true, std::memory_order_release);
+            (void)hook_state->hook.uninstall();
+        }
+    }
+};
+
 struct ScriptThreadProbeContext {
     void* script_thread = nullptr;
     uint64_t img_base = 0u;
@@ -2295,39 +2688,76 @@ bool other_thread_holds_pin(uintptr_t thread) noexcept
     return std::chrono::steady_clock::now().time_since_epoch().count() < until;
 }
 
-// Waits for any in-flight script_tick_detour() dispatch to exit and acquires
-// dispatch_lock before resetting scheduler.rich_pin. script_tick_detour()
-// mutates rich_pin under dispatch_lock (not g_core_dispatch_mutex); acquiring
-// dispatch_lock outside g_core_dispatch_mutex preserves the lock order used by
-// script_tick_detour().
-void drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds timeout) noexcept
+// Acquires dispatch_lock once no script thread is inside a tick, and resets
+// scheduler.rich_pin before returning. The lock stays held: the caller nulls
+// the bridge, then clears it. script_tick_detour() mutates rich_pin under
+// dispatch_lock (not g_core_dispatch_mutex); taking dispatch_lock outside
+// g_core_dispatch_mutex preserves that order. False on timeout, lock not held.
+bool quiesce_script_bridge(std::chrono::milliseconds timeout) noexcept
 {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (true) {
         if (g_script_bridge.in_dispatch.load(std::memory_order_acquire) == 0u &&
             !g_script_bridge.dispatch_lock.test_and_set(std::memory_order_acquire)) {
-            g_script_bridge.scheduler.rich_pin.reset();
-            publish_pin_hint();
+            // Story ticks bump in_dispatch without dispatch_lock. Recheck after
+            // the acquire so a tick that entered in that window is not declared done.
+            if (g_script_bridge.in_dispatch.load(std::memory_order_acquire) == 0u) {
+                g_script_bridge.scheduler.rich_pin.reset();
+                publish_pin_hint();
+                return true;
+            }
             g_script_bridge.dispatch_lock.clear(std::memory_order_release);
-            return;
         }
         if (std::chrono::steady_clock::now() >= deadline)
-            return;
+            return false;
         std::this_thread::yield();
     }
 }
 
+// 500 ms is only how long we wait before saying so. A tick still inside
+// core->dispatch (scriptWait yields the fiber and keeps in_dispatch) must not
+// come back onto a freed Core, so a timeout is not permission to null it.
+// A few more tries, then keep waiting: pointers are cleared only once the
+// detour has left, and this stack frame (Core, spawners, text labels) stays up.
 void clear_script_bridge() noexcept
 {
     g_script_bridge.active.store(false, std::memory_order_release);
-    drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
-    std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-    g_script_bridge.ped_spawn = nullptr;
-    g_script_bridge.object_spawn = nullptr;
-    g_script_bridge.item_give = nullptr;
-    g_script_bridge.core = nullptr;
-    g_script_bridge.story = nullptr;
-    g_script_bridge.text_labels = nullptr;
+    bool quiesced = quiesce_script_bridge(std::chrono::milliseconds(500));
+    if (!quiesced) {
+        log_runtime_message(
+            VISE_LOG_WARN,
+            "script-thread shutdown: a tick still holds core after 500 ms "
+            "(in_dispatch or dispatch_lock); not releasing core, spawners, or text labels");
+        for (uint32_t attempt = 0u; attempt < 4u && !quiesced; ++attempt)
+            quiesced = quiesce_script_bridge(std::chrono::milliseconds(500));
+    }
+    if (!quiesced) {
+        log_runtime_message(
+            VISE_LOG_WARN,
+            "script-thread shutdown: dispatch still in flight; core stays alive and "
+            "vise_core stays loaded until the game exits");
+        uint32_t waits = 0u;
+        while (!quiesced) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            quiesced = quiesce_script_bridge(std::chrono::milliseconds(500));
+            ++waits;
+            if (waits % 10u == 0u) {
+                log_runtime_message(
+                    VISE_LOG_WARN,
+                    "script-thread shutdown: still inside a script tick; core was not released");
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
+        g_script_bridge.ped_spawn = nullptr;
+        g_script_bridge.object_spawn = nullptr;
+        g_script_bridge.item_give = nullptr;
+        g_script_bridge.core = nullptr;
+        g_script_bridge.story = nullptr;
+        g_script_bridge.text_labels = nullptr;
+    }
+    g_script_bridge.dispatch_lock.clear(std::memory_order_release);
 }
 
 // Called on the script thread while a tick is due. True when the game script
@@ -2477,14 +2907,27 @@ void script_tick_detour(void* script_thread)
         return;
     }
     if (!in_vise_tick && g_script_bridge.active.load(std::memory_order_acquire)) {
-        g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
+        // Same shape as the plugin DispatchScopeGuard: a throw from story->tick
+        // must not leave in_dispatch elevated or the shutdown drain never finishes.
+        struct StoryInDispatchGuard {
+            bool tick_flag = false;
+            StoryInDispatchGuard() noexcept
+            {
+                g_script_bridge.in_dispatch.fetch_add(1u, std::memory_order_acq_rel);
+            }
+            ~StoryInDispatchGuard() noexcept
+            {
+                if (tick_flag)
+                    g_in_story_tick = false;
+                g_script_bridge.in_dispatch.fetch_sub(1u, std::memory_order_acq_rel);
+            }
+        } story_guard;
         if (g_script_bridge.active.load(std::memory_order_acquire) &&
             g_script_bridge.story && g_script_bridge.story->pending()) {
             g_in_story_tick = true;
+            story_guard.tick_flag = true;
             g_script_bridge.story->tick(reinterpret_cast<uintptr_t>(script_thread));
-            g_in_story_tick = false;
         }
-        g_script_bridge.in_dispatch.fetch_sub(1u, std::memory_order_release);
     }
 
     vise::core::game_ui_map_rows_tick();
@@ -2609,6 +3052,7 @@ void script_tick_detour(void* script_thread)
                                     if (g_script_bridge.story)
                                         g_script_bridge.story->sample_mission_flag();
                                     (void)g_script_bridge.core->dispatch(dt_seconds);
+                                    note_perf_hitch(*g_script_bridge.core);
                                     replay_held_story_saves();
                                     vise::core::game_ui_game_thread_tick(g_game_ui);
                                     // Game text labels a script gave words: point them
@@ -3706,6 +4150,10 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            " enable_overlay=" + std::string(config.enable_overlay ? "true" : "false") +
            (!config.enable_save_blob ? " enable_save_blob=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
+           (config.dev_bridge_enabled
+                ? (" dev_bridge=127.0.0.1:" + std::to_string(config.dev_bridge_port) +
+                   (config.dev_bridge_token.empty() ? "" : " dev_bridge_auth=bearer"))
+                : "") +
            " profiles_dir='" + config.profiles_dir +
            "' plugins_dir='" + config.plugins_dir +
            "' scripts_dir='" + config.scripts_dir + "'";
@@ -3926,12 +4374,18 @@ public:
         }
         log(VISE_LOG_INFO,
             "vise_core bootstrap started; version=" + bundle_version + "; root=" + path_to_utf8(root_path));
+        {
+            std::lock_guard<std::mutex> meta_lock(meta_mutex_);
+            bundle_version_ = bundle_version;
+            start_time_ = std::chrono::steady_clock::now();
+        }
 
         TraceConfig trace_config;
         const auto config_result = load_runtime_config(root_path / L"vise.ini", trace_config);
         vise::core::CoreConfig config{};
         if (config_result.ok) {
             config = config_result.config;
+            vise::core::apply_dev_bridge_env_overrides(config);
             if (config_result.file_found) {
                 log(VISE_LOG_INFO,
                     "loaded config from 'vise.ini': " + format_config_summary(config));
@@ -3941,6 +4395,7 @@ public:
             }
         } else {
             config = config_result.config; // every line that did parse; defaults for the rest
+            vise::core::apply_dev_bridge_env_overrides(config);
             log(VISE_LOG_WARN,
                 "problem in 'vise.ini' (" + config_result.error +
                     "); using: " + format_config_summary(config));
@@ -4090,10 +4545,31 @@ private:
     void log(vise_log_level_t level, std::string_view message)
     {
         // Keep the history even when vise.log cannot be opened (ABI 1.7 read_log).
-        (void)log_history_.append(level, message);
+        const uint64_t prev_seq = log_history_.last_sequence();
+        const uint64_t new_seq = log_history_.append(level, message);
+        if (new_seq > prev_seq) {
+            const uint64_t now_ms = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count());
+            std::lock_guard<std::mutex> ts_lock(log_ts_mutex_);
+            const uint64_t count = new_seq - prev_seq;
+            const uint64_t first = (count > VISE_LOG_HISTORY_LINES)
+                                       ? (new_seq - VISE_LOG_HISTORY_LINES + 1u)
+                                       : (prev_seq + 1u);
+            for (uint64_t s = first; s <= new_seq; ++s) {
+                log_timestamps_[static_cast<std::size_t>(s % VISE_LOG_HISTORY_LINES)] = {s, now_ms};
+            }
+        }
         // vise.log is written on the log writer's own thread. An error waits
         // until it is on the file, in case the game dies right after it.
         log_writer_.write_line(log_level_label(level), message, level >= VISE_LOG_ERROR);
+    }
+
+    uint64_t lookup_log_timestamp_ms(uint64_t seq) const noexcept
+    {
+        std::lock_guard<std::mutex> ts_lock(log_ts_mutex_);
+        const auto& slot = log_timestamps_[static_cast<std::size_t>(seq % VISE_LOG_HISTORY_LINES)];
+        return (slot.seq == seq) ? slot.timestamp_ms : 0u;
     }
 
     static void plugin_log_sink(void* context,
@@ -4212,6 +4688,164 @@ private:
                      std::vector<vise::core::NativeMapParseResult> native_maps)
     {
         try {
+            struct DevBridgeRuntimeState {
+                std::mutex mutex;
+                std::string build = "unmatched";
+                vise::offline::Core* core = nullptr;
+                vise::offline::PluginManager* manager = nullptr;
+                vise_luau_dev_list_scripts_fn luau_list_scripts = nullptr;
+                vise_luau_dev_reload_fn luau_reload = nullptr;
+                vise_luau_dev_eval_fn luau_eval = nullptr;
+            };
+
+            DevBridgeRuntimeState dev_bridge_state{};
+            vise::core::DevBridge dev_bridge{};
+            struct DevBridgeStopGuard {
+                vise::core::DevBridge& bridge;
+                DevBridgeRuntimeState& state;
+                bool stopped = false;
+
+                ~DevBridgeStopGuard() { reset(); }
+
+                void reset()
+                {
+                    if (stopped)
+                        return;
+                    stopped = true;
+                    {
+                        std::lock_guard<std::mutex> lock(state.mutex);
+                        state.core = nullptr;
+                        state.manager = nullptr;
+                        state.luau_list_scripts = nullptr;
+                        state.luau_reload = nullptr;
+                        state.luau_eval = nullptr;
+                    }
+                    bridge.stop();
+                }
+            } dev_bridge_outer_guard{dev_bridge, dev_bridge_state};
+
+            if (config.dev_bridge_enabled) {
+                vise::core::DevBridgeConfig db_cfg{};
+                db_cfg.enabled = true;
+                db_cfg.bind_address = "127.0.0.1";
+                db_cfg.port = config.dev_bridge_port;
+                db_cfg.token = config.dev_bridge_token;
+
+                vise::core::DevBridgeCallbacks db_cb{};
+                db_cb.log_history = &log_history_;
+                db_cb.lookup_log_timestamp_ms = [this](uint64_t seq) {
+                    return lookup_log_timestamp_ms(seq);
+                };
+                db_cb.log = [this](vise_log_level_t lvl, std::string_view msg) {
+                    log(lvl, msg);
+                };
+                db_cb.get_health = [this, &dev_bridge_state]() {
+                    vise::core::DevBridgeHealth h{};
+                    {
+                        std::lock_guard<std::mutex> meta_lock(meta_mutex_);
+                        h.vise_version = bundle_version_;
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now >= start_time_) {
+                            h.uptime_ms = static_cast<uint64_t>(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    now - start_time_).count());
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                        h.build = dev_bridge_state.build;
+                        h.luau_eval_ready = (dev_bridge_state.luau_eval != nullptr);
+                    }
+                    h.tick_count = g_tick_count.load(std::memory_order_relaxed);
+                    h.game_thread_ready =
+                        (g_state.load(std::memory_order_acquire) == VISE_CORE_ACTIVE) &&
+                        (h.tick_count > 0u);
+                    h.plugin_count = g_loaded_plugins.load(std::memory_order_relaxed);
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+                    {
+                        std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
+                        if (g_active_dx12_overlay != nullptr && g_active_dx12_overlay->installed()) {
+                            h.overlay_installed = true;
+                            h.fps = g_active_dx12_overlay->stats().fps;
+                        }
+                    }
+#endif
+                    return h;
+                };
+                db_cb.get_perf = [&dev_bridge_state]() {
+                    vise::offline::Core* active_core = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                        active_core = dev_bridge_state.core;
+                    }
+                    return active_core ? active_core->perf_budget()
+                                       : vise::PerfBudgetTracker::Snapshot{};
+                };
+                db_cb.get_plugins = [&dev_bridge_state]() {
+                    std::vector<vise::core::DevBridgePluginInfo> out;
+                    vise::offline::PluginManager* active_mgr = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                        active_mgr = dev_bridge_state.manager;
+                    }
+                    if (!active_mgr)
+                        return out;
+                    for (const auto& name : active_mgr->loaded_names()) {
+                        out.push_back({name, "", true});
+                    }
+                    for (const auto& name : active_mgr->plain_names()) {
+                        out.push_back({name, "plain", true});
+                    }
+                    return out;
+                };
+                db_cb.get_luau_list_scripts = [&dev_bridge_state]() {
+                    std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                    return dev_bridge_state.luau_list_scripts;
+                };
+                db_cb.get_luau_reload = [&dev_bridge_state]() {
+                    std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                    return dev_bridge_state.luau_reload;
+                };
+                db_cb.get_luau_eval = [&dev_bridge_state]() {
+                    std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                    return dev_bridge_state.luau_eval;
+                };
+                db_cb.capture_screenshot = [](uint32_t timeout_ms) {
+                    vise::core::DevBridgeScreenshot out{};
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+                    vise::core::Dx12ImGuiOverlay* active_overlay = nullptr;
+                    {
+                        std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
+                        active_overlay = g_active_dx12_overlay;
+                    }
+                    if (active_overlay == nullptr || !active_overlay->installed()) {
+                        out.error = "DX12 overlay is not installed";
+                        return out;
+                    }
+                    auto shot = active_overlay->capture_backbuffer(timeout_ms);
+                    out.ok = shot.ok;
+                    out.width = shot.width;
+                    out.height = shot.height;
+                    out.rgba = std::move(shot.rgba);
+                    out.error = std::move(shot.error);
+#else
+                    (void)timeout_ms;
+                    out.error = "DX12 overlay support disabled in this build";
+#endif
+                    return out;
+                };
+
+                std::string db_error;
+                if (dev_bridge.start(db_cfg, std::move(db_cb), &db_error)) {
+                    log(VISE_LOG_INFO,
+                        "DevBridge HTTP server listening on http://127.0.0.1:" +
+                            std::to_string(dev_bridge.bound_port()) +
+                            (config.dev_bridge_token.empty() ? " (no auth token)" : " (bearer auth enabled)"));
+                } else {
+                    log(VISE_LOG_WARN, "DevBridge failed to start: " + db_error);
+                }
+            }
+
             std::optional<vise::core::MappedImageMatch> match;
             const vise::core::Profile* matched_profile = nullptr;
             const auto poll_interval = std::chrono::milliseconds(config.poll_interval_ms);
@@ -4333,6 +4967,7 @@ private:
             TimecycleUpdateHook* timecycle_hook_state = nullptr;
             TimecycleHookRemoval timecycle_hook_removal{timecycle_hook_state};
             SpawnInterceptHooks spawn_intercept_hooks{};
+            AnimPoseBridge anim_pose_bridge{};
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectSpawnNative object_spawn_state{};
             vise::core::ItemGiveNative item_give_state{};
@@ -5095,6 +5730,7 @@ private:
                 spawn_intercept_hooks.locate(
                     matched_base, match->identity.image_size,
                     reinterpret_cast<uintptr_t>(vehicle_create_state.game.submit));
+                anim_pose_bridge.locate(matched_base, match->identity.image_size);
             }
 
             if (objective_text_cfg.has_value()) {
@@ -6306,6 +6942,24 @@ private:
                 }
             }
 
+            const auto luau_set_anim_pose_bridge =
+                manager.find_loaded_symbol<vise_luau_set_anim_pose_bridge_fn>(
+                    "vise_luau_set_anim_pose_bridge", "vise-luau.asi");
+            bool luau_anim_pose_bound = false;
+            if (luau_set_anim_pose_bridge != nullptr) {
+                const vise_status_t bound = luau_set_anim_pose_bridge(anim_pose_bridge.api());
+                if (bound == VISE_OK) {
+                    luau_anim_pose_bound = true;
+                    log(VISE_LOG_INFO,
+                        std::string("Luau anim pose FK bridge bound (ready=") +
+                            (anim_pose_bridge.ready() ? "yes" : "no") + ")");
+                } else {
+                    log(VISE_LOG_WARN,
+                        std::string("Luau anim pose FK bridge refused (status=") +
+                            vise_status_name(bound) + ")");
+                }
+            }
+
             std::filesystem::path scripts_dir =
                 root_path / utf8_to_path(config.scripts_dir);
             if (!scripts_dir.is_absolute()) {
@@ -6506,6 +7160,30 @@ private:
             }
 #endif
 
+            // Stop DevBridge BEFORE overlay, script bridge, core, or plugin manager unwind.
+            {
+                const auto luau_dev_list =
+                    manager.find_loaded_symbol<vise_luau_dev_list_scripts_fn>(
+                        "vise_luau_dev_list_scripts", "vise-luau.asi");
+                const auto luau_dev_reload =
+                    manager.find_loaded_symbol<vise_luau_dev_reload_fn>(
+                        "vise_luau_dev_reload", "vise-luau.asi");
+                const auto luau_dev_eval =
+                    manager.find_loaded_symbol<vise_luau_dev_eval_fn>(
+                        "vise_luau_dev_eval", "vise-luau.asi");
+                std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                dev_bridge_state.build = matched_profile->build;
+                dev_bridge_state.core = &core;
+                dev_bridge_state.manager = &manager;
+                dev_bridge_state.luau_list_scripts = luau_dev_list;
+                dev_bridge_state.luau_reload = luau_dev_reload;
+                dev_bridge_state.luau_eval = luau_dev_eval;
+            }
+            struct DevBridgeSessionGuard {
+                DevBridgeStopGuard& outer;
+                ~DevBridgeSessionGuard() { outer.reset(); }
+            } dev_bridge_session_guard{dev_bridge_outer_guard};
+
             // Stop dispatch before the plugin manager unwinds on an exception.
             struct ScriptBridgeTeardown {
                 ~ScriptBridgeTeardown() { clear_script_bridge(); }
@@ -6586,6 +7264,7 @@ private:
                 [&core](double dt_seconds, uint64_t ticks) {
                     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                     (void)core.dispatch(dt_seconds);
+                    note_perf_hitch(core);
                     g_tick_count.store(ticks, std::memory_order_relaxed);
                 },
                 publish_plugin_counts, [&] {
@@ -6605,6 +7284,12 @@ private:
                 overlay_install.join();
             }
 #endif
+            if (dev_bridge.running()) {
+                dev_bridge_outer_guard.reset();
+                log(VISE_LOG_INFO, "DevBridge HTTP server stopped");
+            } else {
+                dev_bridge_outer_guard.reset();
+            }
             if (!vise::core::game_ui_restore_map_strip(g_game_ui, std::chrono::milliseconds(500)))
                 log(VISE_LOG_WARN, "game ui: timed out restoring the stock map strip");
             if (using_script_thread_hook) {
@@ -6629,17 +7314,11 @@ private:
                     log(VISE_LOG_WARN, "object spawn: still waiting for task completion at shutdown");
                 if (item_give_state.pending.load(std::memory_order_acquire))
                     log(VISE_LOG_WARN, "item give: still waiting for task completion at shutdown");
-                g_script_bridge.active.store(false, std::memory_order_release);
-                drain_and_reset_script_bridge_rich_pin(std::chrono::milliseconds(500));
+                // active is cleared inside clear_script_bridge. Pointers stay until
+                // in_dispatch is 0 and dispatch_lock is free; a timeout parks there
+                // instead of freeing Core under a live detour.
+                clear_script_bridge();
                 (void)script_hook.uninstall();
-                {
-                    std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
-                    g_script_bridge.ped_spawn = nullptr;
-                    g_script_bridge.object_spawn = nullptr;
-                    g_script_bridge.item_give = nullptr;
-                    g_script_bridge.core = nullptr;
-                    g_script_bridge.text_labels = nullptr;
-                }
                 // original_interp stays: a thread already in the detour still calls it.
                 total_ticks = g_script_bridge.total_ticks.load(std::memory_order_relaxed);
                 log(VISE_LOG_INFO, "script-thread inline hook uninstalled");
@@ -6662,6 +7341,10 @@ private:
             if (overlay_installed)
                 log(VISE_LOG_INFO, "DX12 ImGui overlay uninstalled");
 #endif
+            if (luau_anim_pose_bound && luau_set_anim_pose_bridge != nullptr) {
+                (void)luau_set_anim_pose_bridge(nullptr);
+                luau_anim_pose_bound = false;
+            }
             if (luau_spawn_bound && luau_set_spawn_bridge != nullptr) {
                 (void)luau_set_spawn_bridge(nullptr);
                 luau_spawn_bound = false;
@@ -6752,8 +7435,18 @@ private:
         }
     }
 
+    struct LogTimestampSlot {
+        uint64_t seq = 0u;
+        uint64_t timestamp_ms = 0u;
+    };
+
     std::mutex lifecycle_mutex_;
+    mutable std::mutex meta_mutex_;
+    std::string bundle_version_ = "0.7.1";
+    std::chrono::steady_clock::time_point start_time_ = std::chrono::steady_clock::now();
     vise::core::LogHistory log_history_;
+    mutable std::mutex log_ts_mutex_;
+    std::array<LogTimestampSlot, VISE_LOG_HISTORY_LINES> log_timestamps_{};
     vise::core::LogWriter log_writer_;
     std::atomic<int32_t> min_log_level_{static_cast<int32_t>(VISE_LOG_INFO)};
     std::mutex wait_mutex_;

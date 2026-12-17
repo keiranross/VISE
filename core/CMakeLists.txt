@@ -1,7 +1,10 @@
 add_library(vise_offline_core STATIC
+    src/anim_pose.cpp
     src/call_hook.cpp
     src/code_locator.cpp
     src/core_config.cpp
+    src/dev_bridge.cpp
+    src/shop_catalog.cpp
     src/entry_hook.cpp
     src/fault_guard.cpp
     src/fiber_scheduler.cpp
@@ -10,6 +13,7 @@ add_library(vise_offline_core STATIC
     src/log_history.cpp
     src/log_writer.cpp
     src/map_shapes.cpp
+    src/perf_budget.cpp
     src/swf_raster.cpp
     src/game_ui.cpp
     src/map_rows.cpp
@@ -55,8 +59,8 @@ set_target_properties(vise_offline_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(vise_offline_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(vise_offline_core PUBLIC vise::sdk vise::compat_shvi_headers)
 if(WIN32)
-    # WIC decodes picture_load's PNG/JPEG/BMP/GIF.
-    target_link_libraries(vise_offline_core PUBLIC windowscodecs ole32)
+    # WIC decodes picture_load's PNG/JPEG/BMP/GIF; ws2_32 powers DevBridge loopback HTTP.
+    target_link_libraries(vise_offline_core PUBLIC windowscodecs ole32 ws2_32)
 endif()
 if(NOT WIN32)
     find_package(Threads REQUIRED)

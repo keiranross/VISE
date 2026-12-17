@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <numbers>
 #include <unordered_map>
 
@@ -21,6 +22,7 @@ int failures = 0;
 } } while (false)
 
 constexpr vise::NativeHandle kPed{10u, 20u};
+constexpr vise::NativeHandle kOtherPed{11u, 21u};
 constexpr vise::NativeHandle kGhost{30u, 40u};
 constexpr uint32_t kHair = 0xDEABu;
 constexpr uint32_t kClothing = 0x1234u;
@@ -42,6 +44,7 @@ struct Mock {
     bool result_refused = false;
     bool entity_exists = false;
     bool restore_allowed = true;
+    bool force_apply = true;
     int transient_failures_left = 0;
     int submissions = 0;
     int appearance_allocations = 0;
@@ -137,7 +140,7 @@ struct Mock {
             break;
         case natives::hash::FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL:
         case natives::hash::FORCE_APPLY_OUTFIT_FROM_COLL:
-            if (m.restore_allowed || m.outfits.at(first) != kOriginalAppearance) {
+            if (m.force_apply && (m.restore_allowed || m.outfits.at(first) != kOriginalAppearance)) {
                 m.appearance = m.outfits.at(first);
                 ctx->returns[0] = 1u;
             }
@@ -307,28 +310,35 @@ void test_wardrobe_previews() {
     tick(0.149);
     CHECK(mock.appearance == kOriginalAppearance && mock.outfits.empty());
     tick(0.002);
-    CHECK(mock.appearance == kHair && mock.outfits.size() == 1u);
+    CHECK(mock.appearance == kHair && mock.outfits.size() == 2u);
     preview.select(inv, kClothingRow);
-    CHECK(mock.appearance == kOriginalAppearance && mock.outfits.size() == 1u);
+    CHECK(mock.appearance == kOriginalAppearance && mock.outfits.size() == 2u);
     tick(0.0);
     tick(0.151);
     CHECK(mock.appearance == kClothing && mock.appearance_allocations == 3);
     preview.activate(inv, HoverPreviewKind::Wardrobe, kPed, kClothingRow.target);
     preview.select(inv, {});
-    CHECK(mock.appearance == kClothing && mock.outfits.empty());
+    CHECK(mock.appearance == kClothing);
+    CHECK(mock.outfits.count(0u) == 0u);
 
     preview.select(inv, kHairRow);
     tick(0.0);
     tick(0.151);
     preview.select(inv, {});
-    CHECK(mock.appearance == kClothing && mock.outfits.empty());
+    CHECK(mock.appearance == kClothing);
+    CHECK(!mock.outfits.empty());
+    tick(1.0);
+    CHECK(!mock.outfits.empty());
+    tick(1.0);
+    CHECK(mock.outfits.empty());
 
     preview.select(inv, kHairRow);
     tick(0.0);
     tick(0.151);
     mock.cutscene = true;
     tick(0.250);
-    CHECK(mock.appearance == kClothing && mock.outfits.empty());
+    CHECK(mock.appearance == kClothing);
+    CHECK(!mock.outfits.empty());
     preview.select(inv, kVehicle);
     tick(0.250);
     tick(0.250);
@@ -350,9 +360,10 @@ void test_wardrobe_previews() {
     tick(0.0);
     tick(0.151);
     mock.restore_allowed = false;
+    const auto held_during_failed_restore = mock.outfits.size();
     preview.select(inv, kClothingRow);
     tick(0.250);
-    CHECK(mock.appearance == kHair && mock.outfits.size() == 1u);
+    CHECK(mock.appearance == kHair && mock.outfits.size() == held_during_failed_restore);
     mock.restore_allowed = true;
     tick(0.0);
     CHECK(mock.appearance == kOriginalAppearance);
@@ -409,13 +420,15 @@ void test_ui_and_hud_guard() {
     ui.nav_back();
     publish();
     trainer.on_script_tick(0.01);
-    CHECK(mock.appearance == kOriginalAppearance && mock.outfits.empty());
+    CHECK(mock.appearance == kOriginalAppearance);
+    CHECK(!mock.outfits.empty());
     ui.nav_select();
     hover_hair();
     ui.set_open(false);
     publish();
     trainer.on_script_tick(0.01);
-    CHECK(mock.appearance == kOriginalAppearance && mock.outfits.empty());
+    CHECK(mock.appearance == kOriginalAppearance);
+    CHECK(!mock.outfits.empty());
     ui.set_open(true);
     ui.nav_home();
     hover_hair();
@@ -423,17 +436,21 @@ void test_ui_and_hud_guard() {
     settings.live_hover_previews = false;
     trainer.set_menu_settings(settings);
     trainer.on_script_tick(0.01);
-    CHECK(mock.appearance == kOriginalAppearance && mock.outfits.empty());
+    CHECK(mock.appearance == kOriginalAppearance);
+    CHECK(!mock.outfits.empty());
     settings.live_hover_previews = true;
     trainer.set_menu_settings(settings);
     hover_hair();
     ui.nav_select();
     publish();
+    const auto releases_before_commit = mock.calls[natives::hash::RELEASE_OUTFIT_COLLECTION];
     trainer.on_script_tick(0.01);
     ui.set_open(false);
     publish();
     trainer.on_script_tick(0.01);
-    CHECK(mock.appearance == kHair && mock.outfits.empty());
+    CHECK(mock.appearance == kHair);
+    CHECK(mock.calls[natives::hash::RELEASE_OUTFIT_COLLECTION] > releases_before_commit);
+    CHECK(!mock.outfits.empty());
     CHECK(trainer.build_page("veh_spawner").show_preview_status);
     CHECK(trainer.build_page("weap_cat_pistols").show_preview_status);
     CHECK(trainer.build_page("wardrobe_cat_31").show_preview_status);
@@ -503,6 +520,131 @@ void test_settings_round_trip() {
     CHECK(legacy.ui.live_hover_previews);
 }
 
+void test_deferred_outfit_collection_release() {
+    const auto release_calls = [](const Mock& mock) {
+        const auto it = mock.calls.find(natives::hash::RELEASE_OUTFIT_COLLECTION);
+        return it == mock.calls.end() ? 0 : it->second;
+    };
+    const auto apply_calls = [](const Mock& mock) {
+        const auto it = mock.calls.find(natives::hash::FORCE_APPLY_OUTFIT_AND_OV_FROM_COLL);
+        return it == mock.calls.end() ? 0 : it->second;
+    };
+
+    {
+        Mock mock;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+        HoverPreview preview({&Mock::submit, &Mock::poll});
+        const auto tick = [&](double dt, bool blocked = false, vise::NativeHandle ped = kPed) {
+            preview.tick(inv, ped, dt, blocked);
+        };
+        preview.select(inv, kClothingRow);
+        tick(0.0);
+        tick(0.151);
+        CHECK(mock.appearance != kOriginalAppearance);
+        CHECK(apply_calls(mock) >= 1);
+        const int releases = release_calls(mock);
+        const auto held = mock.outfits.size();
+        preview.select(inv, {});
+        CHECK(mock.appearance == kOriginalAppearance);
+        CHECK(release_calls(mock) == releases);
+        CHECK(mock.outfits.size() == held);
+        tick(1.0, true);
+        CHECK(release_calls(mock) == releases && mock.outfits.size() == held);
+        tick(0.0, true);
+        tick(-1.0, true);
+        tick(std::numeric_limits<double>::quiet_NaN(), true);
+        CHECK(release_calls(mock) == releases && !mock.outfits.empty());
+        tick(1.0, true, kOtherPed);
+        CHECK(release_calls(mock) > releases && mock.outfits.empty());
+    }
+
+    {
+        Mock mock;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+        HoverPreview preview({&Mock::submit, &Mock::poll});
+        preview.select(inv, kClothingRow);
+        preview.tick(inv, kPed, 0.0, false);
+        preview.tick(inv, kPed, 0.151, false);
+        CHECK(!mock.outfits.empty());
+        preview.select(inv, {});
+        CHECK(!mock.outfits.empty());
+        preview.shutdown(inv);
+        CHECK(mock.outfits.empty());
+        CHECK(mock.appearance == kOriginalAppearance);
+    }
+
+    {
+        Mock mock;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+        HoverPreview preview({&Mock::submit, &Mock::poll});
+        preview.select(inv, kClothingRow);
+        preview.tick(inv, kPed, 0.0, false);
+        preview.tick(inv, kPed, 0.151, false);
+        CHECK(mock.outfits.count(0u) == 1u);
+        const int releases = release_calls(mock);
+        preview.activate(inv, HoverPreviewKind::Wardrobe, kPed, kClothingRow.target);
+        CHECK(mock.appearance != kOriginalAppearance);
+        CHECK(mock.outfits.count(0u) == 0u);
+        CHECK(release_calls(mock) == releases + 1);
+        CHECK(mock.outfits.count(1u) == 1u);
+    }
+
+    {
+        Mock mock;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+        HoverPreview preview({&Mock::submit, &Mock::poll});
+        preview.select(inv, kClothingRow);
+        preview.tick(inv, kPed, 0.0, false);
+        preview.tick(inv, kPed, 0.151, false);
+        CHECK(mock.outfits.size() == 2u);
+        CHECK(release_calls(mock) == 0);
+        preview.tick(inv, kPed, 1.0, false);
+        CHECK(mock.outfits.size() == 2u);
+        preview.tick(inv, kPed, 1.0, false);
+        CHECK(mock.outfits.size() == 1u && mock.outfits.count(0u) == 1u);
+    }
+
+    {
+        Mock mock;
+        mock.force_apply = false;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+        HoverPreview preview({&Mock::submit, &Mock::poll});
+        preview.select(inv, kClothingRow);
+        preview.tick(inv, kPed, 0.0, false);
+        preview.tick(inv, kPed, 0.151, false);
+        CHECK(mock.appearance == kOriginalAppearance);
+        CHECK(mock.outfits.size() == 1u);
+        CHECK(release_calls(mock) == 1);
+        CHECK(mock.outfits.count(1u) == 0u);
+    }
+
+    {
+        Mock mock;
+        natives::Invoker inv;
+        inv.bind(&mock.host);
+        HoverPreview preview({&Mock::submit, &Mock::poll});
+        const auto tick = [&](double dt) { preview.tick(inv, kPed, dt, false); };
+        for (int i = 0; i < 20; ++i) {
+            auto row = kClothingRow;
+            row.row = i;
+            preview.select(inv, row);
+            tick(0.0);
+            tick(0.160);
+            preview.select(inv, {});
+        }
+        CHECK(mock.appearance_allocations > 8);
+        CHECK(mock.outfits.size() <= 8u);
+        CHECK(!mock.outfits.empty());
+        preview.shutdown(inv);
+        CHECK(mock.outfits.empty());
+    }
+}
+
 } // namespace
 
 int run_hover_preview_tests() {
@@ -510,5 +652,6 @@ int run_hover_preview_tests() {
     test_wardrobe_previews();
     test_ui_and_hud_guard();
     test_settings_round_trip();
+    test_deferred_outfit_collection_release();
     return failures;
 }

@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -36,6 +37,119 @@ struct ImFont;
 struct ImGui_ImplDX12_InitInfo;
 
 namespace vise::core {
+
+// How a re-entered Present / Present1 / ResizeBuffers / ExecuteCommandLists
+// detour should behave. depth 0 renders once; a shallow nest (Present calling
+// Present1, or an interposer calling back in) passes through; a deep cycle
+// returns without calling the original so a proxy swapchain cannot overflow
+// the stack.
+enum class Dx12PresentEntry {
+    outermost,
+    nested_passthrough,
+    cycle_break,
+};
+
+inline constexpr uint32_t kMaxPresentRecursionDepth = 8u;
+inline constexpr uint32_t kMaxExecuteListsRecursionDepth = 8u;
+inline constexpr uint32_t kMaxResizeRecursionDepth = 8u;
+
+constexpr Dx12PresentEntry classify_dx12_present_entry(uint32_t depth,
+                                                       uint32_t max_depth) noexcept
+{
+    if (depth == 0u)
+        return Dx12PresentEntry::outermost;
+    if (depth < max_depth)
+        return Dx12PresentEntry::nested_passthrough;
+    return Dx12PresentEntry::cycle_break;
+}
+
+// D3D12 texture dimension limit. Larger client or backbuffer extents show up
+// when a minimized or Alt-Tabbed window reports a bogus rect.
+inline constexpr uint32_t kOverlayMaxClientExtent = 16384u;
+
+enum class Dx12ClientSizeKind {
+    usable,
+    minimized,
+    bogus,
+};
+
+struct Dx12ClientSize {
+    Dx12ClientSizeKind kind = Dx12ClientSizeKind::bogus;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+};
+
+// 0 or negative is a minimized / cloaked client. Anything above the texture
+// limit is rejected so a virtual-screen glitch cannot size the overlay.
+constexpr Dx12ClientSize classify_overlay_client_size(int64_t width, int64_t height) noexcept
+{
+    if (width <= 0 || height <= 0)
+        return {Dx12ClientSizeKind::minimized, 0u, 0u};
+    if (width > static_cast<int64_t>(kOverlayMaxClientExtent) ||
+        height > static_cast<int64_t>(kOverlayMaxClientExtent))
+        return {Dx12ClientSizeKind::bogus, 0u, 0u};
+    return {Dx12ClientSizeKind::usable,
+            static_cast<uint32_t>(width),
+            static_cast<uint32_t>(height)};
+}
+
+constexpr Dx12ClientSize classify_overlay_client_size(double width, double height) noexcept
+{
+    const bool non_finite = (width != width) || (height != height);
+    if (non_finite || width > 1.0e12 || height > 1.0e12 || width < -1.0e12 || height < -1.0e12)
+        return {Dx12ClientSizeKind::bogus, 0u, 0u};
+    return classify_overlay_client_size(static_cast<int64_t>(width), static_cast<int64_t>(height));
+}
+
+// DXGI documents 0 as "keep the current buffer count" (Frame Generation / Streamline
+// passes 0 or flips between 2 and 3+). 0 means the count cannot be used.
+constexpr uint32_t resolve_swapchain_buffer_count(uint32_t requested,
+                                                  uint32_t current,
+                                                  uint32_t limit) noexcept
+{
+    const uint32_t count = (requested == 0u) ? current : requested;
+    if (count == 0u || count > limit)
+        return 0u;
+    return count;
+}
+
+constexpr bool is_dxgi_device_lost(HRESULT hr) noexcept
+{
+    return hr == DXGI_ERROR_DEVICE_REMOVED ||
+           hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DEVICE_HUNG ||
+           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+// torn_down + same device stays quiet. A different device may initialize again.
+enum class Dx12DeviceLossAction {
+    none,
+    teardown_once,
+    stay_down,
+    allow_reinit,
+};
+
+constexpr Dx12DeviceLossAction classify_dx12_device_loss(HRESULT hr,
+                                                         bool torn_down,
+                                                         bool same_device) noexcept
+{
+    if (!torn_down)
+        return is_dxgi_device_lost(hr) ? Dx12DeviceLossAction::teardown_once
+                                       : Dx12DeviceLossAction::none;
+    if (same_device)
+        return Dx12DeviceLossAction::stay_down;
+    return Dx12DeviceLossAction::allow_reinit;
+}
+
+// True when the swap chain's output window was replaced or destroyed.
+constexpr bool should_retarget_output_window(bool have_current,
+                                             bool current_is_window,
+                                             bool same_hwnd) noexcept
+{
+    if (!have_current || !current_is_window)
+        return true;
+    return !same_hwnd;
+}
 
 // C-ABI-compatible UI draw bridge backed by Dear ImGui.
 // Can be passed to plugins (e.g. vise-luau.asi) so they can render custom
@@ -116,10 +230,19 @@ struct Dx12ImGuiStats {
     uint32_t height = 0u;
     uint32_t buffer_count = 0u;
     uint32_t resize_count = 0u;
+    double fps = 0.0;
     bool imgui_initialized = false;
     bool visible = false;
     bool wndproc_hooked = false;
     HRESULT last_hr = S_OK;
+};
+
+struct Dx12ScreenshotResult {
+    bool ok = false;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    std::vector<uint8_t> rgba;
+    std::string error;
 };
 
 // Self-contained DX12 + Dear ImGui in-game overlay renderer.
@@ -228,6 +351,10 @@ public:
 
     Dx12ImGuiStats stats() const noexcept;
     HWND window() const noexcept;
+
+    // Queues a one-shot DX12 backbuffer readback on the next Present and waits up to
+    // timeout_ms. Safe to call from any thread (e.g. DevBridge HTTP worker).
+    Dx12ScreenshotResult capture_backbuffer(uint32_t timeout_ms = 2000u) noexcept;
 
     // Loads (once) and draws a texture from a path relative to the asset root.
     bool draw_image_texture(const std::string& relative_path, float x, float y,
@@ -354,6 +481,9 @@ private:
     void on_present(IDXGISwapChain* swap_chain) noexcept;
     void on_before_resize() noexcept;
     void on_after_resize_succeeded() noexcept;
+    void handle_device_lost(HRESULT hr) noexcept;
+    void retarget_output_window(HWND hwnd) noexcept;
+    bool accept_backbuffer_extent(uint32_t width, uint32_t height) noexcept;
     LRESULT handle_wndproc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
 
     HRESULT initialize_renderer(IDXGISwapChain3* swap_chain,
@@ -405,6 +535,9 @@ private:
     void retire_canvas_locked(std::vector<LiveCanvas>::iterator it);
     void flush_live_canvases(uint32_t frame_slot) noexcept;
     void release_canvas_gpu_resources() noexcept;
+    void process_pending_screenshot() noexcept;
+    void abort_pending_screenshot(const char* reason) noexcept;
+    void release_screenshot_gpu_resources() noexcept;
 
     VtableHook present_hook_{};
     VtableHook present1_hook_{};
@@ -500,6 +633,11 @@ private:
     std::vector<uint8_t> compat_layer_spare_{};
     std::atomic<uint32_t> compat_layer_id_{0u};
 
+    std::atomic<bool> device_lost_{false};
+    std::atomic<bool> device_lost_noted_{false};
+    Microsoft::WRL::ComPtr<ID3D12Device> lost_device_{};
+    std::atomic<bool> extent_rejected_noted_{false};
+
     std::atomic<bool> installed_{false};
     std::atomic<bool> renderer_ready_{false};
     std::atomic<bool> visible_{false};
@@ -521,6 +659,26 @@ private:
     std::atomic<uint32_t> reported_buffer_count_{0u};
     std::atomic<uint32_t> resize_count_{0u};
     std::atomic<HRESULT> last_hr_{S_OK};
+    std::atomic<uint32_t> fps_x100_{0u};
+    ULONGLONG fps_window_start_ms_ = 0u;
+    uint64_t fps_window_frames_ = 0u;
+
+    struct PendingScreenshot {
+        bool requested = false;
+        bool completed = false;
+        Dx12ScreenshotResult result{};
+    };
+    std::mutex screenshot_call_mutex_{};
+    std::mutex screenshot_mutex_{};
+    std::condition_variable screenshot_cv_{};
+    PendingScreenshot pending_screenshot_{};
+    bool screenshot_shutting_down_ = false;
+    std::atomic<bool> screenshot_pending_{false};
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> screenshot_allocator_;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> screenshot_cmd_list_;
+    Microsoft::WRL::ComPtr<ID3D12Fence> screenshot_fence_;
+    HANDLE screenshot_fence_event_ = nullptr;
+    UINT64 screenshot_fence_value_ = 0u;
 };
 
 // Builds a public ABI 1.4 2D overlay drawing vtable backed by the active DX12 ImGui overlay.

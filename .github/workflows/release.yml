@@ -44,7 +44,15 @@ jobs:
           ./scripts/smoke-offline-sdk-consumer.ps1 -Archive $offlinePackages[0].FullName -ExtractionParent (Split-Path -Parent $env:GITHUB_WORKSPACE)
           ./scripts/smoke-offline-luau-starter.ps1 -Archive $offlinePackages[0].FullName -ExtractionParent build/dist
 
-          ./scripts/package-runner-bundle.ps1 -BuildDir build -Config Release -OutDir build/dist -Version $version -IncludeLuau -IncludeMenu -IncludeVfs -IncludeMnk
+          $kerosenePin = Get-Content -LiteralPath 'packaging/kerosene.json' -Raw | ConvertFrom-Json
+          $keroseneZipPath = Join-Path $env:RUNNER_TEMP $kerosenePin.asset
+          Invoke-WebRequest -Uri $kerosenePin.url -OutFile $keroseneZipPath -Headers @{ 'User-Agent' = 'VISE-Release-Builder' }
+          $keroseneActualSha = (Get-FileHash -LiteralPath $keroseneZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($keroseneActualSha -cne $kerosenePin.sha256.ToLowerInvariant()) {
+            throw "Pinned Kerosene SHA-256 mismatch: expected $($kerosenePin.sha256), got $keroseneActualSha"
+          }
+
+          ./scripts/package-runner-bundle.ps1 -BuildDir build -Config Release -OutDir build/dist -Version $version -IncludeLuau -IncludeMenu -IncludeVfs -IncludeMnk -KeroseneZip $keroseneZipPath -KeroseneTag $kerosenePin.tag
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $runnerPackages = @(Get-ChildItem -LiteralPath 'build/dist' -Filter 'VISE-Runner-Bundle-*-windows-x64.zip' -File)
@@ -70,6 +78,8 @@ jobs:
               'tools/vise-manage.py'
               'tools/vise-manage.ps1'
               'tools/vise-manage.sh'
+              'optional/kerosene.zip'
+              'licenses/Kerosene.txt'
               'SHA256SUMS.txt'
             )
             foreach ($rel in $requiredRunnerEntries) {
@@ -112,6 +122,20 @@ jobs:
           }
           if (Test-Path -LiteralPath (Join-Path $fakeRunner 'vise_core.dll')) {
             throw 'Install-VISE.cmd CI E2E left vise_core.dll behind after uninstall'
+          }
+
+          # Verify offline bundled Kerosene install + uninstall (zero network calls).
+          & $installerCmd /install (Join-Path $e2eRoot 'CNF-Larp (CI)') -Menu kerosene
+          if ($LASTEXITCODE -ne 0) { throw "Install-VISE.cmd /install -Menu kerosene failed with exit code $LASTEXITCODE" }
+          foreach ($chk in @('ViceHook.dll', 'ViceHook.ini', 'plugins\vise-menu.asi', 'plugins\Kerosene.asi', 'plugins\Kerosene\banner.png')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $fakeRunner $chk) -PathType Leaf)) {
+              throw "Install-VISE.cmd CI E2E (bundled Kerosene) missing expected file '$chk'"
+            }
+          }
+          & $installerCmd /uninstall (Join-Path $e2eRoot 'CNF-Larp (CI)')
+          if ($LASTEXITCODE -ne 0) { throw "Install-VISE.cmd /uninstall (bundled Kerosene) failed with exit code $LASTEXITCODE" }
+          if (Test-Path -LiteralPath (Join-Path $fakeRunner 'plugins\Kerosene.asi')) {
+            throw 'Install-VISE.cmd CI E2E left plugins/Kerosene.asi behind after uninstall'
           }
           Remove-Item -LiteralPath $e2eRoot -Recurse -Force
 

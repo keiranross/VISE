@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -402,11 +403,227 @@ int verify_device_healthy(ID3D12Device* device, const char* phase)
     return 0;
 }
 
+int test_present_reentrancy()
+{
+    using vise::core::Dx12PresentEntry;
+    using vise::core::classify_dx12_present_entry;
+    using vise::core::kMaxExecuteListsRecursionDepth;
+    using vise::core::kMaxPresentRecursionDepth;
+    using vise::core::kMaxResizeRecursionDepth;
+
+    if (classify_dx12_present_entry(0u, kMaxPresentRecursionDepth) != Dx12PresentEntry::outermost)
+        return fail("depth 0 should be the outermost present entry");
+    for (uint32_t depth = 1u; depth < kMaxPresentRecursionDepth; ++depth) {
+        if (classify_dx12_present_entry(depth, kMaxPresentRecursionDepth) !=
+            Dx12PresentEntry::nested_passthrough) {
+            return fail("depth 1..7 should pass through without rendering again");
+        }
+    }
+    if (classify_dx12_present_entry(kMaxPresentRecursionDepth, kMaxPresentRecursionDepth) !=
+            Dx12PresentEntry::cycle_break ||
+        classify_dx12_present_entry(kMaxPresentRecursionDepth + 4u, kMaxPresentRecursionDepth) !=
+            Dx12PresentEntry::cycle_break)
+        return fail("depth >= 8 should break a present hook cycle");
+    static_assert(kMaxExecuteListsRecursionDepth == 8u);
+    static_assert(kMaxResizeRecursionDepth == 8u);
+    static_assert(kMaxPresentRecursionDepth == 8u);
+
+    struct MockChain {
+        void** vptr = nullptr;
+        uint32_t present_entries = 0u;
+        uint32_t present1_entries = 0u;
+        int mode = 0;
+    };
+
+    auto mock_qi = [](IUnknown*, REFIID, void** out) -> HRESULT {
+        if (out != nullptr)
+            *out = nullptr;
+        return E_NOINTERFACE;
+    };
+    auto mock_addref = [](IUnknown*) -> ULONG { return 2u; };
+    auto mock_release = [](IUnknown*) -> ULONG { return 1u; };
+    auto mock_stub = [](IUnknown*) -> HRESULT { return S_OK; };
+    auto mock_present1 = [](IDXGISwapChain1* swap_chain, UINT, UINT, const DXGI_PRESENT_PARAMETERS*) -> HRESULT {
+        auto* self = reinterpret_cast<MockChain*>(swap_chain);
+        ++self->present1_entries;
+        return S_OK;
+    };
+    auto mock_present = [](IDXGISwapChain* swap_chain, UINT sync, UINT flags) -> HRESULT {
+        auto* self = reinterpret_cast<MockChain*>(swap_chain);
+        ++self->present_entries;
+        void** const vt = *reinterpret_cast<void***>(swap_chain);
+        if (self->mode == 0) {
+            using Present1Fn = HRESULT(WINAPI*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
+            return reinterpret_cast<Present1Fn>(vt[Dx12ImGuiOverlay::present1_vtable_slot])(
+                reinterpret_cast<IDXGISwapChain1*>(swap_chain), sync, flags, nullptr);
+        }
+        using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+        return reinterpret_cast<PresentFn>(vt[Dx12ImGuiOverlay::present_vtable_slot])(
+            swap_chain, sync, flags);
+    };
+
+    constexpr std::size_t kSlots = 48u;
+    void* swap_slots[kSlots]{};
+    void* queue_slots[16]{};
+    for (std::size_t i = 0; i < kSlots; ++i)
+        swap_slots[i] = reinterpret_cast<void*>(+mock_stub);
+    swap_slots[0] = reinterpret_cast<void*>(+mock_qi);
+    swap_slots[1] = reinterpret_cast<void*>(+mock_addref);
+    swap_slots[2] = reinterpret_cast<void*>(+mock_release);
+    swap_slots[Dx12ImGuiOverlay::present_vtable_slot] = reinterpret_cast<void*>(+mock_present);
+    swap_slots[Dx12ImGuiOverlay::present1_vtable_slot] = reinterpret_cast<void*>(+mock_present1);
+    for (void*& slot : queue_slots) {
+        slot = reinterpret_cast<void*>(+mock_stub);
+        (void)slot;
+    }
+    queue_slots[0] = reinterpret_cast<void*>(+mock_qi);
+    queue_slots[1] = reinterpret_cast<void*>(+mock_addref);
+    queue_slots[2] = reinterpret_cast<void*>(+mock_release);
+
+    MockChain chain{};
+    chain.vptr = swap_slots;
+    MockChain queue{};
+    queue.vptr = queue_slots;
+
+    auto call_present = [](MockChain& object) -> HRESULT {
+        void** const vt = *reinterpret_cast<void***>(&object);
+        using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+        return reinterpret_cast<PresentFn>(vt[Dx12ImGuiOverlay::present_vtable_slot])(
+            reinterpret_cast<IDXGISwapChain*>(&object), 0u, 0u);
+    };
+
+    {
+        Dx12ImGuiOverlay overlay;
+        const HRESULT installed = overlay.install_for(
+            reinterpret_cast<IDXGISwapChain3*>(&chain),
+            reinterpret_cast<ID3D12CommandQueue*>(&queue));
+        if (FAILED(installed))
+            return fail_hr("synthetic Present->Present1 install_for", installed);
+        const HRESULT hr = call_present(chain);
+        if (FAILED(hr))
+            return fail_hr("synthetic Present->Present1", hr);
+        if (overlay.stats().present_calls != 1u || chain.present_entries != 1u ||
+            chain.present1_entries != 1u)
+            return fail("Present calling Present1 rendered more than once");
+        const HRESULT again = call_present(chain);
+        if (FAILED(again) || overlay.stats().present_calls != 2u)
+            return fail("present depth was not released after Present->Present1");
+        overlay.uninstall();
+    }
+
+    chain.present_entries = 0u;
+    chain.present1_entries = 0u;
+    chain.mode = 1;
+    swap_slots[Dx12ImGuiOverlay::present_vtable_slot] = reinterpret_cast<void*>(+mock_present);
+    swap_slots[Dx12ImGuiOverlay::present1_vtable_slot] = reinterpret_cast<void*>(+mock_present1);
+
+    {
+        Dx12ImGuiOverlay overlay;
+        const HRESULT installed = overlay.install_for(
+            reinterpret_cast<IDXGISwapChain3*>(&chain),
+            reinterpret_cast<ID3D12CommandQueue*>(&queue));
+        if (FAILED(installed))
+            return fail_hr("synthetic present cycle install_for", installed);
+        const HRESULT hr = call_present(chain);
+        if (hr != S_OK)
+            return fail_hr("synthetic present cycle", hr);
+        if (chain.present_entries != kMaxPresentRecursionDepth ||
+            overlay.stats().present_calls != 1u)
+            return fail("present hook cycle did not break at depth 8 with one render");
+        const HRESULT again = call_present(chain);
+        if (again != S_OK || overlay.stats().present_calls != 2u ||
+            chain.present_entries != kMaxPresentRecursionDepth * 2u)
+            return fail("present depth was not released after a broken hook cycle");
+        overlay.uninstall();
+    }
+
+    std::printf("VISE DX12 present re-entrancy: classify, Present->Present1 once, "
+                "and depth-8 cycle break passed\n");
+    return 0;
+}
+
+int test_swapchain_edge_policy()
+{
+    using vise::core::Dx12ClientSizeKind;
+    using vise::core::Dx12DeviceLossAction;
+    using vise::core::classify_dx12_device_loss;
+    using vise::core::classify_overlay_client_size;
+    using vise::core::is_dxgi_device_lost;
+    using vise::core::kOverlayMaxClientExtent;
+    using vise::core::resolve_swapchain_buffer_count;
+    using vise::core::should_retarget_output_window;
+
+    if (resolve_swapchain_buffer_count(0u, 2u, 16u) != 2u ||
+        resolve_swapchain_buffer_count(0u, 3u, 16u) != 3u)
+        return fail("ResizeBuffers buffer count 0 must keep the current count");
+    if (resolve_swapchain_buffer_count(3u, 2u, 16u) != 3u ||
+        resolve_swapchain_buffer_count(2u, 3u, 16u) != 2u)
+        return fail("frame-gen buffer count must follow 2 <-> 3+");
+    if (resolve_swapchain_buffer_count(0u, 0u, 16u) != 0u ||
+        resolve_swapchain_buffer_count(17u, 2u, 16u) != 0u ||
+        resolve_swapchain_buffer_count(1u, 2u, 0u) != 0u)
+        return fail("empty or over-cap buffer counts must be rejected");
+
+    const auto minimized = classify_overlay_client_size(int64_t{0}, int64_t{1080});
+    const auto negative = classify_overlay_client_size(int64_t{-4}, int64_t{16});
+    const auto ok = classify_overlay_client_size(int64_t{1920}, int64_t{1080});
+    const auto capped = classify_overlay_client_size(
+        static_cast<int64_t>(kOverlayMaxClientExtent), int64_t{16});
+    const auto huge = classify_overlay_client_size(
+        static_cast<int64_t>(kOverlayMaxClientExtent) + 1, int64_t{16});
+    const auto nan = classify_overlay_client_size(
+        std::numeric_limits<double>::quiet_NaN(), 1080.0);
+    const auto inf = classify_overlay_client_size(
+        std::numeric_limits<double>::infinity(), 1080.0);
+    if (minimized.kind != Dx12ClientSizeKind::minimized || minimized.width != 0u ||
+        negative.kind != Dx12ClientSizeKind::minimized)
+        return fail("0x0 / negative client rects must count as minimized");
+    if (ok.kind != Dx12ClientSizeKind::usable || ok.width != 1920u || ok.height != 1080u ||
+        capped.kind != Dx12ClientSizeKind::usable)
+        return fail("in-range client rect was rejected");
+    if (huge.kind != Dx12ClientSizeKind::bogus || nan.kind != Dx12ClientSizeKind::bogus ||
+        inf.kind != Dx12ClientSizeKind::bogus)
+        return fail("huge or non-finite client rects must be rejected");
+
+    if (is_dxgi_device_lost(DXGI_ERROR_DEVICE_REMOVED) == false ||
+        is_dxgi_device_lost(DXGI_ERROR_DEVICE_RESET) == false ||
+        is_dxgi_device_lost(DXGI_ERROR_DEVICE_HUNG) == false ||
+        is_dxgi_device_lost(S_OK) || is_dxgi_device_lost(E_FAIL))
+        return fail("device-lost HRESULT classification mismatch");
+    if (classify_dx12_device_loss(DXGI_ERROR_DEVICE_REMOVED, false, false) !=
+            Dx12DeviceLossAction::teardown_once ||
+        classify_dx12_device_loss(DXGI_ERROR_DEVICE_RESET, false, true) !=
+            Dx12DeviceLossAction::teardown_once ||
+        classify_dx12_device_loss(E_FAIL, false, false) != Dx12DeviceLossAction::none)
+        return fail("first device-lost result must tear down once, other errors must not");
+    if (classify_dx12_device_loss(S_OK, true, true) != Dx12DeviceLossAction::stay_down ||
+        classify_dx12_device_loss(DXGI_ERROR_DEVICE_REMOVED, true, true) !=
+            Dx12DeviceLossAction::stay_down)
+        return fail("a removed device must stay quiet until the device identity changes");
+    if (classify_dx12_device_loss(S_OK, true, false) != Dx12DeviceLossAction::allow_reinit)
+        return fail("a new device after removal must be allowed to initialize");
+
+    if (should_retarget_output_window(true, true, true) ||
+        !should_retarget_output_window(true, true, false) ||
+        !should_retarget_output_window(true, false, true) ||
+        !should_retarget_output_window(false, false, false))
+        return fail("output-window retarget policy mismatch");
+
+    std::printf("VISE DX12 swapchain edge policy: buffer-count, device-lost, "
+                "client clamp, and output-window retarget passed\n");
+    return 0;
+}
+
 int run()
 {
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
     return fail("VISE_HAS_IMGUI_OVERLAY is not enabled");
 #else
+    if (const int rc = test_present_reentrancy(); rc != 0)
+        return rc;
+    if (const int rc = test_swapchain_edge_policy(); rc != 0)
+        return rc;
+
     const std::filesystem::path plugin_path(ui_fixture_path);
     if (!plugin_path.is_absolute() || !std::filesystem::is_regular_file(plugin_path))
         return fail("ui-fixture path is missing or not absolute");

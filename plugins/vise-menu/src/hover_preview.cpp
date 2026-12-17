@@ -8,6 +8,7 @@
 #include <cmath>
 #include <numbers>
 #include <optional>
+#include <vector>
 
 namespace vise_menu {
 namespace {
@@ -172,16 +173,45 @@ void HoverPreview::clear_entity(const natives::Invoker& inv) {
 }
 
 bool HoverPreview::restore_appearance(const natives::Invoker& inv) {
+    bool restored_now = false;
     if (appearance_changed_) {
-        if (exists(inv, owner_) && !apply_ped_appearance(inv, owner_, appearance_)) {
-            return false;
+        if (exists(inv, owner_)) {
+            if (!apply_ped_appearance(inv, owner_, appearance_)) {
+                return false;
+            }
+            restored_now = true;
         }
         appearance_changed_ = false;
     }
     if (release_appearance_after_restore_) {
-        release_appearance(inv);
+        if (restored_now && natives::is_valid_outfit_collection(appearance_)) {
+            defer_collection_release(inv, appearance_);
+            appearance_ = kNoCollection;
+            appearance_changed_ = false;
+            release_appearance_after_restore_ = false;
+        } else {
+            release_appearance(inv);
+        }
     }
     return true;
+}
+
+void HoverPreview::defer_collection_release(const natives::Invoker& inv, uint32_t handle) {
+    enqueue_deferred_outfit_collection(deferred_collections_, handle, [&](uint32_t ready) {
+        inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
+}
+
+void HoverPreview::poll_deferred_collections(const natives::Invoker& inv, double dt) {
+    poll_deferred_outfit_collections(deferred_collections_, dt, [&](uint32_t ready) {
+        inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
+}
+
+void HoverPreview::flush_deferred_collections(const natives::Invoker& inv) {
+    flush_deferred_outfit_collections(deferred_collections_, [&](uint32_t ready) {
+        inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, ready);
+    });
 }
 
 void HoverPreview::release_appearance(const natives::Invoker& inv) {
@@ -256,7 +286,11 @@ void HoverPreview::preview_appearance(const natives::Invoker& inv, vise::NativeH
             const auto pair = natives::pack_outfit_item_pair(item, target.variant);
             applied = inv.call<bool>(natives::hash::INSERT_OUTFIT_COLLECTION_ITEM, working, pair) &&
                       apply_ped_appearance(inv, ped, working);
-            inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, working);
+            if (applied) {
+                defer_collection_release(inv, working);
+            } else {
+                inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, working);
+            }
         }
     }
     phase_ = applied ? Phase::Visible : Phase::Finished;
@@ -300,6 +334,7 @@ void HoverPreview::poll_entity(const natives::Invoker& inv) {
 }
 
 void HoverPreview::tick(const natives::Invoker& inv, vise::NativeHandle ped, double dt, bool blocked) {
+    poll_deferred_collections(inv, dt);
     const auto target = selection_.target;
     const bool ready = !activated_ && !blocked && target.kind != HoverPreviewKind::None &&
                        gameplay_ped_ready(inv, ped);
@@ -406,6 +441,8 @@ void HoverPreview::shutdown(const natives::Invoker& inv) {
     poll_entity(inv);
     (void)restore_appearance(inv);
     release_appearance(inv);
+    flush_deferred_collections(inv);
+    (void)scarlett::retire_async_entity_task(task_);
 }
 
 } // namespace vise_menu

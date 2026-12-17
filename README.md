@@ -68,7 +68,7 @@ Automatic detection includes VODKA Launcher, AmericasLauncher, Ignition, XSEmu, 
 
 On [VODKA 0.7.0](https://github.com/skuza-oss/vodka/blob/v0.7.0/README.md#mods), open **Mods → VISE** after installing to manage the VISE loader, plugins, and Luau scripts. The launcher's **Native mods** switch controls the separate `mods/` loader.
 
-`Install-VISE.cmd` includes an interactive Up/Down arrow-key trainer picker (**VISE Menu**, **Kerosene + VISE Menu**, **Kerosene only** fetched from `ACDevkit/Kerosene`, or **None**; pass `--no-trainer` to skip non-interactively) and writes `ViceHook.ini` (`reload_key=145`, Scroll Lock) so Kerosene (`F4`) and VISE Menu (`Insert`) coexist cleanly. A new `vise.ini` enables `enable_overlay = true`, `game_tick = frame`, and `max_scripts = 32` under `[luau]`.
+`Install-VISE.cmd` includes an interactive Up/Down arrow-key trainer picker (**VISE Menu**, **Kerosene + VISE Menu**, **Kerosene only** installed offline from the pinned `optional/kerosene.zip` bundled in the release archive, or **None**; pass `--no-trainer` to skip non-interactively) and writes `ViceHook.ini` (`reload_key=145`, Scroll Lock) so Kerosene (`F4`) and VISE Menu (`Insert`) coexist cleanly. A new `vise.ini` enables `enable_overlay = true`, `game_tick = frame`, and `max_scripts = 32` under `[luau]`.
 
 **Loader conflicts.** Keep VISE's `xinput1_4.dll` next to the runner executable. Another mod loader's `xinput1_4.dll` would replace it. Put plain `.asi` mods in the runner's `plugins/` directory and `.luau` scripts in `scripts/`.
 

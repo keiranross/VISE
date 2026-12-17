@@ -46,8 +46,7 @@ $ErrorActionPreference = 'Stop'
 # ---------------------------------------------------------------------------
 $FLUXER_URL               = 'https://fluxer.gg/qVj9nZUv'
 $NATIVE_DB_URL            = 'https://letilav0.github.io/VISE/'
-$KEROSENE_RELEASE_API_URL = 'https://api.github.com/repos/ACDevkit/Kerosene/releases/latest'
-$KEROSENE_USER_AGENT      = 'VISE-Installer'
+$BUNDLED_KEROSENE_REL     = 'optional/kerosene.zip'
 
 $RUNNER_PATTERNS = @(
     'larp*.exe',
@@ -90,7 +89,7 @@ $RUNNER_PATTERNS = @(
     'xcl.exe',
     'whiskey.exe',
     'vice-tay.exe',
-    'vesper.exe',
+    'vesper*.exe',
     'foxhound.exe',
     'ditto.exe',
     'xmem.exe',
@@ -121,6 +120,13 @@ function Test-IsBogdyLauncherExeName {
     param([string]$Name)
     $leaf = [System.IO.Path]::GetFileName($Name)
     return ($leaf -like 'victory-bogdy-launcher*.exe')
+}
+
+function Test-IsLarpDesktopLauncherExeName {
+    param([string]$Name)
+    # larp-more-better's larp-launcher.exe is the desktop launcher. The runtime is bin\larp.exe or bin\larp-znver5.exe.
+    $leaf = [System.IO.Path]::GetFileName($Name)
+    return ($leaf -like 'larp-launcher*.exe')
 }
 
 function Test-IsNotRunnerName {
@@ -529,6 +535,130 @@ function Write-VodkaLauncherWarnings {
     foreach ($name in @('ViceHook.dll', 'ViceMenu.asi')) {
         if ([System.IO.File]::Exists((Join-Path $TargetDir "bin\$name"))) {
             Write-Warn "Standalone bin\$name can conflict with VISE. Move it out of the runner's bin\ folder before launching with VISE."
+        }
+    }
+}
+
+function Test-RegularPayloadFile {
+    param([string]$LiteralPath)
+    if ([string]::IsNullOrWhiteSpace($LiteralPath) -or -not [System.IO.File]::Exists($LiteralPath)) { return $false }
+    if (Test-IsReparsePointPath $LiteralPath) { return $false }
+    $parent = Split-Path -Parent $LiteralPath
+    if (-not [string]::IsNullOrWhiteSpace($parent) -and (Test-IsReparsePointPath $parent)) { return $false }
+    return $true
+}
+
+# Keys before a header belong to [vise]. Last enable_overlay in that section wins (false/0 disables).
+function Test-ViseIniDisablesOverlay {
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    if ([int][char]$Text[0] -eq 0xFEFF) { $Text = $Text.Substring(1) }
+    $section = 'vise'
+    $disabled = $false
+    foreach ($raw in ($Text -split '\r?\n')) {
+        $line = $raw
+        $cut = $line.IndexOfAny(@([char]'#', [char]';'))
+        if ($cut -ge 0) { $line = $line.Substring(0, $cut) }
+        $line = $line.Trim()
+        if (-not $line) { continue }
+        if ($line.StartsWith('[')) {
+            if ($line.EndsWith(']') -and $line.Length -ge 2) {
+                $section = $line.Substring(1, $line.Length - 2).Trim().ToLowerInvariant()
+            }
+            continue
+        }
+        if ($section -ne 'vise') { continue }
+        $eq = $line.IndexOf('=')
+        if ($eq -lt 1) { continue }
+        $key = $line.Substring(0, $eq).Trim().ToLowerInvariant()
+        if ($key -ne 'enable_overlay') { continue }
+        $value = $line.Substring($eq + 1).Trim().ToLowerInvariant()
+        if ($value -eq 'false' -or $value -eq '0') {
+            $disabled = $true
+        } elseif ($value -eq 'true' -or $value -eq '1') {
+            $disabled = $false
+        }
+    }
+    return $disabled
+}
+
+function Test-AsiMentionsViceHook {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    try {
+        $stream = [System.IO.File]::Open($LiteralPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $toRead = [int64]2097152
+            if ($stream.Length -lt $toRead) { $toRead = $stream.Length }
+            if ($toRead -lt 12) { return $false }
+            $count = [int]$toRead
+            $buffer = New-Object byte[] $count
+            $read = 0
+            while ($read -lt $count) {
+                $n = $stream.Read($buffer, $read, $count - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
+            if ($read -lt 12) { return $false }
+            $needle = '(?i)(?<![A-Za-z0-9_])vicehook\.dll(?![A-Za-z0-9_])'
+            $ascii = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $read)
+            if ($ascii -match $needle) { return $true }
+            $even = $read - ($read % 2)
+            if ($even -ge 24) {
+                $utf16 = [System.Text.Encoding]::Unicode.GetString($buffer, 0, $even)
+                if ($utf16 -match $needle) { return $true }
+            }
+        } finally {
+            $stream.Dispose()
+        }
+    } catch {
+        return $false
+    }
+    return $false
+}
+
+function Get-ViceHookOverlayPluginNames {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $pluginsDir = Join-Path $TargetDir 'plugins'
+    if (-not [System.IO.Directory]::Exists($pluginsDir) -or (Test-IsReparsePointPath $pluginsDir)) { return @() }
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($file in @(Get-ChildItem -LiteralPath $pluginsDir -Filter '*.asi' -File -ErrorAction SilentlyContinue)) {
+        if ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+        if ($file.Name -like 'vise-*') { continue }
+        if (($file.Name -like 'kerosene.asi') -or (Test-AsiMentionsViceHook -LiteralPath $file.FullName)) {
+            [void]$names.Add($file.Name)
+        }
+    }
+    if ($names.Count -eq 0) { return @() }
+    return @($names | Sort-Object)
+}
+
+function Write-PreservedOverlayViceHookWarning {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $iniPath = Join-Path $TargetDir 'vise.ini'
+    if (-not (Test-RegularPayloadFile $iniPath)) { return }
+    try {
+        $text = [System.IO.File]::ReadAllText($iniPath)
+    } catch {
+        return
+    }
+    if (-not (Test-ViseIniDisablesOverlay -Text $text)) { return }
+    $plugins = @(Get-ViceHookOverlayPluginNames -TargetDir $TargetDir)
+    if ($plugins.Count -eq 0) { return }
+    Write-Warn ("enable_overlay=false in the preserved vise.ini hides ViceHook overlay draws for " + ($plugins -join ', ') + '.')
+    Write-Warn 'Set enable_overlay = true in vise.ini so ViceHook plugins (such as Kerosene) can render.'
+}
+
+function Write-StaleViceHookPayloadWarnings {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $root = Join-Path $TargetDir 'ViceHook.dll'
+    if (-not (Test-RegularPayloadFile $root)) { return }
+    foreach ($rel in @('bin\ViceHook.dll', 'mods\ViceHook.dll', 'mods\Kerosene.asi')) {
+        $path = Join-Path $TargetDir $rel
+        if (-not (Test-RegularPayloadFile $path)) { continue }
+        if ($rel -ieq 'mods\Kerosene.asi') {
+            Write-Warn "Stale $rel sits beside VISE's ViceHook.dll and can bypass plugins\Kerosene.asi. Move the mods\ copy out before launching."
+        } else {
+            Write-Warn "Stale $rel sits beside VISE's ViceHook.dll and can load instead of the VISE bridge. Move it out before launching."
         }
     }
 }
@@ -1094,7 +1224,7 @@ function Get-LauncherKind {
     param([string]$Dir)
     $name = Split-Path -Leaf $Dir
     if ($name -in $LAUNCHER_FOLDERS) { return $name }
-    if ($name -match '^mini(?:xs|vi)[ -]launcher$') { return 'MiniXSLauncher' }
+    if ($name -match '^mini(?:xs|vi)[ -]?launcher$') { return 'MiniXSLauncher' }
     if ([System.IO.File]::Exists((Join-Path $Dir 'Ignition.exe'))) { return 'Ignition' }
     if ([System.IO.File]::Exists((Join-Path $Dir 'LarpLauncher.exe'))) { return 'LarpLauncher' }
 }
@@ -1406,6 +1536,9 @@ function Resolve-ExplicitTargetPath {
         $leafName = Split-Path -Leaf $cleaned
         if ($Mode -eq 'install' -and (Test-IsBogdyLauncherExeName $leafName)) {
             Write-Info "VIctory-Bogdy Launcher '$leafName' is not the game runtime. Looking up victory-amd.exe."
+            $cleaned = Split-Path -Parent $cleaned
+        } elseif ($Mode -eq 'install' -and (Test-IsLarpDesktopLauncherExeName $leafName)) {
+            Write-Info "'$leafName' is the larp-more-better desktop launcher, not the game runtime. Looking for larp.exe beside it or in bin\."
             $cleaned = Split-Path -Parent $cleaned
         } else {
             if ($Mode -eq 'install' -and (Test-IsNotRunnerName $leafName)) {
@@ -1821,7 +1954,7 @@ function Get-UpdatedViceHookIniText {
 }
 
 # ---------------------------------------------------------------------------
-# Trainer Menu Selection & Kerosene GitHub Release Helpers
+# Trainer Menu Selection & Bundled Kerosene Archive Helpers
 # ---------------------------------------------------------------------------
 function Resolve-MenuChoiceValue {
     param([string]$Raw)
@@ -1936,14 +2069,14 @@ function Select-TrainerMenuChoice {
             Key    = 'kerosene'
             Num    = '2'
             Label  = 'Kerosene + VISE Menu'
-            Detail = 'Latest ACDevkit/Kerosene (F4) + VISE Menu (Insert)'
+            Detail = 'Bundled ACDevkit/Kerosene (F4) + VISE Menu (Insert) [offline]'
             Color  = 'Cyan'
         },
         @{
             Key    = 'kerosene-only'
             Num    = '3'
             Label  = 'Kerosene only'
-            Detail = 'Latest ACDevkit/Kerosene (F4); skips vise-menu.asi'
+            Detail = 'Bundled ACDevkit/Kerosene (F4); skips vise-menu.asi [offline]'
             Color  = 'Yellow'
         },
         @{
@@ -2059,11 +2192,20 @@ function Select-TrainerMenuChoice {
     }
 }
 
-function Enable-Tls12Safe {
-    try {
-        [System.Net.ServicePointManager]::SecurityProtocol =
-            [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
-    } catch {}
+function Get-BundledKeroseneVersionLabel {
+    $manifestPath = Join-Path $BundleDir 'vise-bundle.json'
+    if ([System.IO.File]::Exists($manifestPath)) {
+        try {
+            $meta = [System.IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+            if ($null -ne $meta -and $meta.PSObject.Properties['bundled_kerosene'] -and $null -ne $meta.bundled_kerosene) {
+                if ($meta.bundled_kerosene.PSObject.Properties['version'] -and
+                    -not [string]::IsNullOrWhiteSpace([string]$meta.bundled_kerosene.version)) {
+                    return [string]$meta.bundled_kerosene.version
+                }
+            }
+        } catch {}
+    }
+    return 'bundled'
 }
 
 function Get-KeroseneZipEntryTargetRel {
@@ -2081,7 +2223,11 @@ function Get-KeroseneZipEntryTargetRel {
     }
     if ($norm -imatch '^(?:[^/]+/)?mods/Kerosene/(.+)$' -or $norm -imatch '^Kerosene/(.+)$') {
         $sub = $Matches[1]
-        if ([string]::IsNullOrWhiteSpace($sub) -or $sub -match '(^|/)(\.data)(/|$)') { return '' }
+        if ([string]::IsNullOrWhiteSpace($sub) -or
+            $sub -match '(^|/)(\.data|updater)(/|$)' -or
+            $sub -imatch '^update\.(bat|sh)$') {
+            return ''
+        }
         return "plugins/Kerosene/$sub"
     }
     return ''
@@ -2103,102 +2249,47 @@ function Test-KeroseneArchiveContainsPlugin {
     }
 }
 
-function Download-FileToPath {
-    param(
-        [Parameter(Mandatory = $true)][string]$Source,
-        [Parameter(Mandatory = $true)][string]$Destination
-    )
+function Resolve-LocalArchivePath {
+    param([Parameter(Mandatory = $true)][string]$Source)
+    if ($Source -match '^(?i)https?://') {
+        throw 'Remote Kerosene downloads are disabled; VISE installs Kerosene offline from the bundled optional/kerosene.zip (or a local -KeroseneZip path).'
+    }
     if ([System.IO.File]::Exists($Source)) {
-        [System.IO.File]::Copy($Source, $Destination, $true)
-        return
+        return [System.IO.Path]::GetFullPath($Source)
     }
     $uri = $null
     if ([System.Uri]::TryCreate($Source, [System.UriKind]::Absolute, [ref]$uri) -and $uri.IsFile) {
         if (-not [System.IO.File]::Exists($uri.LocalPath)) {
             throw "Local Kerosene archive not found: $($uri.LocalPath)"
         }
-        [System.IO.File]::Copy($uri.LocalPath, $Destination, $true)
-        return
+        return [System.IO.Path]::GetFullPath($uri.LocalPath)
     }
-    Enable-Tls12Safe
-    $prevProgress = if (Test-Path Variable:ProgressPreference) { $ProgressPreference } else { 'Continue' }
-    $ProgressPreference = 'SilentlyContinue'
-    try {
-        Invoke-WebRequest -Uri $Source -OutFile $Destination -Headers @{ 'User-Agent' = $KEROSENE_USER_AGENT } -UseBasicParsing -TimeoutSec 120
-    } finally {
-        $ProgressPreference = $prevProgress
-    }
+    throw "Local Kerosene archive not found: $Source"
 }
 
-function Fetch-KeroseneArchive {
-    param(
-        [Parameter(Mandatory = $true)][string]$TempDir,
-        [string]$DirectSource = '',
-        [string]$ApiUrl = ''
-    )
-    Ensure-Directory -DirPath $TempDir
+function Resolve-BundledKeroseneArchive {
+    param([string]$DirectSource = '')
 
     if (-not [string]::IsNullOrWhiteSpace($DirectSource)) {
-        Write-Info "Fetching Kerosene archive from: $DirectSource"
-        $zipPath = Join-Path $TempDir 'kerosene.zip'
-        Download-FileToPath -Source $DirectSource -Destination $zipPath
-        if (-not (Test-KeroseneArchiveContainsPlugin -ZipPath $zipPath)) {
+        $resolved = Resolve-LocalArchivePath -Source $DirectSource
+        if (-not (Test-KeroseneArchiveContainsPlugin -ZipPath $resolved)) {
             throw 'Archive does not contain mods/Kerosene.asi.'
         }
-        $assetName = try { [System.IO.Path]::GetFileName($DirectSource) } catch { 'kerosene.zip' }
-        Write-Ok "Fetched Kerosene archive ($assetName)"
-        return @{ ZipPath = $zipPath; Tag = 'custom'; AssetName = $assetName }
+        $assetName = [System.IO.Path]::GetFileName($resolved)
+        Write-Ok "Using local Kerosene archive ($assetName)"
+        return @{ ZipPath = $resolved; Tag = 'custom'; AssetName = $assetName }
     }
 
-    $releaseUrl = if (-not [string]::IsNullOrWhiteSpace($ApiUrl)) { $ApiUrl } else { $KEROSENE_RELEASE_API_URL }
-    Write-Info 'Querying latest Kerosene release from ACDevkit/Kerosene on GitHub...'
-    Enable-Tls12Safe
-    $headers = @{
-        'User-Agent' = $KEROSENE_USER_AGENT
-        'Accept'     = 'application/vnd.github+json'
+    $bundledZip = Join-Path $BundleDir ($BUNDLED_KEROSENE_REL -replace '/', '\')
+    if (-not [System.IO.File]::Exists($bundledZip)) {
+        throw "Bundled Kerosene archive ($BUNDLED_KEROSENE_REL) was not found in this VISE package."
     }
-    $release = Invoke-RestMethod -Uri $releaseUrl -Headers $headers -TimeoutSec 30
-    if ($null -eq $release -or -not $release.PSObject.Properties['assets']) {
-        throw 'GitHub release response did not include an assets list.'
+    if (-not (Test-KeroseneArchiveContainsPlugin -ZipPath $bundledZip)) {
+        throw "Bundled Kerosene archive ($BUNDLED_KEROSENE_REL) does not contain mods/Kerosene.asi."
     }
-    $tag = if ($release.PSObject.Properties['tag_name'] -and -not [string]::IsNullOrWhiteSpace([string]$release.tag_name)) {
-        [string]$release.tag_name
-    } else {
-        'latest'
-    }
-
-    $zipAssets = @($release.assets | Where-Object {
-        $null -ne $_ -and
-        $_.PSObject.Properties['name'] -and
-        $_.PSObject.Properties['browser_download_url'] -and
-        ([string]$_.name) -ilike '*.zip' -and
-        -not [string]::IsNullOrWhiteSpace([string]$_.browser_download_url)
-    })
-    if ($zipAssets.Count -eq 0) {
-        throw "No .zip release assets found for ACDevkit/Kerosene ($tag)."
-    }
-
-    # Prefer *-larp.zip first, then try remaining .zip assets until one contains Kerosene.asi.
-    $orderedAssets = @(
-        @($zipAssets | Where-Object { ([string]$_.name) -ilike '*-larp.zip' }) +
-        @($zipAssets | Where-Object { ([string]$_.name) -inotlike '*-larp.zip' })
-    )
-
-    $attempt = 0
-    foreach ($asset in $orderedAssets) {
-        $attempt++
-        $assetName = [string]$asset.name
-        $assetUrl  = [string]$asset.browser_download_url
-        $zipPath   = Join-Path $TempDir ("kerosene-$attempt.zip")
-        Write-Info "Downloading Kerosene $tag ($assetName) from GitHub..."
-        Download-FileToPath -Source $assetUrl -Destination $zipPath
-        if (Test-KeroseneArchiveContainsPlugin -ZipPath $zipPath) {
-            Write-Ok "Downloaded Kerosene $tag ($assetName)"
-            return @{ ZipPath = $zipPath; Tag = $tag; AssetName = $assetName }
-        }
-        Write-Warn "Asset '$assetName' does not contain Kerosene.asi; checking next .zip asset..."
-    }
-    throw "No .zip asset in ACDevkit/Kerosene ($tag) contained Kerosene.asi."
+    $tag = Get-BundledKeroseneVersionLabel
+    Write-Ok "Using bundled offline Kerosene ($tag)"
+    return @{ ZipPath = $bundledZip; Tag = $tag; AssetName = [System.IO.Path]::GetFileName($bundledZip) }
 }
 
 function Install-KeroseneFromArchive {
@@ -2312,15 +2403,14 @@ function Invoke-InstallCore {
         if ($effectiveMenu -in @('kerosene', 'kerosene-only')) {
             $keroseneTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('vise-kerosene-' + [System.IO.Path]::GetRandomFileName())
             $directSrc = $KeroseneSource
-            if ([string]::IsNullOrWhiteSpace($directSrc)) { $directSrc = $env:VISE_KEROSENE_URL }
             if ([string]::IsNullOrWhiteSpace($directSrc)) { $directSrc = $env:VISE_KEROSENE_ZIP }
-            $apiOverride = $env:VISE_KEROSENE_API_URL
+            if ([string]::IsNullOrWhiteSpace($directSrc)) { $directSrc = $env:VISE_KEROSENE_URL }
             try {
-                $keroseneArchive = Fetch-KeroseneArchive -TempDir $keroseneTempDir -DirectSource $directSrc -ApiUrl $apiOverride
+                $keroseneArchive = Resolve-BundledKeroseneArchive -DirectSource $directSrc
             } catch {
                 Write-Host ''
-                Write-Err "Could not download Kerosene from ACDevkit/Kerosene GitHub Releases: $($_.Exception.Message)"
-                Write-Host '      (Check your internet connection, or GitHub API rate limits.)' -ForegroundColor Yellow
+                Write-Err "Could not load bundled Kerosene archive: $($_.Exception.Message)"
+                Write-Host '      (Extract the complete VISE Runner Bundle ZIP so optional/kerosene.zip is present.)' -ForegroundColor Yellow
                 if ($Interactive) {
                     $fallbackChoice = Read-PromptLine '  [Y/n] Install bundled VISE Menu (vise-menu.asi) instead? (N = no trainer menu): '
                     if ($null -eq $fallbackChoice -or $fallbackChoice.Trim() -notmatch '^n(o)?$') {
@@ -2722,6 +2812,8 @@ function Invoke-InstallCore {
         Write-Host ''
         Write-Host '  Next steps:' -ForegroundColor Cyan
         Write-VodkaLauncherWarnings -TargetDir $TargetDir -RunnerExes $RunnerExes
+        Write-PreservedOverlayViceHookWarning -TargetDir $TargetDir
+        Write-StaleViceHookPayloadWarnings -TargetDir $TargetDir
         if ([System.IO.File]::Exists((Join-Path $TargetDir 'xinput1_4.dll'))) {
             Write-Host '    1. Launch your runner as usual -- VISE loads automatically.' -ForegroundColor Gray
         } else {
@@ -2732,7 +2824,11 @@ function Invoke-InstallCore {
             if ($viseMenuKeyLabel -eq 'F4') { $viseMenuKeyLabel = 'Insert' }
             Write-Host "    2. Press $viseMenuKeyLabel in-game to open VISE Menu, and F4 to open Kerosene (powered by VISE ViceHook.dll bridge)." -ForegroundColor Gray
         } elseif ($installedPlugins -contains 'vise-menu.asi') {
-            Write-Host "    2. Press $viseMenuKeyLabel in-game to open the VISE Trainer Menu." -ForegroundColor Gray
+            $trainerStep = '    2. Press Insert or F4 in-game to open the VISE Trainer Menu. TKL/60% keyboards: Settings -> Toggle Key.'
+            if ($viseMenuKeyLabel -ne 'Insert' -and $viseMenuKeyLabel -ne 'F4') {
+                $trainerStep += " Current toggle key: $viseMenuKeyLabel."
+            }
+            Write-Host $trainerStep -ForegroundColor Gray
         } elseif ($installedPlugins -contains 'Kerosene.asi') {
             Write-Host '    2. Press F4 in-game to open Kerosene (powered by VISE ViceHook.dll bridge).' -ForegroundColor Gray
         }

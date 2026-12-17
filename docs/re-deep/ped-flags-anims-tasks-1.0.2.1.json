@@ -3046,7 +3046,7 @@
       ],
       "return": "void",
       "status": "LIVE",
-      "breaking_change": "Replaces removed TASK_PLAY_ANIM / TASK_PLAY_ANIM_ADVANCED. Takes a 0x90-byte struct pointer (ZERO GC type-header check! Write-barrier at 0x044C15D1 skips raw C++ pointers): +0x08 u32 dictHash, +0x0C u32 clipHash, +0x10 f32 blendIn, +0x14 f32 blendOut, +0x18 f32 rate/phase, +0x1C i32 unk, +0x20 f32 startPhase, +0x24 f32 weight, +0x28 i32 unk2, +0x2C u64 unk3, +0x34 u32 unk4, +0x38 u64 eAnimFlags, +0x40 u64 secondaryFlags, +0x48 u64 eIkControlFlags, +0x50 f32 unk5, +0x54 u32 unk6, +0x58 Vec3 pos, +0x68 Vec3 rot, +0x7C u64 filterHash, +0x88 bool unk7."
+      "breaking_change": "Replaces removed TASK_PLAY_ANIM / TASK_PLAY_ANIM_ADVANCED. Takes a 0x90-byte struct pointer (ZERO GC type-header check! Write-barrier at 0x044C15D1 skips raw C++ pointers): +0x08 u32 dictHash, +0x0C u32 clipHash, +0x10 f32 startPhase, +0x14 f32 playbackRate, +0x18 f32 weight, +0x1C u32 filterHash, +0x20 f32 blendInDurationSec, +0x24 f32 blendOutDurationSec, +0x28 i32 durationMs (-1 = full/loop; 0 exits on tick 1!), +0x2C u64 syncTimeFlags, +0x34 u32 extraFlags, +0x38 u64 eAnimFlags, +0x40 u64 secondaryFlags, +0x48 u64 eIkControlFlags, +0x50 f32 blendInOverride (-1.0f uses +0x20), +0x54 u32 auxField, +0x58 Vec3 pos, +0x68 Vec3 rot, +0x78 u32 facialClipHash, +0x7C u64 auxData, +0x88 bool bUseClipSet."
     },
     {
       "name": "TASK::STOP_ANIM_TASK",

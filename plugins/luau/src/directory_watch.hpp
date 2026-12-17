@@ -47,6 +47,8 @@ public:
     // They are not in its Sources; a change to this set alone also makes a new snapshot.
     const Names& oversized() const noexcept;
     void accept() noexcept { pending_ = false; }
+    // Makes the next poll read every file, whatever its size and write time say.
+    void forget() noexcept { cache_.clear(); }
     bool unavailable() const noexcept { return unavailable_ != Unavailable::no; }
     Unavailable unavailable_reason() const noexcept { return unavailable_; }
     // The loadable `.luau` files the last poll() found when it reported too_many_scripts.
