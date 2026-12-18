@@ -239,6 +239,17 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_anim_pose_bridge_fn)(
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL \
         vise_luau_set_anim_pose_bridge
 
+/* Bind or clear the gun-shop catalog table (vise.shop). Passing NULL clears
+ * the bridge and releases script shop registrations. The struct lives in
+ * vise/shop_catalog.hpp; this header stays C-compatible. */
+struct vise_shop_catalog_api_v1;
+typedef vise_status_t (VISE_CALL *vise_luau_set_shop_bridge_fn)(
+    const struct vise_shop_catalog_api_v1 *bridge);
+
+#define VISE_LUAU_SET_SHOP_BRIDGE \
+    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL \
+        vise_luau_set_shop_bridge
+
 /* Invoke registered vise.ui.on_menu (when overlay_open != 0) and vise.ui.on_hud
  * (every frame) callbacks across all loaded scripts on the render thread.
  * Thread-safe with respect to script ticks; vise.native.call remains unavailable
@@ -286,8 +297,9 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_test_pad_fn)(vise_str_view_t nam
 /* DevBridge: evaluate a Luau expression or statement chunk on the script tick thread
  * with standard execution/memory budgets and print(...) capture.
  * timeout_ms == 0 defaults to 2000 ms; non-zero values are clamped to 50..10000 ms.
- * Writes UTF-8 JSON to out_json. If out_cap is too small, writes required byte count
- * including the trailing NUL terminator to *out_len and returns VISE_ERR_OUT_OF_MEMORY. */
+ * Writes UTF-8 JSON to out_json. If out_cap is too small, writes the buffer size to retry
+ * with to *out_len and returns VISE_ERR_OUT_OF_MEMORY. That size includes the trailing NUL
+ * and a little room, since the retry runs the code again and its timing can be longer. */
 typedef vise_status_t (VISE_CALL *vise_luau_dev_eval_fn)(
     const char *code,
     size_t code_len,

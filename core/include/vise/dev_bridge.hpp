@@ -35,6 +35,10 @@ typedef vise_status_t (VISE_CALL *vise_luau_dev_reload_fn)(
     char* out_json,
     size_t out_cap,
     size_t* out_len);
+typedef vise_status_t (VISE_CALL *vise_menu_dev_state_fn)(
+    char* out_json,
+    size_t out_cap,
+    size_t* out_len);
 #endif
 
 #ifdef __cplusplus
@@ -141,6 +145,7 @@ struct DevBridgeCallbacks {
     std::function<vise_luau_dev_list_scripts_fn()> get_luau_list_scripts;
     std::function<vise_luau_dev_reload_fn()> get_luau_reload;
     std::function<vise_luau_dev_eval_fn()> get_luau_eval;
+    std::function<vise_menu_dev_state_fn()> get_menu_state;
     std::function<DevBridgeScreenshot(uint32_t timeout_ms)> capture_screenshot;
     std::function<void(vise_log_level_t, std::string_view)> log;
 };
@@ -183,6 +188,7 @@ private:
     HttpResponse handle_scripts() const;
     HttpResponse handle_reload() const;
     HttpResponse handle_eval(std::string_view body) const;
+    HttpResponse handle_menu() const;
     HttpResponse handle_screenshot(std::string_view query) const;
     bool check_auth(const HttpRequest& req) const noexcept;
     void close_listen_socket() noexcept;
@@ -193,7 +199,8 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<uint16_t> bound_port_{0u};
     std::atomic<intptr_t> listen_socket_{-1};
-    bool wsa_initialized_ = false;
+    // Winsock start-up state: read and written only on Windows.
+    [[maybe_unused]] bool wsa_initialized_ = false;
     std::thread accept_thread_;
     std::mutex worker_mutex_;
     std::vector<std::thread> workers_;

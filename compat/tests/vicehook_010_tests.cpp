@@ -149,6 +149,7 @@ struct V010Fixture {
     // Entity mock state
     bool entity_exists = true;
     Vector3 entity_pos{10.0f, 20.0f, 30.0f, 0.0f};
+    uint64_t entity_coords_alive = ~0ull;
 
     // Story flow mock state
     bool flow_running = true;
@@ -269,6 +270,7 @@ struct V010Fixture {
                 ENTITY::GET_ENTITY_COORDS,
                 [](void* user, NativeCallContext& call) noexcept -> vise_status_t {
                     auto& s = *static_cast<V010Fixture*>(user);
+                    s.entity_coords_alive = call.arg_count >= 3u ? call.arg_u64(2) : ~0ull;
                     call.set_return_u64(pack_xy(s.entity_pos.x, s.entity_pos.y), 0u);
                     call.set_return_u64(static_cast<uint64_t>(f32_bits(s.entity_pos.z)), 1u);
                     return VISE_OK;
@@ -460,6 +462,7 @@ int run_fiber_checks(V010Fixture& fx)
     fx.entity_pos = Vector3{10.f, 20.f, 30.f};
     const int m_ent = mapMarkerAddForEntity(Entity{11u, 22u}, VH_MARKER_SAFEHOUSE);
     CHECK(m_ent == 41 && fx.last_blip_style == VH_MARKER_SAFEHOUSE);
+    CHECK(fx.entity_coords_alive == 0ull);
     fx.follow_blip_id = m_ent;
 
     // Two extra markers to test explicit removal in unload handler + automatic cleanup on before_unload.
@@ -686,7 +689,7 @@ int test_vicehook_010()
         const auto addr = GetProcAddress(dll, v010_exports[i]);
         CHECK(addr != nullptr && addr == GetProcAddress(dll, MAKEINTRESOURCEA(ordinal)));
     }
-    CHECK(getHookVersion() == 0x000A01u);
+    CHECK(getHookVersion() == 0x000E00u);
 
     // 2. keyToText edge cases (any thread, no host required).
     {

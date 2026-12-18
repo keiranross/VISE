@@ -569,22 +569,34 @@ def compile_spec(spec, bucket_count=11, max_block_frames=None, bits=DEFAULT_BITS
     return blob, name, [c["name"] for c in clips]
 
 
-def wave_rotation(amplitude, frames, phase=0.0):
-    """Quaternion samples whose x, y, and z all change, so kind 4 packs 36 bits."""
-    axis = (1.0, 0.35, 0.2)
+def _qmul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def wave_rotation(amplitude, frames, phase=0.0, base=(0.0, 0.0, 0.0, 1.0), axis=(0.0, 0.0, 1.0)):
+    """Oscillate smoothly around a verified GTA VI bone-local base pose (packs as kind 4)."""
     scale = math.sqrt(sum(c * c for c in axis))
-    axis = tuple(c / scale for c in axis)
+    ax = tuple(c / scale for c in axis) if scale > 0.0 else (0.0, 0.0, 1.0)
+    base_q = _canonicalize_quat(base)
     keys = []
     for i in range(frames):
-        ang = math.sin(2 * math.pi * i / frames + phase) * amplitude
+        ang = math.sin(2.0 * math.pi * i / frames + phase) * amplitude
         half = ang * 0.5
         s = math.sin(half)
-        keys.append([axis[0] * s, axis[1] * s, axis[2] * s, math.cos(half)])
+        delta = (ax[0] * s, ax[1] * s, ax[2] * s, math.cos(half))
+        keys.append(list(_canonicalize_quat(_qmul(base_q, delta))))
     return keys
 
 
 def smoke_clips():
-    """static_pose (kind 0 identity) and wave_test (kind 4 human arm wave)."""
+    """static_pose (kind 0 identity) and wave_test (natural GTA VI male right-arm wave)."""
     static = {
         "name": "static_pose",
         "fps": 30,
@@ -595,18 +607,30 @@ def smoke_clips():
             "keyframes": [[0, 0, 0, 1], [0, 0, 0, 1]],
         }],
     }
+    # Verified GTA VI 1.0.2.1 male right-arm bone-local poses decoded from
+    # standard_poses@human@gen_male.#cd:
+    # - skel_r_clavicle rest is ~(0.17, 0.69, -0.24, 0.65); overwriting it with
+    #   identity shoves the shoulder into the head.
+    # - skel_r_upperarm lowering is +Y (~+0.51 at side); negative Y lifts the arm out/up.
+    # - skel_r_forearm elbow flex is a pure +Z hinge (+0.44 = 52 deg, +0.78 = 102 deg).
+    # - skel_r_hand palm/wrist wave oscillates gently around local Z/Y.
     frames = 60
     wave_tracks = []
-    for bone, amp, phase in (
-        ("skel_r_clavicle", 0.35, 0.0),
-        ("skel_r_upperarm", 1.10, 0.0),
-        ("skel_r_forearm", 1.20, 0.6),
-        ("skel_r_hand", 0.50, 1.2),
+    # Rotate skel_r_upperarm around local +X (+90 deg) from the raised-outward pose so the
+    # pure +Z elbow hinge bends the forearm UP into the air instead of downward.
+    upperarm_raised = _canonicalize_quat(
+        _qmul((-0.08, -0.22, 0.22, 0.946), (0.7071, 0.0, 0.0, 0.7071))
+    )
+    for bone, base_q, axis, amp, phase in (
+        ("skel_r_clavicle", (0.10, 0.62, -0.26, 0.73), (0.15, 1.0, 0.15), 0.04, 0.0),
+        ("skel_r_upperarm", upperarm_raised, (0.15, 0.95, 0.25), 0.08, 0.0),
+        ("skel_r_forearm", (0.0, 0.0, 0.68, 0.733), (0.05, 0.05, 1.0), 0.32, 0.2),
+        ("skel_r_hand", (0.0, 0.0, 0.05, 0.998), (0.10, 0.30, 0.95), 0.26, 0.5),
     ):
         wave_tracks.append({
             "bone": bone,
             "kind": "boneRotation",
-            "keyframes": wave_rotation(amp, frames, phase),
+            "keyframes": wave_rotation(amp, frames, phase, base=base_q, axis=axis),
         })
     wave = {"name": "wave_test", "fps": 30, "frames": frames, "tracks": wave_tracks}
     return [static, wave]

@@ -1732,6 +1732,11 @@ DevBridge::HttpResponse DevBridge::route_request(const HttpRequest& req)
             return HttpResponse::json(405, make_error_json("method not allowed"));
         return handle_eval(req.body);
     }
+    if (req.path == "/v1/menu") {
+        if (req.method != "GET")
+            return HttpResponse::json(405, make_error_json("method not allowed"));
+        return handle_menu();
+    }
     if (req.path == "/v1/screenshot") {
         if (req.method != "GET")
             return HttpResponse::json(405, make_error_json("method not allowed"));
@@ -1978,6 +1983,24 @@ DevBridge::HttpResponse DevBridge::handle_eval(std::string_view body) const
         [fn, &parsed](char* out_buf, std::size_t out_cap, std::size_t* out_len) {
             return fn(parsed.code.data(), parsed.code.size(), parsed.timeout_ms,
                       out_buf, out_cap, out_len);
+        },
+        status,
+        payload);
+    return HttpResponse::json(status, payload);
+}
+
+DevBridge::HttpResponse DevBridge::handle_menu() const
+{
+    const vise_menu_dev_state_fn fn =
+        callbacks_.get_menu_state ? callbacks_.get_menu_state() : nullptr;
+    if (fn == nullptr)
+        return HttpResponse::json(503, make_error_json("vise-menu dev_state symbol unavailable"));
+
+    int status = 500;
+    std::string payload;
+    (void)call_luau_json_api(
+        [fn](char* out_buf, std::size_t out_cap, std::size_t* out_len) {
+            return fn(out_buf, out_cap, out_len);
         },
         status,
         payload);

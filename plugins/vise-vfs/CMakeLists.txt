@@ -6,6 +6,7 @@
 if(WIN32)
     add_library(vise_vfs_asi SHARED
         src/plugin_entry.cpp
+        src/native_probe_1021.cpp
         src/fidevice_hook.cpp
         src/stream_hook.cpp
         "${PROJECT_SOURCE_DIR}/core/src/hook_memory.cpp"
@@ -53,6 +54,7 @@ if(BUILD_TESTING)
         tests/vfs_tests.cpp
     )
     target_include_directories(vise_vfs_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/core/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
     )

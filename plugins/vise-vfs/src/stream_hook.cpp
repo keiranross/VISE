@@ -1,6 +1,7 @@
 #include "stream_hook.hpp"
 
 #include "readable_regions.hpp"
+#include <vector>
 
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 #  define VISE_VFS_STREAM_WIN64 1
@@ -907,6 +908,89 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
 #endif // VISE_VFS_STREAM_WIN64
 
 } // namespace
+
+bool register_startup_fragments_1021(uintptr_t image, void* provider) noexcept {
+#if VISE_VFS_STREAM_WIN64
+    // Owner-thread only, after the provider's outer mount lock has been released.
+    void* raw = nullptr;
+    uintptr_t table = 0;
+    if (provider == nullptr || !read_verified_raw_streamer(image, raw, table)) return false;
+    auto reg = reinterpret_cast<RegisterStreamingFileFn>(image + kRvaRegisterStreamingFile);
+    if (std::memcmp(reinterpret_cast<void*>(reg), kExpectedRegisterPrologue.data(),
+                    kExpectedRegisterPrologue.size()) != 0) {
+        return false;
+    }
+    auto module = reinterpret_cast<GetStreamingModuleFn>(image + kRvaGetStreamingModuleByTypeId);
+    auto make = reinterpret_cast<MakeStrIndexFn>(image + kRvaMakeStrIndex);
+    using Resolve = void* (*)(const char*, uint8_t);
+    auto resolve = reinterpret_cast<Resolve>(image + 0x968480u);
+    struct File {
+        std::string path;
+        uint64_t expected = 0;
+        uint32_t type = 0;
+        uint16_t entry = 0;
+        StreamAssetMeta meta{};
+    };
+    try {
+        wchar_t path[32768]{};
+        const DWORD length = GetEnvironmentVariableW(L"VISE_STARTUP_RESOURCES", path, 32768);
+        if (length == 0u || length >= 32768u) return false;
+        const StartupManifest manifest = load_startup_resource_manifest(std::filesystem::path(path));
+        if (manifest.status != StartupManifestStatus::Ok) return false;
+        std::vector<File> files;
+        files.reserve(manifest.files.size());
+        for (const auto& spec : manifest.files) {
+            File file;
+            file.path = spec.vfs_path;
+            file.expected = spec.expected;
+            file.type = spec.type;
+            files.push_back(std::move(file));
+        }
+        if (files.empty()) return false;
+        uint32_t local = 0;
+        uint32_t index = 0;
+        for (auto& fragment : files) {
+            if (resolve(fragment.path.c_str(), 1) != provider ||
+                !seh_bind_raw_file(raw, table, fragment.path.c_str(), &fragment.entry, &fragment.meta)) {
+                return false;
+            }
+            std::fprintf(stderr, "VISE_PREPARE %s entry=%u type=%u resource=%d hash=%llx\n",
+                         fragment.path.c_str(), static_cast<unsigned>(fragment.entry),
+                         static_cast<unsigned>(fragment.meta.file_type_id),
+                         fragment.meta.is_resource ? 1 : 0,
+                         static_cast<unsigned long long>(fragment.meta.hash64));
+            const uint64_t observed = fragment.type == 11u
+                ? static_cast<uint64_t>(fragment.meta.hash32)
+                : fragment.meta.hash64;
+            if (fragment.entry == kInvalidRawEntryIndex || fragment.meta.file_type_id != fragment.type ||
+                !fragment.meta.is_resource || observed != fragment.expected ||
+                !seh_find_existing_slot(module, make, fragment.type, fragment.meta.hash32,
+                                        fragment.meta.hash64, &local, &index) ||
+                local != kInvalidLocalSlot) {
+                return false;
+            }
+        }
+        for (auto& fragment : files) {
+            uint32_t assigned = kInvalidStrIndex;
+            if (!seh_register_addon(reg, fragment.entry, &assigned) ||
+                !seh_find_existing_slot(module, make, fragment.type, fragment.meta.hash32,
+                                        fragment.meta.hash64, &local, &index)) {
+                return false;
+            }
+            std::fprintf(stderr, "VISE_FRAGMENT %s assigned=%u local=%u lookup=%u\n",
+                         fragment.path.c_str(), assigned, local, index);
+            if (assigned == kInvalidStrIndex || local == kInvalidLocalSlot || index != assigned) return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+#else
+    (void)image;
+    (void)provider;
+    return false;
+#endif
+}
 
 StreamHook::~StreamHook() noexcept {
     (void)uninstall();

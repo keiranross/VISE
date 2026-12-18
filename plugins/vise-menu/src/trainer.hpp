@@ -532,6 +532,7 @@ public:
     // uses it to skip story-node polling on every other menu.
     void set_open_menu_page(std::string_view page_id);
     void set_hover_preview_selection(HoverPreviewSelection selection);
+    [[nodiscard]] std::string dev_state_json() const;
     void set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name);
     [[nodiscard]] GamepadKind active_gamepad_kind() const noexcept;
     [[nodiscard]] GamepadBackend active_gamepad_backend() const noexcept;
@@ -988,6 +989,7 @@ private:
     };
 
     struct AsyncVehicleSpawn {
+        std::optional<bool> addon_seat;
         SpawnPhase phase = SpawnPhase::Idle;
         std::string model_name;
         std::string display_name;
@@ -1070,12 +1072,14 @@ private:
         uint64_t model_hash = 0u;
         std::string label;
         vise::Vec3 spawn_pos{};
+        float spawn_heading = 0.0f;
         bool place_on_ground = true;
         bool spawn_frozen = true;
         bool dynamic = false;
         std::optional<vise::Vec3> rotation;
         bool collision = true;
         bool use_task_spawner = false;
+        bool abort_notified = false;
         scarlett::AsyncEntityTask spawn_task{};
         double elapsed_sec = 0.0;
         double poll_timer_sec = 0.0;
@@ -1333,7 +1337,8 @@ private:
     void begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string& model_name,
                                      const std::string& display_name,
                                      std::optional<VehiclePreset> preset = std::nullopt,
-                                     bool spawn_beside = false, uint32_t factory_preset = 0u);
+                                     bool spawn_beside = false, uint32_t factory_preset = 0u,
+                                     std::optional<bool> addon_seat = std::nullopt);
     void begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
                               const std::string& display_name, uint32_t ammo_qty);
     void begin_weapon_kit(vise::NativeHandle ped, std::size_t kit_index);
@@ -1745,6 +1750,9 @@ private:
     double next_law_pursuers_poll_ = 0.0;
 
     AsyncVehicleSpawn pending_spawn_{};
+    vise::NativeHandle addon_handle_{};
+    uint64_t addon_hash_{};
+    double addon_delete_until_{};
     scarlett::AsyncEntityTask vehicle_spawn_task_{};
     AsyncWeaponAcquire pending_weapon_{};
     std::deque<QueuedWeaponAcquire> pending_weapon_kit_queue_;
@@ -1823,6 +1831,20 @@ private:
     std::atomic<bool> warned_waiting_for_script_{false};
     std::atomic<bool> menu_search_active_{false};
     bool menu_control_suppressed_ = false;
+    struct DevStateSnapshot {
+        HoverPreview::DebugState hover{};
+        bool ped_valid = false;
+        uint32_t protagonist_hash = 0u;
+        bool outfit_read_ok = false;
+        std::vector<uint32_t> outfit_items{};
+        bool live_dress_cleanup_active = false;
+        bool outfit_strip_active = false;
+        bool wardrobe_op_active = false;
+    };
+    mutable std::mutex dev_state_mutex_;
+    DevStateSnapshot dev_state_snapshot_{};
+    double dev_outfit_poll_timer_sec_ = 0.0;
+    uint64_t dev_outfit_last_event_sig_ = 0u;
 
     friend struct TrainerTestAccess;
 };

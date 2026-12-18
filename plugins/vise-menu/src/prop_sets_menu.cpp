@@ -129,7 +129,7 @@ void Trainer::advance_prop_set_playback(vise::NativeHandle ped, double dt) {
     pending_obj_spawn_.rotation = prop.rotation;
     pending_obj_spawn_.collision = prop.collision;
 
-    inv_.call<void>(natives::hash::REQUEST_MODEL, prop.model_hash);
+    inv_.call<void>(natives::hash::REQUEST_MODEL, prop.model_hash, false);
     inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, prop.position);
 }
 

@@ -32,6 +32,13 @@ endif()
 foreach(_luau_target IN ITEMS Luau.Common Luau.Ast Luau.Bytecode Luau.Compiler Luau.VM)
     if(TARGET ${_luau_target})
         set_target_properties(${_luau_target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        # Luau's headers are third-party: luaL_error pastes a comma before __VA_ARGS__,
+        # which Clang's -Wpedantic reports in every file of ours that uses it.
+        get_target_property(_luau_includes ${_luau_target} INTERFACE_INCLUDE_DIRECTORIES)
+        if(_luau_includes)
+            set_property(TARGET ${_luau_target} APPEND PROPERTY
+                INTERFACE_SYSTEM_INCLUDE_DIRECTORIES ${_luau_includes})
+        endif()
     endif()
 endforeach()
 
@@ -73,7 +80,7 @@ else()
     endif()
 endif()
 if(MSVC)
-    target_compile_options(vise_luau_plugin PRIVATE /W4 /permissive- /utf-8)
+    target_compile_options(vise_luau_plugin PRIVATE /W4 /WX /permissive- /utf-8)
 else()
     target_compile_options(vise_luau_plugin PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -165,12 +172,12 @@ constexpr auto luau_examples_dir = u8R"vise(@PROJECT_SOURCE_DIR@/scripts/example
         add_dependencies(vise_luau_ecosystem_tests vise_luau_fake_sdl3)
     endif()
     if(MSVC)
-        target_compile_options(vise_luau_ecosystem_tests PRIVATE /W4 /permissive- /utf-8)
+        target_compile_options(vise_luau_ecosystem_tests PRIVATE /W4 /WX /permissive- /utf-8)
     else()
         target_compile_options(vise_luau_ecosystem_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    foreach(_eco_scenario IN ITEMS unit story events storage input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages gameui_ownership gameui_demo gameui_choices menu_owners menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus audio_spatial game_ui_map_points game_ui_labels error_messages phone_canvas phone_contacts phone_home_apps phone_call_screen ui_kit gameui_atlas modder_dx game_ui_map script_basics hot_reload exports debug_draw v070 anim)
+    foreach(_eco_scenario IN ITEMS unit story events storage input linux_evdev_input diagnostics showcases timers_hashes require_and_config module_reload settings_callbacks gameui_cleanup gameui_pages gameui_ownership gameui_demo gameui_choices menu_owners menu_bridge_and_libs list_menu_helpers directory_watch unload audio_opus audio_spatial game_ui_map_points game_ui_labels error_messages phone_canvas phone_contacts phone_home_apps phone_call_screen ui_kit gameui_atlas modder_dx game_ui_map script_basics hot_reload exports debug_draw v070 anim vehicle_addons)
         add_test(
             NAME vise.offline.luau_ecosystem_${_eco_scenario}
             COMMAND vise_luau_ecosystem_tests ${_eco_scenario}

@@ -8,6 +8,9 @@ inline constexpr std::size_t kMaxClipBuckets       = 4096u;
 inline constexpr std::size_t kMaxClipNodes         = 4096u;
 inline constexpr std::size_t kMaxCatalogEntries    = 1024u;
 inline constexpr std::size_t kMaxCatalogJsonBytes  = 256u * 1024u;
+inline constexpr std::size_t kMaxMrfParseBytes     = 16u * 1024u * 1024u;
+inline constexpr uint32_t kMaxMrfTableCount        = 1000000u;
+inline constexpr uint32_t kMaxMrfStateChildren     = 4096u;
 
 [[nodiscard]] inline constexpr bool is_animation_stream_type(uint32_t type_id) noexcept {
     return type_id == kNetworkDefFileTypeId || type_id == kClipDictFileTypeId ||
@@ -68,6 +71,11 @@ namespace anim_detail {
 
 [[nodiscard]] inline bool read_u32(const uint8_t* data, std::size_t size, std::size_t off,
                                    uint32_t& out) noexcept {
+    return read_pod(data, size, off, &out, sizeof(out));
+}
+
+[[nodiscard]] inline bool read_i32(const uint8_t* data, std::size_t size, std::size_t off,
+                                   int32_t& out) noexcept {
     return read_pod(data, size, off, &out, sizeof(out));
 }
 
@@ -409,6 +417,339 @@ struct FilePrefix {
     return out;
 }
 
+struct MoveSignal {
+    uint32_t hash = 0u;
+    uint8_t type = 0u;
+};
+
+struct MoveNetworkInfo {
+    bool ok = false;
+    const char* reason = "mrf: rejected";
+    uint32_t name_hash = 0u;
+    bool has_state_machine = false;
+    uint32_t state_count = 0u;
+    std::vector<MoveSignal> signals;
+};
+
+[[nodiscard]] inline const char* move_signal_kind_name(uint8_t type) noexcept {
+    switch (type) {
+        case 0u: return "bool";
+        case 1u: return "float";
+        case 2u: return "int";
+        case 4u: return "hash";
+        case 7u: return "request";
+        default: return nullptr;
+    }
+}
+
+[[nodiscard]] inline MoveNetworkInfo move_network_reject(const char* reason) noexcept {
+    MoveNetworkInfo out{};
+    out.ok = false;
+    out.reason = reason;
+    return out;
+}
+
+namespace anim_detail {
+
+[[nodiscard]] inline bool move_span_fits(std::size_t off, std::size_t limit, uint32_t size,
+                                        std::uint64_t& span) noexcept {
+    if (size > (std::numeric_limits<uint32_t>::max)() - 8u) {
+        return false;
+    }
+    span = 8ull + static_cast<std::uint64_t>(size);
+    if (static_cast<std::uint64_t>(off) > static_cast<std::uint64_t>(limit)) {
+        return false;
+    }
+    return span <= static_cast<std::uint64_t>(limit) - static_cast<std::uint64_t>(off);
+}
+
+// StateMachine (type 1) keeps its on-disk length at +8 and its child count in
+// the high half of the word at +0x10. The zero columns are the ones every
+// real machine in the corpus leaves clear.
+[[nodiscard]] inline bool is_move_statemachine(const uint8_t* data, std::size_t limit, std::size_t off,
+                                               uint32_t& child_count, std::uint64_t& span) noexcept {
+    child_count = 0u;
+    span = 0u;
+    if (data == nullptr || off > limit || limit - off < 0x60u) {
+        return false;
+    }
+    uint16_t type = 0u;
+    uint16_t flags = 0u;
+    if (!read_u16(data, limit, off, type) || type != 1u ||
+        !read_u16(data, limit, off + 2u, flags) || flags > 32u) {
+        return false;
+    }
+    uint32_t link = 0u;
+    uint32_t at24 = 0u;
+    uint32_t at54 = 0u;
+    uint32_t at44 = 0u;
+    uint32_t size = 0u;
+    if (!read_u32(data, limit, off + 0x10u, link) ||
+        !read_u32(data, limit, off + 0x24u, at24) ||
+        !read_u32(data, limit, off + 0x54u, at54) ||
+        !read_u32(data, limit, off + 0x44u, at44) ||
+        !read_u32(data, limit, off + 8u, size)) {
+        return false;
+    }
+    const uint32_t count = link >> 16u;
+    if (count > kMaxMrfStateChildren) {
+        return false;
+    }
+    const uint32_t stride = count * 8u;
+    if (at24 != 0x34u + stride || at54 != 4u + stride || at44 != 0x3F800000u || size < 0x58u) {
+        return false;
+    }
+    static constexpr std::size_t kZeros[] = {
+        0x0Cu, 0x14u, 0x18u, 0x1Cu, 0x20u, 0x28u, 0x2Cu, 0x30u,
+        0x34u, 0x38u, 0x3Cu, 0x40u, 0x48u, 0x4Cu,
+    };
+    for (const std::size_t pos : kZeros) {
+        uint32_t word = 0u;
+        if (!read_u32(data, limit, off + pos, word) || word != 0u) {
+            return false;
+        }
+    }
+    if (!move_span_fits(off, limit, size, span)) {
+        return false;
+    }
+    child_count = count;
+    return true;
+}
+
+[[nodiscard]] inline bool is_move_container(const uint8_t* data, std::size_t limit, std::size_t off,
+                                            std::uint64_t& span) noexcept {
+    span = 0u;
+    if (data == nullptr || off > limit || limit - off < 0x30u) {
+        return false;
+    }
+    uint16_t type = 0u;
+    uint16_t flags = 0u;
+    if (!read_u16(data, limit, off, type) || type != 0x16u ||
+        !read_u16(data, limit, off + 2u, flags) || flags > 32u) {
+        return false;
+    }
+    uint32_t at24 = 0u;
+    uint32_t at28 = 0u;
+    uint32_t size = 0u;
+    uint32_t count = 0u;
+    if (!read_u32(data, limit, off + 0x24u, at24) || at24 != 0x0Cu ||
+        !read_u32(data, limit, off + 0x28u, at28) || at28 != 8u ||
+        !read_u32(data, limit, off + 8u, size) || size < 0x28u ||
+        !read_u32(data, limit, off + 0x2Cu, count) || count > 100000u) {
+        return false;
+    }
+    if (!move_span_fits(off, limit, size, span)) {
+        return false;
+    }
+    const std::uint64_t end = static_cast<std::uint64_t>(off) + span;
+    std::uint64_t cursor = static_cast<std::uint64_t>(off) + 0x30u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (cursor > end || end - cursor < 4u) {
+            return false;
+        }
+        uint32_t rec = 0u;
+        if (!read_u32(data, limit, static_cast<std::size_t>(cursor), rec) || rec < 4u ||
+            static_cast<std::uint64_t>(rec) > end - cursor) {
+            return false;
+        }
+        cursor += rec;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool is_move_sized(const uint8_t* data, std::size_t limit, std::size_t off,
+                                       std::uint64_t& span) noexcept {
+    span = 0u;
+    if (data == nullptr || off > limit || limit - off < 12u) {
+        return false;
+    }
+    uint16_t type = 0u;
+    uint16_t flags = 0u;
+    if (!read_u16(data, limit, off, type) || type != 3u ||
+        !read_u16(data, limit, off + 2u, flags) || flags > 32u) {
+        return false;
+    }
+    uint32_t size = 0u;
+    if (!read_u32(data, limit, off + 8u, size) || size < 4u) {
+        return false;
+    }
+    return move_span_fits(off, limit, size, span);
+}
+
+[[nodiscard]] inline std::size_t next_move_anchor(const uint8_t* data, std::size_t limit,
+                                                  std::size_t off) noexcept {
+    std::uint64_t cursor = static_cast<std::uint64_t>(off) + 4u;
+    while (cursor + 12u <= static_cast<std::uint64_t>(limit)) {
+        const auto at = static_cast<std::size_t>(cursor);
+        uint32_t children = 0u;
+        std::uint64_t span = 0u;
+        if (is_move_statemachine(data, limit, at, children, span) ||
+            is_move_container(data, limit, at, span)) {
+            return at;
+        }
+        cursor += 4u;
+    }
+    return limit;
+}
+
+inline void count_move_states(const uint8_t* data, std::size_t begin, std::size_t end,
+                              bool& has_state_machine, uint32_t& state_count) noexcept {
+    has_state_machine = false;
+    state_count = 0u;
+    if (data == nullptr || begin > end) {
+        return;
+    }
+    std::size_t off = begin;
+    while (off < end) {
+        uint32_t children = 0u;
+        std::uint64_t span = 0u;
+        const bool machine = is_move_statemachine(data, end, off, children, span);
+        if (machine) {
+            has_state_machine = true;
+            const std::uint64_t sum = static_cast<std::uint64_t>(state_count) + children;
+            state_count = sum > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(sum);
+        } else if (!is_move_container(data, end, off, span) && !is_move_sized(data, end, off, span)) {
+            const std::size_t nxt = next_move_anchor(data, end, off);
+            if (nxt <= off) {
+                break;
+            }
+            off = nxt;
+            continue;
+        }
+        if (span == 0u || static_cast<std::uint64_t>(end - off) < span) {
+            break;
+        }
+        off += static_cast<std::size_t>(span);
+    }
+}
+
+[[nodiscard]] inline bool skip_move_pod(std::size_t size, std::size_t& off, std::size_t n) noexcept {
+    if (n == 0u || off > size || size - off < n) {
+        return false;
+    }
+    off += n;
+    return true;
+}
+
+} // namespace anim_detail
+
+// Header, arrA/arrB, and the packed (u32 hash, u8 type) signal table. The node
+// stream is walked only far enough to sum StateMachine child counts. A bad
+// length fails closed; a corrupt node does not read past the node stream.
+[[nodiscard]] inline MoveNetworkInfo parse_move_network(const uint8_t* data, std::size_t size) {
+    if (data == nullptr || size < 4u) {
+        return move_network_reject("mrf: header truncated");
+    }
+    uint32_t magic = 0u;
+    if (!anim_detail::read_u32(data, size, 0u, magic)) {
+        return move_network_reject("mrf: header truncated");
+    }
+    if (magic == kRsc8Magic) {
+        return move_network_reject("mrf: RSC8 container is not a raw MoVE graph");
+    }
+    if (magic != kMoveMagic) {
+        return move_network_reject("mrf: missing MoVE magic");
+    }
+    if (size < 0x20u) {
+        return move_network_reject("mrf: header truncated");
+    }
+    uint32_t version = 0u;
+    uint32_t name_hash = 0u;
+    int32_t size_a = 0;
+    int32_t size_b = 0;
+    if (!anim_detail::read_u32(data, size, 4u, version) ||
+        !anim_detail::read_u32(data, size, 0x14u, name_hash) ||
+        !anim_detail::read_i32(data, size, 0x18u, size_a) ||
+        !anim_detail::read_i32(data, size, 0x1Cu, size_b)) {
+        return move_network_reject("mrf: header truncated");
+    }
+    if (version != kMoveVersion19) {
+        return move_network_reject("mrf: version is not 19");
+    }
+    if (size_a < 0 || size_b < 0) {
+        return move_network_reject("mrf: sizeA / sizeB do not cover the tables");
+    }
+
+    std::size_t off = 0x20u;
+    uint32_t count_a = 0u;
+    uint32_t count_b = 0u;
+    if (!anim_detail::read_u32(data, size, off, count_a)) {
+        return move_network_reject("mrf: signal table truncated");
+    }
+    if (count_a > kMaxMrfTableCount) {
+        return move_network_reject("mrf: count is not plausible");
+    }
+    const std::uint64_t arr_a_bytes = static_cast<std::uint64_t>(count_a) * 4u;
+    if (!anim_detail::skip_move_pod(size, off, static_cast<std::size_t>(4u + arr_a_bytes))) {
+        return move_network_reject("mrf: signal table truncated");
+    }
+    if (!anim_detail::read_u32(data, size, off, count_b)) {
+        return move_network_reject("mrf: signal table truncated");
+    }
+    if (count_b > kMaxMrfTableCount) {
+        return move_network_reject("mrf: count is not plausible");
+    }
+    const std::uint64_t arr_b_bytes = static_cast<std::uint64_t>(count_b) * 4u;
+    if (!anim_detail::skip_move_pod(size, off, static_cast<std::size_t>(4u + arr_b_bytes))) {
+        return move_network_reject("mrf: signal table truncated");
+    }
+    if (!anim_detail::skip_move_pod(size, off, 4u)) {
+        return move_network_reject("mrf: signal table truncated");
+    }
+    uint32_t count_c = 0u;
+    if (!anim_detail::read_u32(data, size, off, count_c)) {
+        return move_network_reject("mrf: signal table truncated");
+    }
+    if (count_c > kMaxMrfTableCount) {
+        return move_network_reject("mrf: count is not plausible");
+    }
+    if (!anim_detail::skip_move_pod(size, off, 4u)) {
+        return move_network_reject("mrf: signal table truncated");
+    }
+    const std::uint64_t sig_bytes = static_cast<std::uint64_t>(count_c) * 5u;
+    if (sig_bytes > static_cast<std::uint64_t>(size) || off > size ||
+        static_cast<std::uint64_t>(size - off) < sig_bytes) {
+        return move_network_reject("mrf: signal table truncated");
+    }
+
+    MoveNetworkInfo out{};
+    out.name_hash = name_hash;
+    out.signals.reserve(count_c);
+    for (uint32_t i = 0u; i < count_c; ++i) {
+        uint32_t hash = 0u;
+        if (!anim_detail::read_u32(data, size, off, hash)) {
+            return move_network_reject("mrf: signal table truncated");
+        }
+        const uint8_t sig_type = data[off + 4u];
+        off += 5u;
+        out.signals.push_back(MoveSignal{hash, sig_type});
+    }
+    if (!anim_detail::skip_move_pod(size, off, 10u)) {
+        return move_network_reject("mrf: signal table truncated");
+    }
+
+    const std::uint64_t heap =
+        (static_cast<std::uint64_t>(count_a) + static_cast<std::uint64_t>(count_b)) * 4u;
+    if (static_cast<std::uint64_t>(size_a) < 12u + heap) {
+        return move_network_reject("mrf: sizeA / sizeB do not cover the tables");
+    }
+    const std::uint64_t node_bytes = static_cast<std::uint64_t>(size_a) - 12u - heap;
+    const std::uint64_t tail = node_bytes + static_cast<std::uint64_t>(size_b);
+    if (static_cast<std::uint64_t>(off) > static_cast<std::uint64_t>(size) ||
+        tail > static_cast<std::uint64_t>(size) - static_cast<std::uint64_t>(off)) {
+        return move_network_reject("mrf: node stream truncated");
+    }
+    if (static_cast<std::uint64_t>(off) + tail != static_cast<std::uint64_t>(size)) {
+        return move_network_reject("mrf: leftover bytes after the network");
+    }
+
+    const std::size_t node_end = off + static_cast<std::size_t>(node_bytes);
+    anim_detail::count_move_states(data, off, node_end, out.has_state_machine, out.state_count);
+    out.ok = true;
+    out.reason = nullptr;
+    return out;
+}
+
 [[nodiscard]] inline AnimValidateResult validate_animation_loose_file(std::string_view utf8_path,
                                                                       std::string_view ext) {
     if (!is_animation_loose_ext(ext)) {
@@ -422,7 +763,7 @@ struct FilePrefix {
     const bool zcd = anim_detail::ext_is(ext, "zcd");
     const bool mrf = anim_detail::ext_is(ext, "mrf");
     const bool zfd = anim_detail::ext_is(ext, "zfd");
-    const std::size_t want = mrf ? 0x3Au : 16u;
+    const std::size_t want = mrf ? kMaxMrfParseBytes : 16u;
     const auto file = anim_detail::read_file_prefix(path, want);
     if (!file.ok) {
         return anim_detail::reject(file.reason);
@@ -431,28 +772,17 @@ struct FilePrefix {
     const std::size_t n = file.bytes.size();
 
     if (mrf) {
-        uint32_t mag = 0u;
-        if (n >= 4u && anim_detail::read_u32(bytes, n, 0u, mag) && mag == kRsc8Magic) {
-            return anim_detail::reject("mrf: RSC8 container is not a raw MoVE graph");
+        if (file.file_size > static_cast<std::uint64_t>(kMaxMrfParseBytes)) {
+            return anim_detail::reject("mrf: file is too large");
         }
-        if (file.file_size < 0x3Au || n < 0x3Au) {
-            return anim_detail::reject("mrf: file smaller than 58 bytes");
-        }
-        uint32_t ver = 0u;
-        uint32_t name_hash = 0u;
-        if (!anim_detail::read_u32(bytes, n, 0u, mag) || mag != kMoveMagic) {
-            return anim_detail::reject("mrf: missing MoVE magic");
-        }
-        if (!anim_detail::read_u32(bytes, n, 4u, ver) || ver != kMoveVersion19) {
-            return anim_detail::reject("mrf: version is not 19");
-        }
-        if (!anim_detail::read_u32(bytes, n, 0x14u, name_hash)) {
-            return anim_detail::reject("mrf: file smaller than 58 bytes");
+        const MoveNetworkInfo parsed = parse_move_network(bytes, n);
+        if (!parsed.ok) {
+            return anim_detail::reject(parsed.reason != nullptr ? parsed.reason : "mrf: rejected");
         }
         AnimValidateResult out{};
         out.ok = true;
         out.reason = nullptr;
-        out.move_name_hash = name_hash;
+        out.move_name_hash = parsed.name_hash;
         return out;
     }
 
@@ -546,6 +876,11 @@ struct AnimCatalogEntry {
     bool addon = false;
     std::string path;
     std::vector<AnimClipRecord> clips;
+    bool network_parsed = false;
+    uint32_t name_hash = 0u;
+    bool has_state_machine = false;
+    uint32_t state_count = 0u;
+    std::vector<MoveSignal> signals;
 };
 
 inline void append_json_string(std::string& out, std::string_view text) {
@@ -597,6 +932,37 @@ inline void append_catalog_entry_json(std::string& out, const AnimCatalogEntry& 
     out += entry.addon ? "true" : "false";
     out += ",\"path\":";
     append_json_string(out, entry.path);
+    if (entry.file_type_id == kNetworkDefFileTypeId && entry.network_parsed) {
+        out += ",\"name_hash\":";
+        out += std::to_string(entry.name_hash);
+        out += ",\"signal_count\":";
+        out += std::to_string(entry.signals.size());
+        out += ",\"signals\":[";
+        for (std::size_t i = 0u; i < entry.signals.size(); ++i) {
+            if (i > 0u) {
+                out.push_back(',');
+            }
+            const auto& sig = entry.signals[i];
+            out += "{\"hash\":";
+            out += std::to_string(sig.hash);
+            out += ",\"kind\":";
+            const char* kind_name = move_signal_kind_name(sig.type);
+            if (kind_name != nullptr) {
+                append_json_string(out, kind_name);
+            } else {
+                out.push_back('"');
+                out += "type_";
+                out += std::to_string(static_cast<unsigned>(sig.type));
+                out.push_back('"');
+            }
+            out.push_back('}');
+        }
+        out.push_back(']');
+        if (entry.has_state_machine) {
+            out += ",\"state_count\":";
+            out += std::to_string(entry.state_count);
+        }
+    }
     out += ",\"clips\":[";
     for (std::size_t i = 0u; i < entry.clips.size(); ++i) {
         if (i > 0u) {
@@ -682,10 +1048,23 @@ public:
                     item.clips = parsed.clips;
                 }
             }
-        } else if (type_id == kNetworkDefFileTypeId && item.hash32 == 0u) {
-            const auto pre = validate_animation_loose_file(item.path, "mrf");
-            if (pre.ok) {
-                item.hash32 = pre.move_name_hash;
+        } else if (type_id == kNetworkDefFileTypeId) {
+            const auto file = anim_detail::read_file_prefix(
+                std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(item.path.data()),
+                                                    item.path.size())),
+                kMaxMrfParseBytes);
+            if (file.ok && file.file_size <= static_cast<std::uint64_t>(kMaxMrfParseBytes)) {
+                const MoveNetworkInfo parsed = parse_move_network(file.bytes.data(), file.bytes.size());
+                if (parsed.ok) {
+                    item.network_parsed = true;
+                    item.name_hash = parsed.name_hash;
+                    item.has_state_machine = parsed.has_state_machine;
+                    item.state_count = parsed.state_count;
+                    item.signals = parsed.signals;
+                    if (item.hash32 == 0u) {
+                        item.hash32 = parsed.name_hash;
+                    }
+                }
             }
         }
 
@@ -795,5 +1174,5 @@ private:
     mutable std::shared_mutex mutex_{};
     std::vector<AnimCatalogEntry> entries_{};
     std::atomic<uint64_t> generation_{0u};
-    std::atomic<std::shared_ptr<const AnimCatalogSnapshot>> published_{};
+    vise::AtomicSharedPtr<const AnimCatalogSnapshot> published_{};
 };

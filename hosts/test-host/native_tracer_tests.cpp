@@ -8,6 +8,10 @@
 #include <stdexcept>
 #include <thread>
 
+#if defined(_WIN64) && defined(_MSC_VER)
+#  include <windows.h>
+#endif
+
 namespace {
 using vise::core::NativeTracer;
 using Event = NativeTracer::Event;
@@ -36,14 +40,17 @@ void filters_and_bridge()
     auto* p = api.ctx;
     CHECK(api.size == sizeof(vise_native_tracer_api_v1) && api.version == 1 && p == &t);
     CHECK(!api.is_enabled(p));
+    CHECK(!t.may_record_game_call(1));
     auto known = call(1);
     auto unknown = call(2, VISE_NATIVE_TRACE_VISE_MOD);
     api.record_event(p, &known);
     CHECK(t.stats().total_hits == 0 && !t.stats().game_hook_active);
     api.set_enabled(p, 1);
     CHECK(api.is_enabled(p) && t.stats().game_hook_active);
+    CHECK(t.may_record_game_call(1));
     api.record_event(p, &known);
     api.set_flags(p, 1, 1, 1, 0);
+    CHECK(!t.may_record_game_call(1) && t.may_record_game_call(2));
     api.record_event(p, &known);
     api.record_event(p, &unknown);
     Event rows[4]{};
@@ -54,6 +61,7 @@ void filters_and_bridge()
     api.clear_records(p);
     api.set_flags(p, 0, 0, 1, 0);
     CHECK(!t.stats().game_hook_active);
+    CHECK(!t.may_record_game_call(2));
     api.record_event(p, &known);
     api.record_event(p, &unknown);
     api.set_flags(p, 0, 1, 0, 0);
@@ -61,11 +69,14 @@ void filters_and_bridge()
     CHECK(t.stats().total_hits == 1);
     api.set_flags(p, 0, 1, 1, 0);
     CHECK(api.add_allow(p, 1) == VISE_OK);
+    CHECK(t.may_record_game_call(1) && !t.may_record_game_call(2));
     api.record_event(p, &unknown);
     api.record_event(p, &known);
     CHECK(api.add_block(p, 1) == VISE_OK);
+    CHECK(!t.may_record_game_call(1));
     api.record_event(p, &known);
     api.clear_filters(p);
+    CHECK(t.may_record_game_call(1) && t.may_record_game_call(2));
     api.record_event(p, &unknown);
     api.set_enabled(p, 0);
     api.record_event(p, &unknown);
@@ -75,6 +86,44 @@ void filters_and_bridge()
     Summary top{};
     CHECK(api.snapshot_summary(p, &top, 1) == 1 && top.hash == 2 && top.hit_count == 2);
 }
+
+#if defined(_WIN64) && defined(_MSC_VER)
+void trace_memory()
+{
+    using vise::core::read_native_trace_memory;
+    const uint64_t value = 42u;
+    uint64_t result = 0u;
+    CHECK(read_native_trace_memory(&value, &result, sizeof(result)) && result == value);
+    CHECK(read_native_trace_memory(&value, &result, sizeof(result)) && result == value);
+    CHECK(!read_native_trace_memory(nullptr, &result, sizeof(result)));
+    CHECK(!read_native_trace_memory(&value, &result, SIZE_MAX));
+
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const auto page = info.dwPageSize;
+    struct Pages {
+        unsigned char* data;
+        ~Pages() { if (data) VirtualFree(data, 0u, MEM_RELEASE); }
+    } pages{static_cast<unsigned char*>(VirtualAlloc(nullptr, 2u * page, MEM_RESERVE | MEM_COMMIT,
+                                                    PAGE_READWRITE))};
+    CHECK(pages.data != nullptr);
+    auto* const second = pages.data + page;
+    auto* const crossing = second - sizeof(value) / 2u;
+    std::memcpy(crossing, &value, sizeof(value));
+    CHECK(read_native_trace_memory(crossing, &result, sizeof(result)) && result == value);
+
+    DWORD old_protection = 0u;
+    CHECK(VirtualProtect(second, page, PAGE_READONLY, &old_protection));
+    CHECK(read_native_trace_memory(crossing, &result, sizeof(result)) && result == value);
+    CHECK(VirtualProtect(second, page, PAGE_READWRITE | PAGE_GUARD, &old_protection));
+    CHECK(!read_native_trace_memory(crossing, &result, sizeof(result)));
+    CHECK(!read_native_trace_memory(second, &result, sizeof(result)));
+    MEMORY_BASIC_INFORMATION region{};
+    CHECK(VirtualQuery(second, &region, sizeof(region)) != 0u && (region.Protect & PAGE_GUARD) != 0u);
+    CHECK(VirtualProtect(second, page, PAGE_NOACCESS, &old_protection));
+    CHECK(!read_native_trace_memory(second, &result, sizeof(result)));
+}
+#endif
 
 void throttling_and_wrap()
 {
@@ -180,6 +229,9 @@ int main()
 {
     try {
         filters_and_bridge();
+#if defined(_WIN64) && defined(_MSC_VER)
+        trace_memory();
+#endif
         throttling_and_wrap();
         concurrent();
         dumps();

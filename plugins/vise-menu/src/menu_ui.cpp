@@ -6,8 +6,8 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <mutex>
 #include <string>
@@ -129,19 +129,67 @@ std::string to_upper_ascii(const std::string& input) {
     return out;
 }
 
-bool contains_icase_ascii(std::string_view haystack, std::string_view needle) noexcept {
+std::uint32_t fold_codepoint(std::uint32_t cp) noexcept {
+    if (cp >= static_cast<std::uint32_t>('A') && cp <= static_cast<std::uint32_t>('Z')) {
+        return cp + 32u;
+    }
+    // Latin-1 uppercase (skip × U+00D7).
+    if (cp >= 0x00C0u && cp <= 0x00D6u) {
+        return cp + 0x20u;
+    }
+    if (cp >= 0x00D8u && cp <= 0x00DEu) {
+        return cp + 0x20u;
+    }
+    // Cyrillic А-Я, plus the Ё/Є block whose lowercase sits 0x50 higher.
+    if (cp >= 0x0410u && cp <= 0x042Fu) {
+        return cp + 0x20u;
+    }
+    if (cp >= 0x0400u && cp <= 0x040Fu) {
+        return cp + 0x50u;
+    }
+    if (cp == 0x0130u) {
+        return 0x0069u; // İ -> i
+    }
+    if (cp == 0x0178u) {
+        return 0x00FFu; // Ÿ -> ÿ
+    }
+    // Latin Extended-A pairs are even=upper, odd=lower, aside from the two singles above.
+    if (cp >= 0x0100u && cp <= 0x017Eu && (cp % 2u) == 0u) {
+        return cp + 1u;
+    }
+    return cp;
+}
+
+bool contains_icase_utf8(std::string_view haystack, std::string_view needle) noexcept {
     if (needle.empty()) {
         return true;
     }
-    if (needle.size() > haystack.size()) {
-        return false;
+    constexpr std::size_t kMaxNeedle = 64u;
+    std::uint32_t folded[kMaxNeedle];
+    std::size_t nlen = 0u;
+    std::size_t np = 0u;
+    while (np < needle.size()) {
+        std::uint32_t cp = 0u;
+        if (!decode_utf8_codepoint(needle, np, cp)) {
+            return false;
+        }
+        if (nlen >= kMaxNeedle) {
+            return false;
+        }
+        folded[nlen++] = fold_codepoint(cp);
     }
-    for (std::size_t i = 0u; i + needle.size() <= haystack.size(); ++i) {
+    if (nlen == 0u) {
+        return true;
+    }
+
+    std::size_t hp = 0u;
+    while (hp < haystack.size()) {
+        const std::size_t start = hp;
+        std::size_t i = hp;
         bool match = true;
-        for (std::size_t j = 0u; j < needle.size(); ++j) {
-            const auto a = static_cast<unsigned char>(haystack[i + j]);
-            const auto b = static_cast<unsigned char>(needle[j]);
-            if (std::tolower(a) != std::tolower(b)) {
+        for (std::size_t j = 0u; j < nlen; ++j) {
+            std::uint32_t cp = 0u;
+            if (!decode_utf8_codepoint(haystack, i, cp) || fold_codepoint(cp) != folded[j]) {
                 match = false;
                 break;
             }
@@ -149,27 +197,75 @@ bool contains_icase_ascii(std::string_view haystack, std::string_view needle) no
         if (match) {
             return true;
         }
-    }
-    return false;
-}
-
-std::string sanitize_printable_ascii(std::string_view raw, std::size_t max_len) {
-    std::string out;
-    out.reserve(std::min<std::size_t>(raw.size(), max_len));
-    for (char c : raw) {
-        const auto uc = static_cast<unsigned char>(c);
-        if (uc >= 0x20u && uc <= 0x7Eu) {
-            out.push_back(c);
-            if (out.size() >= max_len) {
+        std::uint32_t skip = 0u;
+        hp = start;
+        if (!decode_utf8_codepoint(haystack, hp, skip)) {
+            if (hp < haystack.size()) {
+                ++hp;
+            } else {
                 break;
             }
         }
     }
+    return false;
+}
+
+// Keeps valid UTF-8 text. Drops ASCII controls (< 0x20), DEL (0x7F), and
+// bytes that are not a well-formed code point. Never cuts a code point in half.
+std::string sanitize_utf8_text(std::string_view raw, std::size_t max_len) {
+    std::string out;
+    out.reserve(std::min<std::size_t>(raw.size(), max_len));
+    std::size_t i = 0u;
+    while (i < raw.size() && out.size() < max_len) {
+        const auto lead = static_cast<unsigned char>(raw[i]);
+        if (lead < 0x80u) {
+            if (lead >= 0x20u && lead != 0x7Fu) {
+                out.push_back(static_cast<char>(lead));
+            }
+            ++i;
+            continue;
+        }
+        std::uint32_t cp = 0u;
+        std::size_t pos = i;
+        if (!decode_utf8_codepoint(raw, pos, cp) || cp < 0x20u || cp == 0x7Fu) {
+            ++i;
+            continue;
+        }
+        const std::size_t n = pos - i;
+        if (out.size() + n > max_len) {
+            break;
+        }
+        out.append(raw.data() + i, n);
+        i = pos;
+    }
     return out;
 }
 
+bool append_user_utf8(std::string& dest, std::string_view extra, std::size_t max_len) {
+    if (extra.empty() || dest.size() >= max_len) {
+        return false;
+    }
+    const std::string cleaned = sanitize_utf8_text(extra, max_len - dest.size());
+    if (cleaned.empty()) {
+        return false;
+    }
+    dest.append(cleaned);
+    return true;
+}
+
+void pop_utf8_codepoint(std::string& text) {
+    if (text.empty()) {
+        return;
+    }
+    std::size_t i = text.size();
+    do {
+        --i;
+    } while (i > 0u && (static_cast<unsigned char>(text[i]) & 0xC0u) == 0x80u);
+    text.erase(i);
+}
+
 std::string sanitize_filter_query(std::string_view raw) {
-    return sanitize_printable_ascii(raw, kMaxFilterTextLen);
+    return sanitize_utf8_text(raw, kMaxFilterTextLen);
 }
 
 // Fast-path UTF-8 display text resolver: pure ASCII strings return text.c_str() with
@@ -1507,6 +1603,28 @@ void MenuUi::filter_push_char(char ch) {
     clamp_selection();
 }
 
+void MenuUi::filter_push_utf8(std::string_view bytes) {
+    if (text_input_active_) {
+        if (append_user_utf8(text_input_text_, bytes, kMaxTextInputLen)) {
+            filter_blink_sec_ = 0.0f;
+        }
+        return;
+    }
+    if (!filter_active_) {
+        return;
+    }
+    if (!append_user_utf8(filter_text_, bytes, kMaxFilterTextLen)) {
+        return;
+    }
+    filter_blink_sec_ = 0.0f;
+    selected_index_ = 0;
+    scroll_offset_ = 0;
+    smooth_sel_y_ = -1.0f;
+    smooth_scroll_frac_ = -1.0f;
+    rebuild_filtered_indices();
+    clamp_selection();
+}
+
 void MenuUi::filter_backspace() {
     if (text_input_active_) {
         text_input_backspace();
@@ -1518,7 +1636,7 @@ void MenuUi::filter_backspace() {
     if (filter_text_.empty()) {
         return;
     }
-    filter_text_.pop_back();
+    pop_utf8_codepoint(filter_text_);
     filter_blink_sec_ = 0.0f;
     selected_index_ = 0;
     scroll_offset_ = 0;
@@ -1555,8 +1673,8 @@ void MenuUi::begin_text_input(std::string prompt,
                               std::function<void(const std::string&)> on_submit) {
     filter_active_ = false;
     text_input_active_ = true;
-    text_input_prompt_ = sanitize_printable_ascii(prompt, 32u);
-    text_input_text_ = sanitize_printable_ascii(initial_text, kMaxTextInputLen);
+    text_input_prompt_ = sanitize_utf8_text(prompt, 32u);
+    text_input_text_ = sanitize_utf8_text(initial_text, kMaxTextInputLen);
     text_input_submit_ = std::move(on_submit);
     filter_blink_sec_ = 0.0f;
     emit_feedback(MenuSoundEvent::Select);
@@ -1802,9 +1920,9 @@ void MenuUi::rebuild_filtered_indices() {
         if (row.kind == RowKind::SectionHeader || row.kind == RowKind::SearchTrigger) {
             continue;
         }
-        if (contains_icase_ascii(row.label, filter_text_) ||
-            contains_icase_ascii(row.right_text, filter_text_) ||
-            contains_icase_ascii(row.description, filter_text_)) {
+        if (contains_icase_utf8(row.label, filter_text_) ||
+            contains_icase_utf8(row.right_text, filter_text_) ||
+            contains_icase_utf8(row.description, filter_text_)) {
             filtered_indices_.push_back(i);
             ++selectable_total_;
             selectable_ordinals_.push_back(selectable_total_);
@@ -3132,6 +3250,112 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
             : "NPC disguise active. Restore your original protagonist before saving.";
         draw_toast(dl, screen_w, screen_h, f_body, warning, 1.0, warning_palette, hud_scale, fb, true);
     }
+}
+
+namespace {
+
+std::string_view trim_ini_sv(std::string_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+bool eq_icase_ascii(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto ca = static_cast<unsigned char>(a[i]);
+        const auto cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32u) : ca;
+        const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32u) : cb;
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+MenuWindowIni parse_menu_window_ini(std::string_view text) noexcept {
+    MenuWindowIni out{};
+    bool in_vise = true;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? text.size() : nl + 1u;
+        const std::size_t comment = line.find_first_of(";#");
+        if (comment != std::string_view::npos) {
+            line = line.substr(0, comment);
+        }
+        line = trim_ini_sv(line);
+        if (line.empty()) {
+            continue;
+        }
+        if (line.front() == '[' && line.back() == ']') {
+            in_vise = eq_icase_ascii(trim_ini_sv(line.substr(1, line.size() - 2u)), "vise");
+            continue;
+        }
+        if (!in_vise) {
+            continue;
+        }
+        const std::size_t eq = line.find('=');
+        if (eq == std::string_view::npos) {
+            continue;
+        }
+        const std::string_view key = trim_ini_sv(line.substr(0, eq));
+        const std::string_view val = trim_ini_sv(line.substr(eq + 1u));
+        if (eq_icase_ascii(key, "enable_overlay")) {
+            if (eq_icase_ascii(val, "false") || eq_icase_ascii(val, "0") || eq_icase_ascii(val, "no") ||
+                eq_icase_ascii(val, "off")) {
+                out.enable_overlay = false;
+            } else if (eq_icase_ascii(val, "true") || eq_icase_ascii(val, "1") || eq_icase_ascii(val, "yes") ||
+                       eq_icase_ascii(val, "on")) {
+                out.enable_overlay = true;
+            }
+        } else if (eq_icase_ascii(key, "menu_window")) {
+            out.menu_window_hidden = eq_icase_ascii(val, "hidden") || eq_icase_ascii(val, "off") ||
+                                     eq_icase_ascii(val, "none");
+        }
+    }
+    return out;
+}
+
+bool overlay_popup_suppressed(bool running_under_wine, MenuWindowIni ini) noexcept {
+    return ini.menu_window_hidden || (running_under_wine && !ini.enable_overlay);
+}
+
+bool overlay_hwnd_should_show(bool menu_open,
+                              bool any_content,
+                              bool graphics_ready,
+                              bool hwnd_fallback,
+                              bool popup_suppressed) noexcept {
+    if (menu_open) {
+        return true;
+    }
+    if (popup_suppressed || hwnd_fallback) {
+        return false;
+    }
+    return graphics_ready && any_content;
+}
+
+std::uint32_t overlay_window_ex_style(bool use_noredirection_bitmap) noexcept {
+    // WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+    std::uint32_t style = 0x00080000u | 0x00000020u | 0x08000000u | 0x00000008u | 0x00000080u;
+    if (use_noredirection_bitmap) {
+        style |= 0x00200000u; // WS_EX_NOREDIRECTIONBITMAP
+    }
+    return style;
+}
+
+int overlay_startup_show_command() noexcept {
+    return 0; // SW_HIDE
 }
 
 } // namespace vise_menu

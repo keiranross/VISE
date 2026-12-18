@@ -446,6 +446,9 @@ public:
     void end_filter(bool clear_query = false);
     void set_filter_text(std::string text);
     void filter_push_char(char ch);
+    // One or more complete UTF-8 code points (Cyrillic, accented Latin, emoji).
+    // ASCII controls below 0x20 and DEL (0x7F) are dropped. A partial sequence is not kept.
+    void filter_push_utf8(std::string_view bytes);
     void filter_backspace();
     void clear_filter();
     [[nodiscard]] bool is_filter_active() const noexcept { return filter_active_ || text_input_active_; }
@@ -579,5 +582,35 @@ private:
     mutable std::mutex gamepad_info_mutex_{};
     std::string active_gamepad_name_{};
 };
+
+// vise.ini [vise] keys that decide whether the D3D11 menu HWND may appear
+// before the player opens the menu. Missing keys keep the defaults.
+struct MenuWindowIni {
+    bool enable_overlay = true;
+    bool menu_window_hidden = false;
+};
+
+[[nodiscard]] MenuWindowIni parse_menu_window_ini(std::string_view text) noexcept;
+
+// True when an empty top-level popup must stay hidden until the menu opens:
+// `menu_window = hidden`, or Wine/Proton with `enable_overlay = false`.
+[[nodiscard]] bool overlay_popup_suppressed(bool running_under_wine, MenuWindowIni ini) noexcept;
+
+// `any_content` includes the open menu, toasts, and optional HUD.
+// The HWND stays hidden until the menu has actually been opened (graphics not
+// ready yet), on the compact Wine/Proton path, and while the popup is suppressed.
+[[nodiscard]] bool overlay_hwnd_should_show(bool menu_open,
+                                           bool any_content,
+                                           bool graphics_ready,
+                                           bool hwnd_fallback,
+                                           bool popup_suppressed) noexcept;
+
+// Extended style bits always applied to the overlay HWND. Includes
+// WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE. Never includes WS_VISIBLE.
+[[nodiscard]] std::uint32_t overlay_window_ex_style(bool use_noredirection_bitmap) noexcept;
+
+// Show command used at CreateWindow time. The window is not mapped until the
+// menu is opened.
+[[nodiscard]] int overlay_startup_show_command() noexcept;
 
 } // namespace vise_menu

@@ -30,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -38,7 +39,7 @@
 
 namespace {
 
-constexpr uint32_t kCompatHookVersion = 0x000A01u;
+constexpr uint32_t kCompatHookVersion = 0x000E00u;
 constexpr uint32_t kStoryBuild = 1794606036u;
 constexpr uint32_t kWalletPathset = 0x96F2DE61u;
 constexpr int64_t kStoryCashDelta = 250000;
@@ -968,6 +969,277 @@ void read_hook_settings(ViceHookRuntime& rt)
     rt.perf_since = std::chrono::steady_clock::now();
 }
 
+constexpr int kNativeFaultCutoff = 3;
+
+std::mutex g_fault_mu;
+std::unordered_map<uint64_t, int> g_fault_run;
+std::atomic<bool> g_logged_off_fiber{false};
+
+std::mutex g_mouse_mu;
+HANDLE g_mouse_thread = nullptr;
+std::atomic<DWORD> g_mouse_thread_id{0};
+std::atomic<bool> g_mouse_hook_live{false};
+std::atomic<uint32_t> g_mouse_buttons{0};
+std::atomic<int32_t> g_mouse_wheel{0};
+std::atomic<uint32_t> g_mouse_game_saw{0};
+
+HANDLE mouse_queue_event() noexcept
+{
+    static HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    return event;
+}
+
+bool mouse_over_game(POINT pt) noexcept
+{
+    const HWND foreground = GetForegroundWindow();
+    DWORD pid = 0;
+    GetWindowThreadProcessId(foreground, &pid);
+    RECT client{};
+    if (pid != GetCurrentProcessId() || !GetClientRect(foreground, &client) ||
+        !ScreenToClient(foreground, &pt)) {
+        return false;
+    }
+    return pt.x >= 0 && pt.y >= 0 && pt.x < client.right && pt.y < client.bottom;
+}
+
+LRESULT CALLBACK mouse_proc(int code, WPARAM msg, LPARAM lp) noexcept
+{
+    if (code != HC_ACTION)
+        return CallNextHookEx(nullptr, code, msg, lp);
+    const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
+    uint32_t bit = 0u;
+    bool down = false;
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) {
+        bit = 1u;
+        down = msg == WM_LBUTTONDOWN;
+    } else if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) {
+        bit = 2u;
+        down = msg == WM_RBUTTONDOWN;
+    } else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) {
+        bit = 4u;
+        down = msg == WM_MBUTTONDOWN;
+    }
+    if (bit != 0u) {
+        uint32_t buttons = g_mouse_buttons.load(std::memory_order_relaxed);
+        vise::compat::vh_mouse_set_button(buttons, bit, down);
+        g_mouse_buttons.store(buttons, std::memory_order_relaxed);
+    }
+    if (msg == WM_MOUSEWHEEL) {
+        int32_t wheel = g_mouse_wheel.load(std::memory_order_relaxed);
+        const auto delta = static_cast<int32_t>(static_cast<short>(HIWORD(info->mouseData)));
+        vise::compat::vh_mouse_add_wheel(wheel, delta);
+        g_mouse_wheel.store(wheel, std::memory_order_relaxed);
+    }
+    if (bit == 0u && msg != WM_MOUSEWHEEL)
+        return CallNextHookEx(nullptr, code, msg, lp);
+
+    const bool over = mouse_over_game(info->pt);
+    const uint32_t flags = runtime().input_block_flags.load(std::memory_order_acquire);
+    uint32_t saw = g_mouse_game_saw.load(std::memory_order_relaxed);
+    if (vise::compat::vh_mouse_eat(flags, over, bit, down, saw))
+        return 1;
+    if (bit != 0u) {
+        vise::compat::vh_mouse_note_game_saw(saw, bit, down);
+        g_mouse_game_saw.store(saw, std::memory_order_relaxed);
+    }
+    return CallNextHookEx(nullptr, code, msg, lp);
+}
+
+DWORD WINAPI mouse_thread_main(void*)
+{
+    MSG kick{};
+    PeekMessageW(&kick, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    g_mouse_thread_id.store(GetCurrentThreadId());
+    if (const HANDLE ready = mouse_queue_event())
+        SetEvent(ready);
+    const HHOOK hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, nullptr, 0);
+    g_mouse_hook_live.store(hook != nullptr, std::memory_order_release);
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (hook)
+        UnhookWindowsHookEx(hook);
+    g_mouse_hook_live.store(false, std::memory_order_release);
+    g_mouse_thread_id.store(0);
+    return 0;
+}
+
+void start_mouse_hook()
+{
+    std::scoped_lock lock(g_mouse_mu);
+    if (g_mouse_thread)
+        return;
+    if (const HANDLE ready = mouse_queue_event())
+        ResetEvent(ready);
+    g_mouse_thread_id.store(0);
+    g_mouse_thread = CreateThread(nullptr, 0, mouse_thread_main, nullptr, 0, nullptr);
+    if (!g_mouse_thread)
+        return;
+    if (const HANDLE ready = mouse_queue_event())
+        WaitForSingleObject(ready, 2000);
+}
+
+void stop_mouse_hook()
+{
+    HANDLE thread = nullptr;
+    {
+        std::scoped_lock lock(g_mouse_mu);
+        thread = g_mouse_thread;
+        g_mouse_thread = nullptr;
+    }
+    if (!thread)
+        return;
+    if (const HANDLE ready = mouse_queue_event())
+        WaitForSingleObject(ready, 2000);
+    const DWORD id = g_mouse_thread_id.load();
+    if (id != 0u)
+        PostThreadMessageW(id, WM_QUIT, 0, 0);
+    WaitForSingleObject(thread, 3000);
+    CloseHandle(thread);
+}
+
+bool native_on_script_fiber() noexcept
+{
+    if (g_in_on_load || g_in_native_watcher || g_in_unload_handler)
+        return false;
+    auto& rt = runtime();
+    std::scoped_lock lock(rt.mutex);
+    return on_script_fiber(rt);
+}
+
+void note_native_refused() noexcept
+{
+    if (!g_logged_off_fiber.exchange(true, std::memory_order_relaxed))
+        log_to_host(VISE_LOG_WARN, "[ViceHook] a native was called off the script fiber: refused");
+}
+
+int fault_run(uint64_t hash) noexcept
+{
+    try {
+        std::scoped_lock lock(g_fault_mu);
+        const auto it = g_fault_run.find(hash);
+        return it == g_fault_run.end() ? 0 : it->second;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void note_fault_result(uint64_t hash, bool faulted) noexcept
+{
+    int run = 0;
+    try {
+        std::scoped_lock lock(g_fault_mu);
+        int& slot = g_fault_run[hash];
+        slot = faulted ? slot + 1 : 0;
+        run = slot;
+    } catch (...) {
+        return;
+    }
+    if (!faulted || run != kNativeFaultCutoff)
+        return;
+    char msg[160];
+    std::snprintf(msg, sizeof(msg),
+                  "[ViceHook] native 0x%016llX faulted %d calls in a row: not called again this session",
+                  static_cast<unsigned long long>(hash), kNativeFaultCutoff);
+    log_to_host(VISE_LOG_WARN, msg);
+}
+
+void reset_native_faults() noexcept
+{
+    try {
+        std::scoped_lock lock(g_fault_mu);
+        g_fault_run.clear();
+    } catch (...) {
+    }
+    g_logged_off_fiber.store(false, std::memory_order_relaxed);
+}
+
+int call_native_seh(const vise_host_api_v1* host, uint64_t hash, vise_native_ctx_v1* call) noexcept
+{
+#ifdef _MSC_VER
+    __try {
+        return host->invoke_native(host->ctx, hash, call) == VISE_OK ? 0 : 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 2;
+    }
+#else
+    return host->invoke_native(host->ctx, hash, call) == VISE_OK ? 0 : 1;
+#endif
+}
+
+bool name_is(const char* name, const char* const* table, size_t count) noexcept
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (std::strcmp(name, table[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
+bool name_has_prefix(const char* name, const char* prefix) noexcept
+{
+    const size_t length = std::strlen(prefix);
+    return std::strncmp(name, prefix, length) == 0;
+}
+
+int probe_hook_feature(const char* name) noexcept
+{
+    if (!name || name[0] == '\0')
+        return -1;
+
+    static constexpr const char* kUnavailable[] = {
+        "giveItem", "spawnPedOutfit", "worldGetAll",
+        "mapMarkerSprite", "mapMarkerColour", "mapMarkerScale", "mapMarkerInfo",
+        "moneyGet", "moneyAdd",
+        "memRead", "memWrite", "hookInstall", "hookRemove", "patternFind", "getGameImage",
+        "getPluginTime",
+        "presentRegister", "presentUnregister", "presentSeen",
+    };
+    static constexpr const char* kStory[] = {
+        "addStoryCash", "flowRun", "getFlowState", "setFlowRunning", "getFlowActiveNodes",
+    };
+    static constexpr const char* kReady[] = {
+        "scriptRegister", "scriptRegisterAdditionalThread", "scriptUnregister", "scriptWait",
+        "nativeInit", "nativePush64", "nativeCall", "nativeExists",
+        "keyboardHandlerRegister", "keyboardHandlerUnregister", "blockGameInput", "blockGameKey",
+        "getPadState", "getPadKind", "getMouseState",
+        "drawRect", "drawText", "drawTextFont", "drawPoly", "drawLine", "beginMask", "endMask",
+        "createTexture", "createTextureFromPixels", "setTexturePixels", "drawImage", "drawImageAdd",
+        "preloadTextures", "releaseTexture", "showNotification", "getTextWidth", "keyToText",
+        "spawnObject", "spawnVehicle", "spawnPed", "giveWeapon",
+        "getVehicleParts", "addVehiclePart", "removeVehiclePart",
+        "holdGameSaves", "dropHeldSaves", "autosaveRunning",
+        "getGameVersion", "getGameBuildName", "gameStoryKnown", "getGameBase",
+        "getHookVersion", "getHookFeature", "getHookBuild", "getHookKey", "setHookKey",
+        "logLine", "getNativeCount", "getLayerName", "getLogPath", "getPatterns",
+        "pluginsReload", "requestPluginReload", "getPluginCount", "getPluginInfo",
+        "setPerfLog", "gameInView", "unloadHandlerRegister", "nativeWatch",
+        "phoneAppAdd", "phoneAppRemove", "phoneAppShown",
+        "mapMarkerAdd", "mapMarkerAddForEntity", "mapMarkerMove", "mapMarkerRemove", "mapMarkerName",
+    };
+    static constexpr const char* kUnavailablePrefix[] = {
+        "audio", "hud", "rpfMod", "menu", "event", "outfit", "timecycle", "money", "present",
+    };
+
+    const bool unavailable = name_is(name, kUnavailable, std::size(kUnavailable)) ||
+                             std::ranges::any_of(kUnavailablePrefix, [name](const char* prefix) {
+                                 return name_has_prefix(name, prefix);
+                             });
+    const bool story = name_is(name, kStory, std::size(kStory));
+    const bool ready = name_is(name, kReady, std::size(kReady));
+    if (!unavailable && !story && !ready)
+        return -1;
+    if (!runtime().canonical_name)
+        return 0;
+    if (unavailable)
+        return 0;
+    if (story)
+        return gameStoryKnown() ? 1 : 0;
+    return 1;
+}
+
 } // namespace
 
 #if defined(_WIN32)
@@ -1048,28 +1320,33 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
     if (host->register_key)
         (void)host->register_key(host->ctx, &bridge_key, nullptr, &key_h);
 
-    std::scoped_lock lock(rt.mutex);
-    rt.host = host;
-    rt.process_token = token;
-    rt.tick_handle = tick_h;
-    rt.hud_handle = hud_h;
-    rt.key_handle = key_h;
-    try {
-        read_hook_settings(rt);
-    } catch (...) {
-    }
-    for (auto& rec : rt.scripts) {
-        if (!rec->unregister_requested) {
-            rec->fiber_handle = {};
-            rec->pending_spawn = true;
-            rec->running_fiber = nullptr;
+    {
+        std::scoped_lock lock(rt.mutex);
+        rt.host = host;
+        rt.process_token = token;
+        rt.tick_handle = tick_h;
+        rt.hud_handle = hud_h;
+        rt.key_handle = key_h;
+        try {
+            read_hook_settings(rt);
+        } catch (...) {
+        }
+        for (auto& rec : rt.scripts) {
+            if (!rec->unregister_requested) {
+                rec->fiber_handle = {};
+                rec->pending_spawn = true;
+                rec->running_fiber = nullptr;
+            }
         }
     }
+    start_mouse_hook();
     return VISE_OK;
 }
 
 VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_api_v1* /*host*/)
 {
+    stop_mouse_hook();
+    reset_native_faults();
     auto& rt = runtime();
     rt.raster.stop(); // before the lock: the raster thread takes it to hand over pictures
 
@@ -1291,12 +1568,14 @@ VH_API void scriptUnregister(HMODULE module)
 
 VH_API void scriptWait(DWORD ms)
 {
-    if (g_in_unload_handler || g_in_native_watcher)
+    if (g_in_unload_handler || g_in_native_watcher || g_in_on_load)
         return;
     const vise_host_api_v1* host = nullptr;
     {
         auto& rt = runtime();
         std::scoped_lock lock(rt.mutex);
+        if (!on_script_fiber(rt))
+            return;
         host = rt.host;
     }
     if (!host || !host->script_wait)
@@ -1316,6 +1595,10 @@ VH_API void scriptWait(DWORD ms)
 
 VH_API void nativeInit(uint64_t id)
 {
+    if (!native_on_script_fiber()) {
+        note_native_refused();
+        return;
+    }
     g_tls_stage.hash = id;
     g_tls_stage.arg_count = 0u;
     g_tls_stage.returns.fill(0u);
@@ -1323,15 +1606,28 @@ VH_API void nativeInit(uint64_t id)
 
 VH_API void nativePush64(uint64_t cell)
 {
+    if (!native_on_script_fiber()) {
+        note_native_refused();
+        return;
+    }
     if (g_tls_stage.arg_count < VISE_NATIVE_MAX_ARGS)
         g_tls_stage.args[g_tls_stage.arg_count++] = cell;
 }
 
 VH_API uint64_t* nativeCall(void)
 {
+    if (!native_on_script_fiber()) {
+        note_native_refused();
+        thread_local std::array<uint64_t, 16> none{};
+        none.fill(0u);
+        return none.data();
+    }
+
     g_tls_stage.returns.fill(0u);
     const auto* host = game_host();
     if (!host || !host->invoke_native || g_tls_stage.hash == 0u)
+        return g_tls_stage.returns.data();
+    if (fault_run(g_tls_stage.hash) >= kNativeFaultCutoff)
         return g_tls_stage.returns.data();
 
     vise_native_ctx_v1 call{};
@@ -1340,11 +1636,13 @@ VH_API uint64_t* nativeCall(void)
     for (uint32_t i = 0; i < call.arg_count; ++i)
         call.args[i] = g_tls_stage.args[i];
 
-    if (host->invoke_native(host->ctx, g_tls_stage.hash, &call) == VISE_OK) {
+    const int code = call_native_seh(host, g_tls_stage.hash, &call);
+    if (code == 0) {
         const uint32_t count = std::min<uint32_t>(call.return_count, VISE_NATIVE_MAX_RETURNS);
         for (uint32_t i = 0; i < count; ++i)
             g_tls_stage.returns[i] = call.returns[i];
     }
+    note_fault_result(g_tls_stage.hash, code == 2);
     return g_tls_stage.returns.data();
 }
 
@@ -1391,14 +1689,70 @@ VH_API void keyboardHandlerUnregister(KeyboardHandler handler)
 VH_API void blockGameInput(uint32_t what)
 {
     const uint32_t previous = runtime().input_block_flags.fetch_or(
-        what & (VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV), std::memory_order_acq_rel);
+        what & (VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE), std::memory_order_acq_rel);
     if ((what & VH_BLOCK_PAD_NAV) && !(previous & VH_BLOCK_PAD_NAV))
         vise::compat::block_vicehook_pad_navigation(true);
 }
 
 VH_API BOOL getPadState(VhPad* out)
 {
-    return out && vise::compat::read_vicehook_pad(*out) ? TRUE : FALSE;
+    if (!out)
+        return FALSE;
+    {
+        auto& rt = runtime();
+        std::scoped_lock lock(rt.mutex);
+        if (!on_script_fiber(rt)) {
+            *out = {};
+            return FALSE;
+        }
+    }
+    return vise::compat::read_vicehook_pad(*out) ? TRUE : FALSE;
+}
+
+VH_API int getPadKind(void)
+{
+    {
+        auto& rt = runtime();
+        std::scoped_lock lock(rt.mutex);
+        if (!on_script_fiber(rt))
+            return 0;
+    }
+    VhPad pad{};
+    (void)vise::compat::read_vicehook_pad(pad);
+    return vise::compat::vicehook_pad_kind();
+}
+
+VH_API BOOL getMouseState(VhMouse* out)
+{
+    if (!out || out->size < sizeof(VhMouse))
+        return FALSE;
+    uint32_t buttons = g_mouse_buttons.load(std::memory_order_relaxed);
+    if (!g_mouse_hook_live.load(std::memory_order_acquire))
+        buttons = vise::compat::vh_mouse_buttons_from_async();
+    out->buttons = buttons;
+    out->wheel = g_mouse_wheel.load(std::memory_order_relaxed);
+    out->x = 0.0f;
+    out->y = 0.0f;
+    out->inside = FALSE;
+
+    const HWND foreground = GetForegroundWindow();
+    DWORD pid = 0;
+    GetWindowThreadProcessId(foreground, &pid);
+    RECT client{};
+    POINT cursor{};
+    if (pid != GetCurrentProcessId() || !GetClientRect(foreground, &client) || client.right <= 0 ||
+        client.bottom <= 0 || !GetCursorPos(&cursor) || !ScreenToClient(foreground, &cursor)) {
+        return FALSE;
+    }
+    out->x = static_cast<float>(cursor.x) / static_cast<float>(client.right);
+    out->y = static_cast<float>(cursor.y) / static_cast<float>(client.bottom);
+    out->inside = cursor.x >= 0 && cursor.y >= 0 && cursor.x < client.right && cursor.y < client.bottom;
+    return TRUE;
+}
+
+VH_API int getHookFeature(const char* name)
+{
+    return probe_hook_feature(name);
 }
 
 VH_API void drawRect(float x, float y, float w, float h, uint32_t rgba)
@@ -2558,7 +2912,7 @@ void update_following_markers(ViceHookRuntime& rt) noexcept
         }
         vise_native_ctx_v1 pos_call{};
         if (!invoke_game_ctx(vise::natives::ENTITY::GET_ENTITY_COORDS,
-                             {marker.entity.a, marker.entity.b, 1ull}, pos_call) ||
+                             {marker.entity.a, marker.entity.b, 0ull}, pos_call) ||
             pos_call.return_count < 2u) {
             continue;
         }
@@ -3457,7 +3811,7 @@ VH_API int mapMarkerAddForEntity(Entity entity, uint32_t style)
         return 0;
     }
     vise_native_ctx_v1 pos_call{};
-    if (!invoke_game_ctx(vise::natives::ENTITY::GET_ENTITY_COORDS, {entity.a, entity.b, 1ull}, pos_call) ||
+    if (!invoke_game_ctx(vise::natives::ENTITY::GET_ENTITY_COORDS, {entity.a, entity.b, 0ull}, pos_call) ||
         pos_call.return_count < 2u) {
         return 0;
     }

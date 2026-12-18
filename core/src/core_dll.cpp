@@ -43,12 +43,15 @@
 #include <vise/program_task_cache.hpp>
 #include <vise/script_tick_scheduler.hpp>
 #include <vise/anim_pose.hpp>
+#include <vise/shop_catalog.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/text_labels.hpp>
 #include <vise/text_messages.hpp>
 #include <vise/timecycle_vars.hpp>
 #include <vise.hpp>
 #include <vise_luau.h>
+#include <vise_startup_vfs.h>
+#include "../../plugins/vise-vfs/src/provider_session.hpp"
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 #  include <vise/dx12_hook_discovery.hpp>
@@ -158,6 +161,16 @@ struct ScriptReadableRegionEntry {
     uintptr_t end = 0u;
 };
 
+struct ProgramTaskScan {
+    uintptr_t program = 0u;
+    uint32_t range_count = 0u;
+    uintptr_t table = 0u;
+    uint32_t range_index = 0u;
+    uint32_t next_record = 0u;
+    uint8_t flags = 0u;
+    bool readable = false;
+};
+
 struct LiveScriptBridge {
     std::atomic<bool> active{false};
     std::atomic<uint32_t> in_dispatch{0u};
@@ -185,6 +198,9 @@ struct LiveScriptBridge {
     std::atomic<uint64_t> total_ticks{0u};
     std::atomic<bool> logged_rich_program{false};
     vise::core::ProgramTaskFlagsCache<256u> program_cache{};
+    std::array<ProgramTaskScan, 32u> program_scans{};
+    std::size_t next_program_scan_slot = 0u;
+    std::chrono::steady_clock::time_point next_program_scan_at{};
     std::array<ScriptReadableRegionEntry, 8> region_cache{};
     std::size_t region_cache_cursor = 0u;
     uintptr_t cached_vtbl = 0u;
@@ -415,6 +431,21 @@ struct ReadTitleTlsContext {
 
 bool is_readable_addr(uintptr_t addr, std::size_t bytes) noexcept;
 bool has_readable_script_frame_stack(uintptr_t thread) noexcept;
+
+// Scarlett 1.0.2.1's PE TLS index also applies when the runner maps the title as a DLL.
+// Callers run under the fault guard.
+int32_t title_tls_slot() noexcept
+{
+    constexpr uintptr_t index_rva = 0x06E08B2Cu;
+    const auto& bridge = g_script_bridge;
+    if (bridge.image_base == 0u || index_rva + sizeof(uint32_t) > bridge.image_size ||
+        !is_readable_addr(bridge.image_base + index_rva, sizeof(uint32_t)))
+        return -1;
+
+    uint32_t slot = 0u;
+    std::memcpy(&slot, reinterpret_cast<const void*>(bridge.image_base + index_rva), sizeof(slot));
+    return slot < 128u ? static_cast<int32_t>(slot) : -1;
+}
 std::size_t readable_run_from(uint64_t address, std::size_t max) noexcept;
 
 void read_title_tls_thunk(void* user)
@@ -506,18 +537,9 @@ void script_handler_probe_thunk(void* user)
 
     // Prefer the game's actual PE _tls_index (RVA 0x06E08B2C on 1.0.2.1), then scan all
     // Windows TLS slots since DLL-mapped Scarlett hosts do not place the game at slot 0.
-    constexpr uint32_t kGameTlsIndexRva = 0x06E08B2Cu;
-    if (g_script_bridge.image_base != 0u &&
-        kGameTlsIndexRva + sizeof(uint32_t) <= g_script_bridge.image_size &&
-        is_readable_addr(g_script_bridge.image_base + kGameTlsIndexRva, sizeof(uint32_t))) {
-        uint32_t tls_idx = 0u;
-        std::memcpy(&tls_idx,
-                    reinterpret_cast<const void*>(g_script_bridge.image_base + kGameTlsIndexRva),
-                    sizeof(tls_idx));
-        if (tls_idx < 128u && check_slot(static_cast<int32_t>(tls_idx))) {
-            probe.ready = true;
-            return;
-        }
+    if (check_slot(title_tls_slot())) {
+        probe.ready = true;
+        return;
     }
     for (int32_t slot = 0; slot < 128; ++slot) {
         if (check_slot(slot)) {
@@ -1480,19 +1502,6 @@ uintptr_t read_tls_block(int32_t slot) noexcept
 #endif
 }
 
-struct ProgramGetterCall {
-    uintptr_t fn = 0u;
-    uintptr_t ctx = 0u;
-    uintptr_t program = 0u;
-};
-
-void program_getter_thunk(void* user)
-{
-    auto& call = *static_cast<ProgramGetterCall*>(user);
-    if (has_readable_script_frame_stack(call.ctx))
-        call.program = reinterpret_cast<uintptr_t (*)(uintptr_t)>(call.fn)(call.ctx);
-}
-
 uintptr_t program_via_tls_slot(int32_t slot) noexcept
 {
     const uintptr_t block = read_tls_block(slot);
@@ -1500,52 +1509,42 @@ uintptr_t program_via_tls_slot(int32_t slot) noexcept
         return 0u;
     uintptr_t ctx = 0u;
     std::memcpy(&ctx, reinterpret_cast<const void*>(block + 0x1478u), sizeof(ctx));
-    if (ctx < 0x10000u || !is_readable_addr(ctx + 0x40u, 2u * sizeof(uintptr_t)))
+    if (ctx < 0x10000u || !is_readable_addr(ctx, 0x40u + 2u * sizeof(uintptr_t)))
         return 0u;
     uintptr_t vtbl = 0u;
     std::memcpy(&vtbl, reinterpret_cast<const void*>(ctx), sizeof(vtbl));
     const uintptr_t image_base = g_script_bridge.image_base;
-    const uintptr_t image_size = g_script_bridge.image_size;
-    if (image_base == 0u || image_size == 0u || vtbl < image_base ||
-        vtbl >= image_base + image_size ||
+    const uint32_t image_size = g_script_bridge.image_size;
+    constexpr uintptr_t getter_end = 0x20u + sizeof(uintptr_t);
+    if (image_base == 0u || image_size < getter_end || vtbl < image_base ||
+        vtbl - image_base > image_size - getter_end ||
         !is_readable_addr(vtbl + 0x20u, sizeof(uintptr_t)))
         return 0u;
     uintptr_t get_program = 0u;
     std::memcpy(&get_program, reinterpret_cast<const void*>(vtbl + 0x20u),
                 sizeof(get_program));
-    if (!is_exec_in_image_bounds(get_program, g_script_bridge.image_base,
-                                 g_script_bridge.image_size))
+    if (!is_exec_in_image_bounds(get_program, image_base, image_size) ||
+        !has_readable_script_frame_stack(ctx))
         return 0u;
-    ProgramGetterCall call{get_program, ctx, 0u};
-    const auto report = vise::core::invoke_guarded(program_getter_thunk, &call);
-    return report.faulted ? 0u : call.program;
-}
-
-uintptr_t current_script_program() noexcept
-{
-    for (int32_t slot = 0; slot < 128; ++slot) {
-        if (const uintptr_t program = program_via_tls_slot(slot); program != 0u)
-            return program;
-    }
-    return 0u;
+    return reinterpret_cast<uintptr_t (*)(uintptr_t)>(get_program)(ctx);
 }
 
 struct TaskTokenCache {
     uintptr_t program = 0u;
+    uintptr_t table = 0u;
+    uint32_t range_count = 0u;
     uint32_t token = 0u;
 };
 
-uint32_t find_script_task_token_impl(uint64_t type_hash, TaskTokenCache& cache) noexcept
+uint32_t scan_script_task_token(uint64_t type_hash, TaskTokenCache& cache) noexcept
 {
-    const uintptr_t program = current_script_program();
-    if (program == 0u)
-        return 0u;
-    if (program == cache.program)
-        return cache.token;
+    // Foreign TLS blocks may be smaller than the script context offset.
+    const uintptr_t program = program_via_tls_slot(title_tls_slot());
 
     uint32_t range_count = 0u;
     uintptr_t table = 0u;
-    if (!is_readable_addr(program + 0x144u, 12u))
+    if (program < 0x10000u || program > UINTPTR_MAX - 0x150u ||
+        !is_readable_addr(program + 0x144u, 12u))
         return 0u;
     std::memcpy(&range_count, reinterpret_cast<const void*>(program + 0x144u),
                 sizeof(range_count));
@@ -1553,6 +1552,8 @@ uint32_t find_script_task_token_impl(uint64_t type_hash, TaskTokenCache& cache) 
     if (range_count == 0u || range_count > 64u ||
         !is_readable_addr(table, static_cast<std::size_t>(range_count) * 24u))
         return 0u;
+    if (program == cache.program && table == cache.table && range_count == cache.range_count)
+        return cache.token;
 
     struct TypeRangeEntry {
         uintptr_t mod;
@@ -1576,16 +1577,19 @@ uint32_t find_script_task_token_impl(uint64_t type_hash, TaskTokenCache& cache) 
                     reinterpret_cast<const void*>(table +
                                                   static_cast<uintptr_t>(i) * sizeof(entry)),
                     sizeof(entry));
-        if (entry.mod < 0x10000u || entry.end_token <= entry.base_token ||
+        if (entry.mod < 0x10000u || entry.mod > UINTPTR_MAX - 0x30u ||
+            entry.end_token <= entry.base_token ||
             (entry.end_token - entry.base_token) > 200000u ||
             !is_readable_addr(entry.mod + 0x30u, sizeof(uintptr_t)))
             continue;
         uintptr_t records = 0u;
         std::memcpy(&records, reinterpret_cast<const void*>(entry.mod + 0x30u),
                     sizeof(records));
-        if (records < 0x10000u)
+        if (records < 0x10000u ||
+            records > UINTPTR_MAX - static_cast<uintptr_t>(entry.end_token - entry.base_token) *
+                                       kRecordStride)
             continue;
-        for (uint32_t first = entry.base_token; first < entry.end_token; first += kBatch) {
+        for (uint32_t first = entry.base_token; first < entry.end_token;) {
             if (blocks >= kMaxBlocks)
                 break;
             ++blocks;
@@ -1603,33 +1607,50 @@ uint32_t find_script_task_token_impl(uint64_t type_hash, TaskTokenCache& cache) 
                                                               kRecordStride + 0x10u),
                             sizeof(hash));
                 if (hash == type_hash) {
-                    cache.program = program;
-                    cache.token = first + t;
+                    cache = {program, table, range_count, first + t};
                     return cache.token;
                 }
             }
+            first += n;
         }
     }
-    cache.program = program;
-    cache.token = 0u;
+    cache = {program, table, range_count, 0u};
     return 0u;
+}
+
+uint32_t find_script_task_token_impl(uint64_t type_hash, TaskTokenCache& cache) noexcept
+{
+    struct Lookup {
+        uint64_t type_hash;
+        TaskTokenCache& cache;
+        uint32_t token = 0u;
+    } lookup{type_hash, cache};
+    const auto report = vise::core::invoke_guarded([](void* user) {
+        auto& call = *static_cast<Lookup*>(user);
+        call.token = scan_script_task_token(call.type_hash, call.cache);
+    }, &lookup);
+    if (report.faulted) {
+        cache = {};
+        return 0u;
+    }
+    return lookup.token;
 }
 
 uint32_t find_ped_task_token_impl() noexcept
 {
-    static TaskTokenCache cache{};
+    thread_local TaskTokenCache cache{};
     return find_script_task_token_impl(kPedTaskTypeHash, cache);
 }
 
 uint32_t find_object_task_token_impl() noexcept
 {
-    static TaskTokenCache cache{};
+    thread_local TaskTokenCache cache{};
     return find_script_task_token_impl(kObjectTaskTypeHash, cache);
 }
 
 uint32_t find_vehicle_task_token_impl() noexcept
 {
-    static TaskTokenCache cache{};
+    thread_local TaskTokenCache cache{};
     return find_script_task_token_impl(kVehicleTaskTypeHash, cache);
 }
 
@@ -2506,6 +2527,410 @@ struct AnimPoseBridge {
     }
 };
 
+// Never freed after either hook goes live, so a game thread still inside a
+// detour keeps a valid state after uninstall.
+struct ShopCatalogHookState {
+    vise::core::JumpHook create_hook;
+    vise::core::JumpHook blocked_hook;
+    std::atomic<void*> create_original{nullptr};
+    std::atomic<void*> blocked_original{nullptr};
+    std::atomic<bool> disabled{false};
+    vise::core::ShopCatalogManager* manager = nullptr;
+    uint64_t image_base = 0u;
+};
+
+std::atomic<ShopCatalogHookState*> g_shop_catalog_hook{nullptr};
+
+// Handler ABI at 0x03E8C990 is struct(48B),u64,u8,u64,i32,i32 -> i32 and it
+// calls this impl. MSVC passes the 48-byte filter by pointer. The other five
+// slots are forwarded whole so the original keeps every bit the handler wrote.
+using ShopCreateCollectionFn = int32_t (*)(const void* filter48,
+                                           uint64_t arg1,
+                                           uint64_t arg2,
+                                           uint64_t arg3,
+                                           uint64_t arg4,
+                                           uint64_t arg5);
+
+// Nine flag bytes (qword + trailing byte) pack into bits 0..8. Weights match
+// the fill helper at 0x03E9F480: +1, +2, +4, +8, +0x10, +0x20, +0x40, +0x80, +0x100.
+uint32_t shop_filter_mask_from_flags(uint64_t flags8, uint64_t flag9) noexcept
+{
+    uint8_t bytes[8]{};
+    std::memcpy(bytes, &flags8, sizeof(bytes));
+    uint32_t mask = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if (bytes[i] != 0u)
+            mask |= (1u << i);
+    }
+    if (static_cast<uint8_t>(flag9) != 0u)
+        mask |= 0x100u;
+    return mask;
+}
+
+void* shop_pool_base(uint64_t image_base) noexcept
+{
+    if (image_base == 0u)
+        return nullptr;
+    const uint64_t pool = image_base + vise::core::kItemDbCollectionPoolRva;
+    constexpr uint64_t kPoolBytes = static_cast<uint64_t>(vise::core::kItemDbCollectionSlotCount) *
+                                    static_cast<uint64_t>(vise::core::kItemDbCollectionSlotStride);
+    if (pool > (std::numeric_limits<uint64_t>::max)() - kPoolBytes)
+        return nullptr;
+    const auto addr = static_cast<uintptr_t>(pool);
+    if (!is_readable_addr(addr, static_cast<std::size_t>(kPoolBytes)))
+        return nullptr;
+    return reinterpret_cast<void*>(addr);
+}
+
+struct ShopRestoreCtx {
+    ShopCatalogHookState* state = nullptr;
+};
+
+void shop_restore_thunk(void* raw)
+{
+    auto& ctx = *static_cast<ShopRestoreCtx*>(raw);
+    if (!ctx.state || !ctx.state->manager)
+        return;
+    void* const pool = shop_pool_base(ctx.state->image_base);
+    if (!pool)
+        return;
+    (void)ctx.state->manager->restore_pool(pool);
+}
+
+struct ShopCreatePostCtx {
+    ShopCatalogHookState* state = nullptr;
+    const void* filter48 = nullptr;
+    uint64_t flags8 = 0u;
+    uint64_t flag9 = 0u;
+    int32_t slot = -1;
+};
+
+void shop_create_post_thunk(void* raw)
+{
+    auto& ctx = *static_cast<ShopCreatePostCtx*>(raw);
+    if (!ctx.state || !ctx.state->manager)
+        return;
+    if (ctx.slot < 0 ||
+        static_cast<std::size_t>(ctx.slot) >= vise::core::kItemDbCollectionSlotCount) {
+        return;
+    }
+
+    const auto slot_index = static_cast<std::size_t>(ctx.slot);
+    void* const pool = shop_pool_base(ctx.state->image_base);
+    if (!pool)
+        return;
+    auto* const slot_base = static_cast<uint8_t*>(pool) +
+                            slot_index * vise::core::kItemDbCollectionSlotStride;
+
+    uint32_t* hashes = nullptr;
+    uint16_t stock_count = 0u;
+    std::memcpy(&hashes, slot_base + vise::core::kItemDbCollectionSlotHashesOffset, sizeof(hashes));
+    std::memcpy(&stock_count, slot_base + vise::core::kItemDbCollectionSlotCountOffset,
+                sizeof(stock_count));
+
+    std::array<uint8_t, vise::core::kItemDbFilterBytesSize> filter{};
+    const uint8_t* filter_ptr = nullptr;
+    if (ctx.filter48 != nullptr &&
+        is_readable_addr(reinterpret_cast<uintptr_t>(ctx.filter48), filter.size())) {
+        std::memcpy(filter.data(), ctx.filter48, filter.size());
+        filter_ptr = filter.data();
+    }
+
+    std::array<uint32_t, vise::core::ShopCatalogManager::max_sample_hashes> samples{};
+    std::size_t sample_count = 0u;
+    if (hashes != nullptr && stock_count != 0u) {
+        sample_count = std::min<std::size_t>(stock_count, samples.size());
+        const std::size_t sample_bytes = sample_count * sizeof(uint32_t);
+        if (is_readable_addr(reinterpret_cast<uintptr_t>(hashes), sample_bytes))
+            std::memcpy(samples.data(), hashes, sample_bytes);
+        else
+            sample_count = 0u;
+    }
+
+    const uint32_t filter_mask = shop_filter_mask_from_flags(ctx.flags8, ctx.flag9);
+    ctx.state->manager->record_observed_collection(slot_index, filter_ptr, stock_count,
+                                                   samples.data(), sample_count, filter_mask);
+    (void)ctx.state->manager->apply_to_collection_slot(slot_base, slot_index, filter_mask);
+}
+
+int32_t shop_create_collection_detour(const void* filter48, uint64_t arg1, uint64_t arg2,
+                                      uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
+    auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
+    if (!state)
+        return 0;
+    auto* const original = reinterpret_cast<ShopCreateCollectionFn>(
+        state->create_original.load(std::memory_order_acquire));
+    if (!original)
+        return 0;
+
+    if (!state->disabled.load(std::memory_order_acquire)) {
+        // The fill path may free [slot+0x00]. Put the game pointer back first
+        // so RAGE never frees a VISE buffer on slot reuse.
+        ShopRestoreCtx restore{state};
+        const auto fault = vise::core::invoke_guarded(&shop_restore_thunk, &restore);
+        if (fault.faulted) {
+            state->disabled.store(true, std::memory_order_release);
+            if (state->manager)
+                state->manager->set_available(false);
+            log_runtime_fault("shop catalog restore faulted; disabled: ", filter48, fault);
+        }
+    }
+
+    const int32_t slot = original(filter48, arg1, arg2, arg3, arg4, arg5);
+    if (!state->disabled.load(std::memory_order_acquire) && slot >= 0 &&
+        static_cast<std::size_t>(slot) < vise::core::kItemDbCollectionSlotCount) {
+        ShopCreatePostCtx post{state, filter48, arg1, arg2, slot};
+        const auto fault = vise::core::invoke_guarded(&shop_create_post_thunk, &post);
+        if (fault.faulted) {
+            state->disabled.store(true, std::memory_order_release);
+            if (state->manager)
+                state->manager->set_available(false);
+            log_runtime_fault("shop catalog create detour faulted; disabled: ", filter48, fault);
+        }
+    }
+    return slot;
+}
+
+struct ShopBlockedPostCtx {
+    ShopCatalogHookState* state = nullptr;
+    Gta6NativeCallCtx* call = nullptr;
+};
+
+void shop_blocked_post_thunk(void* raw)
+{
+    auto& ctx = *static_cast<ShopBlockedPostCtx*>(raw);
+    if (!ctx.state || !ctx.state->manager || !ctx.call || !ctx.call->args || !ctx.call->result)
+        return;
+    const auto hash = static_cast<uint32_t>(ctx.call->args[0]);
+    if (ctx.state->manager->is_force_unlocked(hash))
+        ctx.call->result[0] = 0;
+}
+
+void shop_item_blocked_detour(Gta6NativeCallCtx* ctx)
+{
+    auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
+    if (!state)
+        return;
+    auto* const original = reinterpret_cast<Gta6NativeHandlerFn>(
+        state->blocked_original.load(std::memory_order_acquire));
+    if (!original)
+        return;
+    original(ctx);
+    if (state->disabled.load(std::memory_order_acquire))
+        return;
+    ShopBlockedPostCtx post{state, ctx};
+    const auto fault = vise::core::invoke_guarded(&shop_blocked_post_thunk, &post);
+    if (fault.faulted) {
+        state->disabled.store(true, std::memory_order_release);
+        if (state->manager)
+            state->manager->set_available(false);
+        log_runtime_fault("shop catalog blocked detour faulted; disabled: ", ctx, fault);
+    }
+}
+
+struct ShopCatalogBridge {
+    void* create_target = nullptr;
+    void* blocked_target = nullptr;
+    uint64_t image_base = 0u;
+    uint32_t image_size = 0u;
+    std::atomic<ShopCatalogHookState*> hook_state{nullptr};
+    std::mutex mutex{};
+    vise::core::ShopCatalogManager manager{};
+    vise_shop_catalog_api_v1 api_table{};
+
+    ShopCatalogBridge() noexcept
+    {
+        api_table.size = static_cast<uint32_t>(sizeof(vise_shop_catalog_api_v1));
+        api_table.version = VISE_SHOP_CATALOG_API_VERSION;
+        api_table.ctx = this;
+        api_table.add_item = &ShopCatalogBridge::c_add_item;
+        api_table.remove_item = &ShopCatalogBridge::c_remove_item;
+        api_table.clear_owner = &ShopCatalogBridge::c_clear_owner;
+        api_table.is_available = &ShopCatalogBridge::c_is_available;
+        api_table.get_observed_count = &ShopCatalogBridge::c_observed_count;
+    }
+
+    void locate(uint64_t base, uint32_t size) noexcept
+    {
+        image_base = base;
+        image_size = size;
+        create_target = verified_prologue(vise::core::kItemDbCreateCollectionImplRva,
+                                          vise::core::kItemDbCreateCollectionImplPrologue);
+        blocked_target = verified_prologue(vise::core::kItemDbIsItemBlockedHandlerRva,
+                                           vise::core::kItemDbIsItemBlockedHandlerPrologue);
+        manager.set_available(ready());
+        log_runtime_message(ready() ? VISE_LOG_INFO : VISE_LOG_WARN,
+                            ready() ? "shop catalog: 1.0.2.1 prologues verified"
+                                    : "shop catalog: 1.0.2.1 prologues did not match");
+    }
+
+    [[nodiscard]] bool ready() const noexcept
+    {
+        return create_target != nullptr && blocked_target != nullptr;
+    }
+
+    // First add_item, or an explicit observe request, installs both hooks.
+    // Until then the prologues are only compared and no bytes are patched.
+    vise_status_t enable_observe() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return ensure_installed_locked() ? VISE_OK : VISE_ERR_UNAVAILABLE;
+    }
+
+    void shutdown() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto* const state = hook_state.load(std::memory_order_acquire);
+        if (state) {
+            void* const pool = shop_pool_base(state->image_base);
+            if (pool)
+                (void)manager.restore_pool(pool);
+            state->disabled.store(true, std::memory_order_release);
+            if (pool)
+                (void)manager.restore_pool(pool);
+            (void)state->create_hook.uninstall();
+            (void)state->blocked_hook.uninstall();
+            if (pool)
+                (void)manager.restore_pool(pool);
+        }
+        manager.set_available(false);
+    }
+
+    const vise_shop_catalog_api_v1* api() noexcept { return &api_table; }
+
+    ~ShopCatalogBridge() noexcept { shutdown(); }
+
+private:
+    [[nodiscard]] void* verified_prologue(uint32_t rva,
+                                          const std::array<uint8_t, 16>& prologue) const noexcept
+    {
+        if (image_base == 0u || image_size == 0u ||
+            static_cast<uint64_t>(rva) >= image_size ||
+            prologue.size() > static_cast<std::size_t>(image_size - rva)) {
+            return nullptr;
+        }
+        const auto address = static_cast<uintptr_t>(image_base + rva);
+        if (!is_exec_in_image_bounds(address, image_base, image_size) ||
+            !is_readable_addr(address, prologue.size())) {
+            return nullptr;
+        }
+        auto* const code = reinterpret_cast<void*>(address);
+        return vise::core::shop_catalog_prologue_matches(code, prologue.size(), prologue) ? code
+                                                                                          : nullptr;
+    }
+
+    [[nodiscard]] bool ensure_installed_locked() noexcept
+    {
+        auto* const existing = hook_state.load(std::memory_order_acquire);
+        if (existing != nullptr)
+            return !existing->disabled.load(std::memory_order_acquire);
+        if (!ready())
+            return false;
+
+        auto state = std::unique_ptr<ShopCatalogHookState>(new (std::nothrow) ShopCatalogHookState());
+        if (!state)
+            return false;
+        state->manager = &manager;
+        state->image_base = image_base;
+
+        auto* const prev = g_shop_catalog_hook.exchange(state.get(), std::memory_order_acq_rel);
+        std::string create_error;
+        if (!state->create_hook.install(
+                create_target, reinterpret_cast<void*>(&shop_create_collection_detour),
+                std::span<const uint8_t>(vise::core::kItemDbCreateCollectionImplPrologue.data(),
+                                         vise::core::kItemDbCreateCollectionImplPrologue.size()),
+                6u, std::nullopt, &create_error, &state->create_original)) {
+            g_shop_catalog_hook.store(prev, std::memory_order_release);
+            log_runtime_message(VISE_LOG_WARN,
+                                std::string("shop catalog create hook install failed: ") + create_error);
+            return false;
+        }
+
+        std::string blocked_error;
+        if (!state->blocked_hook.install(
+                blocked_target, reinterpret_cast<void*>(&shop_item_blocked_detour),
+                std::span<const uint8_t>(vise::core::kItemDbIsItemBlockedHandlerPrologue.data(),
+                                         vise::core::kItemDbIsItemBlockedHandlerPrologue.size()),
+                6u, std::nullopt, &blocked_error, &state->blocked_original)) {
+            state->disabled.store(true, std::memory_order_release);
+            (void)state->create_hook.uninstall();
+            hook_state.store(state.release(), std::memory_order_release);
+            log_runtime_message(VISE_LOG_WARN,
+                                std::string("shop catalog blocked hook install failed: ") + blocked_error);
+            return false;
+        }
+
+        hook_state.store(state.release(), std::memory_order_release);
+        log_runtime_info("shop catalog hooks installed");
+        return true;
+    }
+
+    static vise::core::ShopItemRegistration registration_from(uint64_t owner_tag,
+                                                              const vise_shop_item_v1* item) noexcept
+    {
+        vise::core::ShopItemRegistration reg{};
+        reg.item_hash = item->item_hash;
+        reg.owner_tag = owner_tag;
+        reg.filter_mask_match = item->filter_mask_match;
+        reg.price_override = item->price_override;
+        reg.force_unlock = item->force_unlock != 0u;
+        reg.category_hash = item->category_hash;
+        return reg;
+    }
+
+    static vise_status_t VISE_CALL c_add_item(void* ctx, uint64_t owner_tag,
+                                              const vise_shop_item_v1* item) noexcept
+    {
+        if (!ctx || !item || item->size < sizeof(vise_shop_item_v1) || item->item_hash == 0u ||
+            owner_tag == 0u) {
+            return VISE_ERR_INVALID_ARG;
+        }
+        auto& self = *static_cast<ShopCatalogBridge*>(ctx);
+        if (self.enable_observe() != VISE_OK)
+            return VISE_ERR_UNAVAILABLE;
+        return self.manager.add_item(registration_from(owner_tag, item));
+    }
+
+    static vise_status_t VISE_CALL c_remove_item(void* ctx, uint64_t owner_tag,
+                                                 uint32_t item_hash) noexcept
+    {
+        if (!ctx || owner_tag == 0u)
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<ShopCatalogBridge*>(ctx);
+        return self.manager.remove_item(owner_tag, item_hash);
+    }
+
+    static uint32_t VISE_CALL c_clear_owner(void* ctx, uint64_t owner_tag) noexcept
+    {
+        if (!ctx || owner_tag == 0u)
+            return 0u;
+        auto& self = *static_cast<ShopCatalogBridge*>(ctx);
+        return self.manager.clear_owner(owner_tag);
+    }
+
+    static int32_t VISE_CALL c_is_available(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0;
+        const auto& self = *static_cast<const ShopCatalogBridge*>(ctx);
+        if (!self.ready())
+            return 0;
+        const auto* state = self.hook_state.load(std::memory_order_acquire);
+        if (state && state->disabled.load(std::memory_order_acquire))
+            return 0;
+        return 1;
+    }
+
+    static uint32_t VISE_CALL c_observed_count(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0u;
+        auto& self = *static_cast<ShopCatalogBridge*>(ctx);
+        return static_cast<uint32_t>(self.manager.observed_count());
+    }
+};
+
 struct ScriptThreadProbeContext {
     void* script_thread = nullptr;
     uint64_t img_base = 0u;
@@ -2579,23 +3004,27 @@ void probe_script_thread_thunk(void* user)
     ctx.usable = true;
 }
 
-struct ScanProgramTaskFlagsContext {
-    uintptr_t program = 0u;
-    uint32_t range_count = 0u;
-    uint8_t flags = 0u;
-};
-
 void scan_program_task_flags_thunk(void* user)
 {
-    auto& ctx = *static_cast<ScanProgramTaskFlagsContext*>(user);
-    if (!is_readable_addr(ctx.program + 0x144u, 12u))
+    auto& scan = *static_cast<ProgramTaskScan*>(user);
+    scan.readable = false;
+    if (scan.program > UINTPTR_MAX - 0x150u || !is_readable_addr(scan.program + 0x144u, 12u))
         return;
 
-    uintptr_t tab = 0u;
-    std::memcpy(&tab, reinterpret_cast<const void*>(ctx.program + 0x148u), sizeof(tab));
-    const uint32_t count = std::min<uint32_t>(ctx.range_count, 64u);
-    if (count == 0u || !is_readable_addr(tab, static_cast<std::size_t>(count) * 24u))
+    uint32_t count = 0u;
+    uintptr_t table = 0u;
+    std::memcpy(&count, reinterpret_cast<const void*>(scan.program + 0x144u), sizeof(count));
+    std::memcpy(&table, reinterpret_cast<const void*>(scan.program + 0x148u), sizeof(table));
+    if (count != scan.range_count || count == 0u || count > 64u ||
+        !is_readable_addr(table, static_cast<std::size_t>(count) * 24u))
         return;
+    if (table != scan.table) {
+        scan.table = table;
+        scan.range_index = 0u;
+        scan.next_record = 0u;
+        scan.flags = 0u;
+    }
+    scan.readable = true;
 
     struct TypeRangeEntry {
         uintptr_t mod;
@@ -2605,48 +3034,47 @@ void scan_program_task_flags_thunk(void* user)
     };
     static_assert(sizeof(TypeRangeEntry) == 24u);
 
-    constexpr uint32_t kRecStride = 136u;
-    constexpr uint32_t kBatchCount = 64u;
-    uint8_t flags = 0u;
+    constexpr uint32_t record_stride = 136u;
+    uint32_t budget = 4096u;
+    while (scan.range_index < count && scan.flags != kScriptTaskFlagAll && budget != 0u) {
+        TypeRangeEntry entry{};
+        std::memcpy(&entry, reinterpret_cast<const void*>(table + scan.range_index * sizeof(entry)),
+                    sizeof(entry));
+        uintptr_t records = 0u;
+        if (entry.mod >= 0x10000u && entry.mod <= kMaxUserAddress &&
+            is_readable_addr(entry.mod + 0x30u, sizeof(records))) {
+            std::memcpy(&records, reinterpret_cast<const void*>(entry.mod + 0x30u), sizeof(records));
+        }
+        const uint32_t total = entry.end_token > entry.base_token ? entry.end_token - entry.base_token : 0u;
+        if (records < 0x10000u || records > kMaxUserAddress || total > 200000u || scan.next_record >= total) {
+            ++scan.range_index;
+            scan.next_record = 0u;
+            continue;
+        }
 
-    for (uint32_t i = 0u; i < count && flags != kScriptTaskFlagAll; ++i) {
-        TypeRangeEntry e{};
-        std::memcpy(&e, reinterpret_cast<const void*>(tab + static_cast<uintptr_t>(i) * sizeof(e)), sizeof(e));
-        if (e.mod < 0x10000u || e.end_token <= e.base_token || (e.end_token - e.base_token) > 200000u)
-            continue;
-        if (!is_readable_addr(e.mod + 0x30u, sizeof(uintptr_t)))
-            continue;
-        uintptr_t recs = 0u;
-        std::memcpy(&recs, reinterpret_cast<const void*>(e.mod + 0x30u), sizeof(recs));
-        if (recs < 0x10000u)
-            continue;
-
-        for (uint32_t first = e.base_token; first < e.end_token && flags != kScriptTaskFlagAll; first += kBatchCount) {
-            const uint32_t n = std::min<uint32_t>(kBatchCount, e.end_token - first);
-            const uintptr_t blk =
-                recs + static_cast<uintptr_t>(first - e.base_token) * static_cast<uintptr_t>(kRecStride);
-            const std::size_t bytes = static_cast<std::size_t>(n) * kRecStride;
-            if (!is_readable_addr(blk, bytes))
-                break;
-            for (uint32_t t = 0u; t < n; ++t) {
-                uint64_t h = 0u;
-                std::memcpy(&h,
-                            reinterpret_cast<const void*>(blk + static_cast<uintptr_t>(t) * kRecStride + 0x10u),
-                            sizeof(h));
-                if (h == kScriptPedTaskTypeHash) {
-                    flags |= kScriptTaskFlagPed;
-                } else if (h == kScriptObjectTaskTypeHash) {
-                    flags |= kScriptTaskFlagObject;
-                } else if (h == kScriptVehicleTaskTypeHash) {
-                    flags |= kScriptTaskFlagVehicle;
-                }
-                if (flags == kScriptTaskFlagAll)
-                    break;
-            }
+        const uint32_t requested = std::min(budget, total - scan.next_record);
+        const uintptr_t first = records + static_cast<uintptr_t>(scan.next_record) * record_stride;
+        // Check each mapped region once and stop at an unreadable page or a new allocation.
+        const auto readable = static_cast<uint32_t>(
+            readable_run_from(first, requested * record_stride) / record_stride);
+        for (uint32_t i = 0u; i < readable && scan.flags != kScriptTaskFlagAll; ++i) {
+            uint64_t hash = 0u;
+            std::memcpy(&hash, reinterpret_cast<const void*>(first + i * record_stride + 0x10u),
+                        sizeof(hash));
+            if (hash == kScriptPedTaskTypeHash)
+                scan.flags |= kScriptTaskFlagPed;
+            else if (hash == kScriptObjectTaskTypeHash)
+                scan.flags |= kScriptTaskFlagObject;
+            else if (hash == kScriptVehicleTaskTypeHash)
+                scan.flags |= kScriptTaskFlagVehicle;
+        }
+        budget -= readable;
+        scan.next_record += readable;
+        if (readable < requested || scan.next_record == total) {
+            ++scan.range_index;
+            scan.next_record = 0u;
         }
     }
-
-    ctx.flags = flags;
 }
 
 uint8_t lookup_program_task_flags_locked(uintptr_t prog, uint32_t range_count,
@@ -2656,13 +3084,39 @@ uint8_t lookup_program_task_flags_locked(uintptr_t prog, uint32_t range_count,
         prog,
         range_count,
         [&faulted](uintptr_t program, uint32_t ranges) noexcept -> std::optional<uint8_t> {
-            ScanProgramTaskFlagsContext scan_ctx{program, ranges, 0u};
-            const auto report = vise::core::invoke_guarded(scan_program_task_flags_thunk, &scan_ctx);
-            if (report.faulted) {
+            auto& bridge = g_script_bridge;
+            if (std::chrono::steady_clock::now() < bridge.next_program_scan_at)
+                return std::nullopt;
+            auto& pending = bridge.program_scans;
+            auto scan = std::find_if(pending.begin(), pending.end(), [program](const auto& entry) {
+                return entry.program == program;
+            });
+            if (scan == pending.end()) {
+                scan = std::find_if(pending.begin(), pending.end(), [](const auto& entry) {
+                    return entry.program == 0u;
+                });
+                if (scan == pending.end()) {
+                    scan = pending.begin() + bridge.next_program_scan_slot;
+                    bridge.next_program_scan_slot = (bridge.next_program_scan_slot + 1u) % pending.size();
+                }
+            }
+            if (scan->program != program || scan->range_count != ranges)
+                *scan = {program, ranges};
+
+            const auto report = vise::core::invoke_guarded(scan_program_task_flags_thunk, &*scan);
+            if (report.faulted || !scan->readable) {
                 faulted = true;
+                *scan = {};
                 return std::nullopt;
             }
-            return scan_ctx.flags;
+            if (scan->range_index < ranges && scan->flags != kScriptTaskFlagAll) {
+                // A due tick can see several interpreter visits in one frame.
+                bridge.next_program_scan_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+                return std::nullopt;
+            }
+            const uint8_t flags = scan->flags;
+            *scan = {};
+            return flags;
         });
 }
 
@@ -2852,6 +3306,9 @@ void report_script_context_window(std::chrono::steady_clock::time_point now) noe
     g_script_bridge.window_ticks = 0u;
     g_script_bridge.window_passed = 0u;
 }
+
+bool pin_vise_core() noexcept;
+#include "vehicle_labels.inc"
 
 constexpr uint64_t kGetFrameCountHash = 0x030EFF3E882056A7ull;  // MISC::GET_FRAME_COUNT
 
@@ -3059,8 +3516,10 @@ void script_tick_detour(void* script_thread)
                                     // Game text labels a script gave words: point them
                                     // at those words again if the game reloaded its
                                     // tables (at most once a second).
-                                    if (g_script_bridge.text_labels)
+                                    if (g_script_bridge.text_labels) {
+                                        vehicle_labels::start(*g_script_bridge.text_labels);
                                         vise::core::keep_text_labels(*g_script_bridge.text_labels, now);
+                                    }
                                 }
                             } catch (...) {
                             }
@@ -3439,22 +3898,30 @@ void trace_script_call(Gta6NativeCallCtx* ctx, Gta6NativeHandlerFn handler)
     };
     if (!g_tracer.is_enabled())
         return call_handler();
+    const auto trace_read = [](const void* source, void* out, std::size_t length) noexcept {
+#if defined(_MSC_VER)
+        return vise::core::read_native_trace_memory(source, out, length);
+#else
+        return watch_read(reinterpret_cast<uintptr_t>(source), out, length) == length;
+#endif
+    };
     vise_native_trace_event_v1 event{};
     event.hash = traced_hash(reinterpret_cast<void*>(handler));
     Gta6NativeCallCtx frame{};
-    if (!event.hash ||
-        watch_read(reinterpret_cast<uintptr_t>(ctx), &frame, sizeof(frame)) != sizeof(frame) ||
+    if (!event.hash || !g_tracer.may_record_game_call(event.hash) ||
+        !trace_read(ctx, &frame, sizeof(frame)) ||
         frame.arg_count < 0)
         return call_handler();
 
     event.source = VISE_NATIVE_TRACE_GAME_SCRIPT;
     event.arg_count = static_cast<uint32_t>(frame.arg_count);
     const auto bytes = std::min(event.arg_count, 4u) * sizeof(uint64_t);
-    if (bytes && watch_read(reinterpret_cast<uintptr_t>(frame.args), event.args, bytes) != bytes)
+    if (bytes && !trace_read(frame.args, event.args, bytes))
         return call_handler();
     handler(ctx);
-    if (frame.result)
-        (void)watch_read(reinterpret_cast<uintptr_t>(frame.result), &event.result, sizeof(event.result));
+    uint64_t result = 0u;
+    if (frame.result && trace_read(frame.result, &result, sizeof(result)))
+        event.result = result;
     g_tracer.record_event(event);
     vh_native_tap_after(reinterpret_cast<void*>(handler), ctx);
 }
@@ -4223,6 +4690,83 @@ std::optional<std::filesystem::path> module_directory(HMODULE module)
     return std::nullopt;
 }
 
+// The host owns the core module until all notifications have returned.
+// Never hand out plugin addresses. The first core session is the only one
+// eligible for startup, so a stale notification cannot enter a later session.
+struct StartupParticipation {
+    vise_vfs::ProviderSession users{};
+    vise_vfs_filesystem_ready_fn ready = nullptr;
+    std::atomic<DWORD> phase2_thread{0};
+    std::uintptr_t coordinator_image = 0;
+    DWORD loader_thread = 0;
+    using Mount1021 = int (VISE_CALL*)(std::uintptr_t);
+    Mount1021 mount = nullptr;
+    std::atomic<bool> delivered{false};
+
+    // Secondary rejection check only. The synchronous host event supplies
+    // ownership and ordering. Never use a state snapshot to schedule work.
+    bool in_startup_window() const noexcept
+    {
+        if (!coordinator_image || GetCurrentThreadId() == loader_thread)
+            return false;
+        struct States {
+            short current = 0;
+            short requested = 0;
+            short pending = 0;
+        } states{};
+        SIZE_T copied = 0;
+        // 1.0.2.1: 000661E4 selects the coordinator, 053EBED8 reads its states.
+        return ReadProcessMemory(GetCurrentProcess(),
+                                  reinterpret_cast<const void*>(coordinator_image + 0x071273B0u),
+                                  &states, sizeof(states), &copied) != FALSE &&
+               copied == sizeof(states) && states.current == 2 && states.requested == 2 &&
+               states.pending == -1;
+    }
+
+    void prepare(vise::offline::PluginManager& manager, std::uintptr_t supported_image)
+    {
+        auto query = manager.find_loaded_symbol<vise_vfs_startup_query_fn>(VISE_VFS_STARTUP_QUERY_V1);
+        auto fn = vise_vfs_discover_startup_v1(query);
+        if (!fn || !users.begin_publication())
+            return;
+        wchar_t opt[2]{};
+        if (supported_image &&
+            GetEnvironmentVariableW(L"VISE_PRIVATE_STARTUP_ADDONS", opt, 2) == 1 && opt[0] == L'1' &&
+            !GetEnvironmentVariableW(L"VISE_PRIVATE_XML_CONTROL", nullptr, 0) &&
+            !GetEnvironmentVariableW(L"VISE_PRIVATE_MOUNT_CONTROL", nullptr, 0)) {
+            mount = manager.find_loaded_symbol<Mount1021>("vise_vfs_private_mount_1021");
+        }
+        coordinator_image = supported_image;
+        loader_thread = GetCurrentThreadId();
+        ready = fn;
+        users.finish_publication(true);
+    }
+
+    void retire()
+    {
+        users.stop_acquisitions();
+        // Runs only on the owner worker, outside loader and dispatch locks.
+        while (!users.wait_for_adapter_drain(std::chrono::seconds(1))) {
+        }
+        mount = nullptr;
+        ready = nullptr;
+    }
+};
+
+StartupParticipation startup_participation;
+
+struct StartupRetirement {
+    bool active = true;
+    void stop()
+    {
+        if (active) {
+            startup_participation.retire();
+            active = false;
+        }
+    }
+    ~StartupRetirement() { stop(); }
+};
+
 struct TraceConfig {
     bool enabled = false;
     bool unnamed_only = false;
@@ -4697,6 +5241,7 @@ private:
                 vise_luau_dev_list_scripts_fn luau_list_scripts = nullptr;
                 vise_luau_dev_reload_fn luau_reload = nullptr;
                 vise_luau_dev_eval_fn luau_eval = nullptr;
+                vise_menu_dev_state_fn menu_state = nullptr;
             };
 
             DevBridgeRuntimeState dev_bridge_state{};
@@ -4720,6 +5265,7 @@ private:
                         state.luau_list_scripts = nullptr;
                         state.luau_reload = nullptr;
                         state.luau_eval = nullptr;
+                        state.menu_state = nullptr;
                     }
                     bridge.stop();
                 }
@@ -4810,6 +5356,10 @@ private:
                 db_cb.get_luau_eval = [&dev_bridge_state]() {
                     std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
                     return dev_bridge_state.luau_eval;
+                };
+                db_cb.get_menu_state = [&dev_bridge_state]() {
+                    std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                    return dev_bridge_state.menu_state;
                 };
                 db_cb.capture_screenshot = [](uint32_t timeout_ms) {
                     vise::core::DevBridgeScreenshot out{};
@@ -4969,6 +5519,7 @@ private:
             TimecycleHookRemoval timecycle_hook_removal{timecycle_hook_state};
             SpawnInterceptHooks spawn_intercept_hooks{};
             AnimPoseBridge anim_pose_bridge{};
+            ShopCatalogBridge shop_catalog_bridge{};
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectSpawnNative object_spawn_state{};
             vise::core::ItemGiveNative item_give_state{};
@@ -5733,6 +6284,7 @@ private:
                     matched_base, match->identity.image_size,
                     reinterpret_cast<uintptr_t>(vehicle_create_state.game.submit));
                 anim_pose_bridge.locate(matched_base, match->identity.image_size);
+                shop_catalog_bridge.locate(matched_base, match->identity.image_size);
             }
 
             if (objective_text_cfg.has_value()) {
@@ -6652,6 +7204,9 @@ private:
                 g_script_bridge.total_ticks.store(0u, std::memory_order_relaxed);
                 g_script_bridge.logged_rich_program.store(false, std::memory_order_relaxed);
                 g_script_bridge.program_cache.clear();
+                g_script_bridge.program_scans.fill({});
+                g_script_bridge.next_program_scan_slot = 0u;
+                g_script_bridge.next_program_scan_at = {};
                 g_script_bridge.region_cache.fill(ScriptReadableRegionEntry{});
                 g_script_bridge.region_cache_cursor = 0u;
                 g_script_bridge.cached_vtbl = 0u;
@@ -6925,6 +7480,12 @@ private:
             }
 
             const auto report = manager.load_directory(plugins_dir);
+            StartupRetirement startup_retirement;
+            const bool coordinator_1021 = matched_profile->build == "1.0.2.1" &&
+                                          match->identity.image_size == 184995840u &&
+                                          match->identity.coff_timestamp == 0x6AF783D4u;
+            startup_participation.prepare(
+                manager, coordinator_1021 ? static_cast<std::uintptr_t>(matched_base) : 0u);
             for (const auto& plugin_name : manager.loaded_names()) {
                 log(VISE_LOG_INFO, "loaded plugin '" + plugin_name + "'");
             }
@@ -6989,6 +7550,24 @@ private:
                 } else {
                     log(VISE_LOG_WARN,
                         std::string("Luau anim pose FK bridge refused (status=") +
+                            vise_status_name(bound) + ")");
+                }
+            }
+
+            const auto luau_set_shop_bridge =
+                manager.find_loaded_symbol<vise_luau_set_shop_bridge_fn>(
+                    "vise_luau_set_shop_bridge", "vise-luau.asi");
+            bool luau_shop_bound = false;
+            if (luau_set_shop_bridge != nullptr) {
+                const vise_status_t bound = luau_set_shop_bridge(shop_catalog_bridge.api());
+                if (bound == VISE_OK) {
+                    luau_shop_bound = true;
+                    log(VISE_LOG_INFO,
+                        std::string("Luau shop catalog bridge bound (ready=") +
+                            (shop_catalog_bridge.ready() ? "yes" : "no") + ")");
+                } else {
+                    log(VISE_LOG_WARN,
+                        std::string("Luau shop catalog bridge refused (status=") +
                             vise_status_name(bound) + ")");
                 }
             }
@@ -7204,6 +7783,9 @@ private:
                 const auto luau_dev_eval =
                     manager.find_loaded_symbol<vise_luau_dev_eval_fn>(
                         "vise_luau_dev_eval", "vise-luau.asi");
+                const auto menu_dev_state =
+                    manager.find_loaded_symbol<vise_menu_dev_state_fn>(
+                        "vise_menu_dev_state", "vise-menu.asi");
                 std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
                 dev_bridge_state.build = matched_profile->build;
                 dev_bridge_state.core = &core;
@@ -7211,6 +7793,7 @@ private:
                 dev_bridge_state.luau_list_scripts = luau_dev_list;
                 dev_bridge_state.luau_reload = luau_dev_reload;
                 dev_bridge_state.luau_eval = luau_dev_eval;
+                dev_bridge_state.menu_state = menu_dev_state;
             }
             struct DevBridgeSessionGuard {
                 DevBridgeStopGuard& outer;
@@ -7378,6 +7961,11 @@ private:
                 (void)luau_set_anim_pose_bridge(nullptr);
                 luau_anim_pose_bound = false;
             }
+            if (luau_shop_bound && luau_set_shop_bridge != nullptr) {
+                (void)luau_set_shop_bridge(nullptr);
+                luau_shop_bound = false;
+            }
+            shop_catalog_bridge.shutdown();
             if (luau_spawn_bound && luau_set_spawn_bridge != nullptr) {
                 (void)luau_set_spawn_bridge(nullptr);
                 luau_spawn_bound = false;
@@ -7453,6 +8041,10 @@ private:
             core.set_native_registry(nullptr);
             log(VISE_LOG_INFO, "tick loop stopped; total_ticks=" + std::to_string(total_ticks));
             log(VISE_LOG_INFO, "unloading plugins");
+            startup_retirement.stop();
+            const auto phase2_tid = startup_participation.phase2_thread.load();
+            if (phase2_tid != 0u)
+                log(VISE_LOG_INFO, "Phase 2 notification thread=" + std::to_string(phase2_tid));
             manager.unload_all();
             vicehook_compat.detach();
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
@@ -7546,6 +8138,55 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(hinst);
     }
     return TRUE;
+}
+
+// Only the original v1 filesystem barrier may trigger resolver installation.
+// A Phase 2 notification alone never calls this function.
+vise_vfs_startup_result VISE_CALL forward_filesystem_ready(void) noexcept
+{
+    try {
+        auto& startup = startup_participation;
+        auto lease = startup.users.acquire();
+        if (!lease)
+            return VISE_VFS_NO_RUNTIME;
+        if (startup.delivered.exchange(true))
+            return VISE_VFS_UNAVAILABLE;
+        return startup.ready();
+    } catch (...) {
+        return VISE_VFS_UNAVAILABLE;
+    }
+}
+
+// Optional host adapter entry. Called synchronously by the lifecycle owner
+// at phase 2, never by plugin discovery. Private mount is explicitly opt-in.
+VISE_CORE_API int VISE_CALL vise_core_notify_phase2_v1(void)
+{
+    try {
+        auto& startup = startup_participation;
+        auto lease = startup.users.acquire();
+        if (!lease || !startup.in_startup_window())
+            return 0;
+        DWORD empty = 0;
+        if (!startup.phase2_thread.compare_exchange_strong(empty, GetCurrentThreadId()))
+            return 0;
+        // The reference adapter disarms its per-thread trigger before entry.
+        // Never forward to the global resolver barrier from this context.
+        if (startup.mount) {
+            const int mounted = startup.mount(startup.coordinator_image);
+            std::fprintf(stderr, "VISE_NATIVE_MOUNT thread=%lu published=%d\n",
+                         static_cast<unsigned long>(GetCurrentThreadId()), mounted);
+        }
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+VISE_CORE_API const vise_vfs_startup_api_v1* VISE_CALL vise_vfs_query_startup_v1(void)
+{
+    static const vise_vfs_startup_api_v1 table{
+        sizeof(vise_vfs_startup_api_v1), 1u, &forward_filesystem_ready};
+    return &table;
 }
 
 VISE_CORE_API int VISE_CALL vise_core_bootstrap(const wchar_t* root_dir)

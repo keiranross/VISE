@@ -7854,7 +7854,8 @@ type ViseGameUiApi = {
     -- The UI kit's atlas of the game's own font and button icons, built once a session from the
     -- game's files: nil, "building" while it runs; nil, reason when it can't be built (docs/ui/pictures.md).
     game_atlas: () -> (ViseGameUiAtlas?, string?),
-    -- Ask the game to load one of its own texture sets: true once loaded, false while loading.
+    -- Ask the game to load one of its own texture sets, or one single UI picture by its key
+    -- (vise.mm3_64 of the name): true once loaded, false while loading (docs/ui/pictures.md).
     texture_set: (key: ViseGameUiKey) -> (boolean?, string?),
     texture_set_release: (key: ViseGameUiKey) -> (boolean, string?),
     -- Accepting a custom row in the native Phone app queues its contact ID.
@@ -8092,10 +8093,27 @@ type ViseAnimPoseApi = {
     is_available: () -> boolean,
 }
 
+type ViseAnimGraphApi = {
+    list: () -> { ViseAnimCustomAsset },
+    has: (graph: string | number) -> boolean,
+    send_signal: (ped: number | string, signal: string | number) -> boolean,
+    trigger_event: (ped: number | string, event_hash: string | number) -> boolean,
+    set_bool: (ped: number | string, key: string | number, value: boolean, scope: number?) -> boolean,
+    set_float: (ped: number | string, key: string | number, value: number, scope: number?) -> boolean,
+    set_int: (ped: number | string, key: string | number, value: number, scope: number?) -> boolean,
+    set_hash: (ped: number | string, key: string | number, value: string | number, scope: number?) -> boolean,
+    get_bool: (ped: number | string, key: string | number) -> boolean,
+    get_float: (ped: number | string, key: string | number) -> number | boolean,
+    get_int: (ped: number | string, key: string | number) -> number | boolean,
+    get_hash: (ped: number | string, key: string | number) -> number | boolean,
+    request_transition: (ped: number | string, state: string | number, force: boolean?) -> boolean,
+}
+
 type ViseAnimApi = {
     flags: ViseAnimFlags,
     ik_flags: ViseAnimIkFlags,
     pose: ViseAnimPoseApi,
+    graph: ViseAnimGraphApi,
     hash: (value: string | number) -> number,
     dict_exists: (dict: string | number) -> boolean,
     request_dict: (dict: string | number) -> boolean,
@@ -8105,6 +8123,55 @@ type ViseAnimApi = {
     stop: (entity: number | string, dict: (string | number)?, clip: (string | number)?, blend_out: number?) -> boolean,
     is_playing: (entity: number | string, dict: string | number, clip: string | number, task_flag: number?) -> boolean,
     list_custom: () -> { ViseAnimCustomAsset },
+}
+
+type ViseVehicleAddon = {
+    id: string,
+    name: string,
+    -- Internal model id. The session index uses the same text as `id`.
+    model: string,
+    -- model_hash64(id): sixteen lowercase hex digits. A u64 does not fit in a Luau number.
+    hash: string,
+    maker: string,
+    category: string,
+    -- Generic path of the addons.tsv file this record was read from.
+    path: string,
+}
+
+type ViseVehicleAddonsApi = {
+    -- Vehicle Forge add-ons from VehicleForge/addons.tsv under mods/stream (or [vfs] stream_dir
+    -- in vise-vfs.ini), falling back in a live Windows game session to %LOCALAPPDATA%/VehicleForge/addons.tsv.
+    -- The legacy VehicleSDKStudio/addons.tsv file is used only when the current index is absent.
+    list: () -> { ViseVehicleAddon },
+    -- Model id, display name, sixteen hex digits, a 0x hash, or an exact integer up to 2^53.
+    has: (model_or_hash: string | number) -> boolean,
+}
+
+type ViseShopItemOptions = {
+    -- 0 (the default) injects into every weapon or shop collection.
+    -- A non-zero value must be fully present in the collection's packed filter bits.
+    filter_mask: number?,
+    -- -1 (the default) keeps the stock price.
+    price: number?,
+    -- Defaults to true. Forces _ITEMDATABASE_IS_ITEM_BLOCKED to report the item as unblocked.
+    force_unlock: boolean?,
+    -- Optional category. A string is hashed with the same JOAAT32 vise.joaat uses.
+    category: (number | string)?,
+}
+
+type ViseShopApi = {
+    -- True once the 1.0.2.1 shop prologues have been verified.
+    -- Hooks stay unpatched until the first add_item from any script.
+    is_available: () -> boolean,
+    -- Registers one item for this script. A string is a JOAAT32 name, not a hex literal.
+    -- Registrations are removed on hot-reload and unload. False plus a status
+    -- when the hash is refused or the catalog bridge is not bound.
+    add_item: (item_hash: number | string, opts: ViseShopItemOptions?) -> (boolean, string?),
+    remove_item: (item_hash: number | string) -> (boolean, string?),
+    -- Drops every item this script registered.
+    clear: () -> (boolean, string?),
+    -- How many shop collections are retained in the 16-entry ring (0..16).
+    observed_count: () -> number,
 }
 
 type ViseApi = {
@@ -8149,6 +8216,8 @@ type ViseApi = {
     subtitle: ViseSubtitleApi,
     wardrobe: ViseWardrobeApi,
     anim: ViseAnimApi,
+    vehicle_addons: ViseVehicleAddonsApi,
+    shop: ViseShopApi,
     spawn: ViseSpawnApi,
 }
 

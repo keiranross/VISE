@@ -55,4 +55,57 @@ VH_API int phoneAppShown(uint32_t id);
 /* Plugin unload callback registered for a loaded module. */
 VH_API void unloadHandlerRegister(HMODULE module, void (*handler)(void));
 
+/* Mouse clicks and wheel over the game window, for this frame (ViceHook 0.12).
+   A release whose press the game already saw still reaches it. getMouseState
+   still reports those clicks. */
+#ifndef VH_BLOCK_MOUSE
+#  define VH_BLOCK_MOUSE 4u
+#endif
+
+/* Last pad used, for button prompts. 0 before any pad. Script thread only. */
+#ifndef VH_PAD_XBOX
+#  define VH_PAD_XBOX 1
+#endif
+#ifndef VH_PAD_PLAYSTATION
+#  define VH_PAD_PLAYSTATION 2
+#endif
+#ifndef VH_PAD_OTHER
+#  define VH_PAD_OTHER 3
+#endif
+
+VH_API int getPadKind(void);
+
+/* Caller sets size to sizeof(VhMouse) (24). x, y are client fractions and may
+   fall outside 0..1. buttons: bit0 left, bit1 right, bit2 middle. wheel is a
+   running total in WHEEL_DELTA units. FALSE, with x, y and inside cleared,
+   when this process's window is not in front. Any thread. */
+typedef struct VhMouse {
+    uint32_t size;
+    float x;
+    float y;
+    BOOL inside;
+    uint32_t buttons;
+    int32_t wheel;
+} VhMouse;
+
+#ifdef __cplusplus
+static_assert(sizeof(VhMouse) == 24, "VhMouse keeps its size for good");
+#else
+_Static_assert(sizeof(VhMouse) == 24, "VhMouse keeps its size for good");
+#endif
+
+VH_API BOOL getMouseState(VhMouse* out);
+
+/* 1: export works here. 0: known feature, not available in this build
+   (not implemented yet, or this copy is stood down). -1: unknown name.
+   nativeCall's buffer is 16 cells. This host writes at most 4; the rest stay
+   zero. Calls off the script thread, off the script fiber, or inside
+   nativeWatch are refused. A native that faults three calls in a row is not
+   called again this session. */
+VH_API int getHookFeature(const char* name);
+
+#ifdef __cplusplus
+#  include "vicehook_input.h"
+#endif
+
 #endif /* VISE_COMPAT_VICEHOOK_V010_H */

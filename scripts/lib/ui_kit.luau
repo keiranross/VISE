@@ -628,12 +628,14 @@ end
 
 -- One Mods menu for every mod -----------------------------------------------------
 -- UI.register(name, screen or function, { desc? }) lists this mod on a Mods page
--- shared by every script that uses the kit (F10 or LB + RB opens it). The kits
+-- shared by every script that uses the kit (F7 or LB + RB opens it). The kits
 -- tell each other their lists on an event; the one whose id sorts first shows
 -- the page, and picking another script's row asks that script to open it.
+-- F7 is the default so VIctory Bogdy can keep F10 for its graphics/FPS menu.
+-- Assign UI.mods_key or UI.mods_pad before the first UI.register to override.
 
 local MODS_EVENT = "vise.ui_kit.mods"
-UI.mods_key, UI.mods_pad = "F10", { "LB", "RB" }
+UI.mods_key, UI.mods_pad = "F7", { "LB", "RB" }
 local own_mods: { [string]: { target: any, desc: string? } } = {}
 local all_mods: { [string]: { owner: string, name: string, desc: string? } } = {}
 local mods_bound = false

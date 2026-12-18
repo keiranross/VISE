@@ -17,9 +17,8 @@ and host replacement.
 - **The wheel draws from the audio registry, not the parsed `StationList`.** The wheel reads
   `audRadioAudioEntity` at `[image_base + 0x0AB5CDF8]`: a 256-entry pointer table at `+0x40`,
   u32 station count at `+0x840` (stock `141`) and u32 unlocked count at `+0x964` (stock `22`).
-  Only indices below `unlocked` draw, and appending past `unlocked` never draws. `radio.station_add`
-  therefore builds a station object the way the working radio mod does and **replaces a visible
-  stock slot**, leaving `count` and `unlocked` unchanged:
+  `radio.station_add` builds a station object and **replaces a visible stock slot** below `unlocked`,
+  leaving `count` and `unlocked` unchanged:
   - the first add replaces index 20 (WKTT), each further add walks down (19, 18...), so up to 21
     custom stations use distinct broadcast slots;
   - read the replaced stock station, copy its 80-byte descriptor from `station+0x360`
@@ -55,6 +54,29 @@ and host replacement.
   changed tile still show the published registry object until restart. Audio for a new station is
   not implemented (the decoder does not know its samples), so a live press can select the station
   but stay silent.
+
+### Stations beside the stock ones (seen working in ViceRadio)
+
+[ViceRadio](https://github.com/Ember-ReD/ViceRadio), a ViceHook plugin, adds its stations after the
+stock ones instead of replacing a stock slot, and they draw on the wheel with their own name and
+logo and play their own audio. This was observed with 10 added stations on ViceRadio 2.2.0, which
+supports up to 100. ViceRadio writes the following fields on the same `audRadioAudioEntity`:
+
+- **Appending:** the new station pointers go to `table[count..]` (`+0x40`) and `count` (`+0x840`)
+  is raised to match, at most 255 entries in all. `unlocked` (`+0x964`) is never raised; while the
+  table changes it is only lowered to the unchanged prefix, so it never covers an entry being
+  written.
+- **Order:** each added station's descriptor (the one `station+0x360` points to) gets its order key at
+  `+0xC` (u32) above the largest order key of the stock stations, 1000 apart.
+- **Rebuild:** after the table changes, ViceRadio writes `1` to the byte at `+0x978`; the game then
+  rebuilds the wheel and the appended stations draw after the stock ones.
+- **Name and logo:** the wheel takes each station's text label and tile from a table on the same
+  object: pointer at `+0x8`, u16 count at `+0x10` and `+0x12`, `0x18`-byte entries
+  `{u32 station hash, u32 label hash, u64 texture hash, u32 0, u32 0}`. ViceRadio replaces the
+  pointer with its own copy (the stock entries first, then one entry per added station), and
+  writes texture `0` until the texture is loaded.
+- **Audio:** each added station plays one endless track that ViceRadio fills from its own decoder.
+  The reference implementation is `src/larp/radio.rs` and `src/larp/sound.rs` in ViceRadio.
 
 `radio.station()` / `radio.genre()` read-only paths are unchanged.
 

@@ -8,6 +8,14 @@
 #include <iterator>
 #include <utility>
 
+#if defined(_WIN64) && defined(_MSC_VER)
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <intrin.h>
+#  include <windows.h>
+#endif
+
 namespace vise::core {
 namespace {
 
@@ -61,7 +69,82 @@ void write_event(std::ostream& out, const NativeTracer::Event& e, bool json)
     out << (json ? "}\n" : "\n");
 }
 
+#if defined(_WIN64) && defined(_MSC_VER)
+
+struct TraceRegion {
+    uintptr_t begin = 0u;
+    uintptr_t end = 0u;
+    uintptr_t stack_base = 0u;
+};
+
+bool trace_region_readable(uintptr_t address, TraceRegion& region) noexcept
+{
+    constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                               PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                               PAGE_EXECUTE_WRITECOPY;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &mbi, sizeof(mbi)) == 0u ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u ||
+        (mbi.Protect & readable) == 0u)
+        return false;
+    region.begin = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    region.end = region.begin + mbi.RegionSize;
+    return region.begin <= address && address < region.end;
+}
+
+__declspec(noinline) bool trace_copy_seh(const void* source, void* out, std::size_t length) noexcept
+{
+    __try {
+        std::memcpy(out, source, length);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+#endif
+
 } // namespace
+
+#if defined(_WIN64) && defined(_MSC_VER)
+
+bool read_native_trace_memory(const void* source, void* out, std::size_t length) noexcept
+{
+    constexpr uintptr_t user_end = 0x00007FFFFFFF0000ull;
+    const auto address = reinterpret_cast<uintptr_t>(source);
+    if (length == 0u || address < 0x10000u || address >= user_end || length > user_end - address)
+        return false;
+    const uintptr_t end = address + length;
+
+    // Cache only live frames of the active stack. Its moving guard is below
+    // StackLimit. Other allocations can be freed or reprotected between calls.
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const auto stack_base = reinterpret_cast<uintptr_t>(tib->StackBase);
+    const auto stack_limit = reinterpret_cast<uintptr_t>(tib->StackLimit);
+    const auto stack_pointer = reinterpret_cast<uintptr_t>(_AddressOfReturnAddress());
+    const bool live_stack = address >= stack_pointer && address >= stack_limit && end <= stack_base;
+    thread_local TraceRegion cached{};
+    if (!(live_stack && cached.stack_base == stack_base && address >= cached.begin && end <= cached.end)) {
+        TraceRegion region{};
+        if (!trace_region_readable(address, region))
+            return false;
+        if (live_stack && end <= region.end) {
+            cached = {region.begin, region.end, stack_base};
+        } else {
+            // Validate every region before touching a range that crosses a boundary.
+            while (region.end < end) {
+                if (!trace_region_readable(region.end, region))
+                    return false;
+            }
+        }
+    }
+    if (trace_copy_seh(source, out, length))
+        return true;
+    cached = {};
+    return false;
+}
+
+#endif
 
 NativeTracer::NativeTracer(uint32_t capacity) : ring_(std::max(capacity, 1u)) {}
 
@@ -82,6 +165,33 @@ void NativeTracer::update_hook()
         active_ = hook_(is_enabled() && game_);
 }
 
+void NativeTracer::update_game_prefilter() noexcept
+{
+    game_prefilter_.store(!game_ || unnamed_only_ || !allow_.empty() || !block_.empty(),
+                          std::memory_order_relaxed);
+}
+
+bool NativeTracer::matches_filters(uint64_t hash) const
+{
+    return (allow_.empty() || allow_.contains(hash)) && !block_.contains(hash);
+}
+
+bool NativeTracer::may_record_game_call(uint64_t hash) const noexcept
+{
+    if (!is_enabled())
+        return false;
+    if (!game_prefilter_.load(std::memory_order_relaxed))
+        return true;
+
+    std::lock_guard lock(mutex_);
+    if (!game_ || !matches_filters(hash))
+        return false;
+    if (!unnamed_only_)
+        return true;
+    const auto name = names_.find(hash);
+    return name == names_.end() || name->second.empty();
+}
+
 void NativeTracer::set_enabled(bool enabled)
 {
     std::lock_guard lock(mutex_);
@@ -96,6 +206,7 @@ void NativeTracer::set_flags(bool unnamed_only, bool game, bool mods, uint32_t m
     game_ = game;
     mods_ = mods;
     interval_us_ = uint64_t(ms) * 1000;
+    update_game_prefilter();
     update_hook();
 }
 
@@ -104,6 +215,7 @@ vise_status_t NativeTracer::add_allow(uint64_t hash) noexcept
     try {
         std::lock_guard lock(mutex_);
         allow_.insert(hash);
+        update_game_prefilter();
         return VISE_OK;
     } catch (...) { return VISE_ERR_OUT_OF_MEMORY; }
 }
@@ -113,6 +225,7 @@ vise_status_t NativeTracer::add_block(uint64_t hash) noexcept
     try {
         std::lock_guard lock(mutex_);
         block_.insert(hash);
+        update_game_prefilter();
         return VISE_OK;
     } catch (...) { return VISE_ERR_OUT_OF_MEMORY; }
 }
@@ -122,6 +235,7 @@ void NativeTracer::clear_filters()
     std::lock_guard lock(mutex_);
     allow_.clear();
     block_.clear();
+    update_game_prefilter();
 }
 
 void NativeTracer::clear_records()
@@ -141,7 +255,7 @@ void NativeTracer::record_event(const Event& input) noexcept
         if (!is_enabled() ||
             !(input.source == VISE_NATIVE_TRACE_GAME_SCRIPT ? game_ :
               input.source == VISE_NATIVE_TRACE_VISE_MOD && mods_) ||
-            (!allow_.empty() && !allow_.contains(hash)) || block_.contains(hash))
+            !matches_filters(hash))
             return;
         const auto name = names_.find(hash);
         const bool unknown = name == names_.end() || name->second.empty();

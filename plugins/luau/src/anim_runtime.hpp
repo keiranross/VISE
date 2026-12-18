@@ -26,6 +26,22 @@ inline constexpr uint64_t kStopAnimPlayback = 0x2DC73A2E11F7366DULL;
 inline constexpr uint64_t kIsEntityPlayingAnim = 0x593B6EB7211B62A3ULL;
 inline constexpr uint64_t kStopEntityAnim = 0x79216EA6879A6E26ULL;
 
+// GTA VI 1.0.2.1 MoVE signal, ped blackboard, and task-transition natives.
+// Cell counts are the binary ABI: a ped handle is two cells.
+inline constexpr uint64_t kSendSignalToPed = 0x78C7A7C05A6882F3ULL;                 // h,u32->
+inline constexpr uint64_t kPedBlackboardTriggerEvent = 0xAEAA97FF9C8439D2ULL;      // h,u32->
+inline constexpr uint64_t kSetPedBlackboardBool = 0xE734F08A346BFE06ULL;           // h,u32,b,i32->
+inline constexpr uint64_t kSetPedBlackboardFloat = 0xB0141D42BC83F724ULL;          // h,u32,f32,i32->
+inline constexpr uint64_t kSetPedBlackboardInt = 0xB3C09450A0ACFEF3ULL;            // h,u32,i32,i32->
+inline constexpr uint64_t kSetPedBlackboardHash = 0x30E9A1F2589D3629ULL;           // h,u32,u32,i32->
+inline constexpr uint64_t kGetPedBlackboardBool = 0x67D296BAB670D188ULL;           // h,u32->b
+inline constexpr uint64_t kGetPedBlackboardFloat = 0xEE704BA1A91A72B2ULL;          // h,u32->f32
+inline constexpr uint64_t kGetPedBlackboardInt = 0xEA39920003C072AFULL;            // h,u32->i32
+inline constexpr uint64_t kGetPedBlackboardHash = 0x4406F5C340A186E4ULL;           // h,u32->u32
+inline constexpr uint64_t kRequestTaskInteractionStateTransition = 0x12066AC5987D965FULL; // h,u32,b->b
+
+inline constexpr std::string_view kNetworkDefKind = "network_def";
+
 inline constexpr uint64_t kFlagLoop = 1ULL << 0u;
 inline constexpr uint64_t kFlagHoldLastFrame = 1ULL << 1u;
 inline constexpr uint64_t kFlagUpperBody = 1ULL << 4u;
@@ -287,6 +303,12 @@ bool ingest_registered_payload(std::string_view json) noexcept;
 void clear_custom_catalog() noexcept;
 [[nodiscard]] std::vector<CustomAnimAsset> list_custom_assets();
 
+// Mounted .mrf network defs from the vise-vfs catalog and anim_registered events.
+[[nodiscard]] std::vector<CustomAnimAsset> list_network_defs();
+// `match_name` compares `name` to the asset name, ASCII case-insensitive.
+// A hash match on hash32 always counts, including hash 0.
+[[nodiscard]] bool has_network_def(uint32_t hash, std::string_view name, bool match_name);
+
 void pump_pending_plays(vise::Host& host, AnimScriptResources& resources, double dt) noexcept;
 void release_script_anims(vise::Host& host, AnimScriptResources& resources) noexcept;
 void cancel_pending_for_entity(AnimScriptResources& resources, vise::NativeHandle entity) noexcept;
@@ -304,5 +326,27 @@ bool untrack_owned_dict(AnimScriptResources& resources, uint32_t dict_hash) noex
 [[nodiscard]] bool native_stop_playback(vise::Host& host, vise::NativeHandle entity, bool secondary) noexcept;
 [[nodiscard]] bool native_is_playing(vise::Host& host, vise::NativeHandle entity, uint32_t dict_hash,
                                      uint32_t clip_hash, int32_t task_flag, bool& playing) noexcept;
+
+[[nodiscard]] bool native_send_signal(vise::Host& host, vise::NativeHandle ped, uint32_t signal) noexcept;
+[[nodiscard]] bool native_trigger_blackboard_event(vise::Host& host, vise::NativeHandle ped,
+                                                   uint32_t event_hash) noexcept;
+[[nodiscard]] bool native_set_blackboard_bool(vise::Host& host, vise::NativeHandle ped, uint32_t key,
+                                               bool value, int32_t scope) noexcept;
+[[nodiscard]] bool native_set_blackboard_float(vise::Host& host, vise::NativeHandle ped, uint32_t key,
+                                                float value, int32_t scope) noexcept;
+[[nodiscard]] bool native_set_blackboard_int(vise::Host& host, vise::NativeHandle ped, uint32_t key,
+                                              int32_t value, int32_t scope) noexcept;
+[[nodiscard]] bool native_set_blackboard_hash(vise::Host& host, vise::NativeHandle ped, uint32_t key,
+                                               uint32_t value, int32_t scope) noexcept;
+[[nodiscard]] bool native_get_blackboard_bool(vise::Host& host, vise::NativeHandle ped, uint32_t key,
+                                               bool& out) noexcept;
+[[nodiscard]] bool native_get_blackboard_float(vise::Host& host, vise::NativeHandle ped, uint32_t key,
+                                                float& out) noexcept;
+[[nodiscard]] bool native_get_blackboard_int(vise::Host& host, vise::NativeHandle ped, uint32_t key,
+                                              int32_t& out) noexcept;
+[[nodiscard]] bool native_get_blackboard_hash(vise::Host& host, vise::NativeHandle ped, uint32_t key,
+                                               uint32_t& out) noexcept;
+[[nodiscard]] bool native_request_transition(vise::Host& host, vise::NativeHandle ped, uint32_t state,
+                                             bool p3, bool& accepted) noexcept;
 
 } // namespace vise::luau::anim

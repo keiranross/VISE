@@ -1,3 +1,5 @@
+#include "phase2_probe.hpp"
+#include "provider_session.hpp"
 #include "readable_regions.hpp"
 #include "runtime_shutdown.hpp"
 #include "stream_index.hpp"
@@ -13,8 +15,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <string>
 #include <string_view>
@@ -34,6 +39,59 @@ void check(bool cond, const char* msg) {
         std::fprintf(stderr, "FAIL: %s\n", msg);
         ++g_failures;
     }
+}
+
+void test_provider_session() {
+    vise_vfs::ProviderSession session;
+    std::atomic<int> winners{0};
+    std::vector<std::thread> publishers;
+    for (int i = 0; i < 8; ++i) {
+        publishers.emplace_back([&] {
+            if (session.begin_publication()) {
+                winners.fetch_add(1);
+            }
+        });
+    }
+    for (auto& publisher : publishers) {
+        publisher.join();
+    }
+    check(winners.load() == 1, "only one publisher can start");
+    check(!session.acquire(), "prefix setup still pending");
+    session.finish_publication(true);
+    auto attributes = session.acquire();
+    std::weak_ptr<const vise_vfs::ProviderSession::LeaseToken> observer = attributes;
+    auto selected = session.acquire();
+    check(static_cast<bool>(selected), "select after publication");
+    std::thread shutdown([&] { session.stop_acquisitions(); });
+    shutdown.join();
+    check(!session.acquire(), "reject new users during shutdown");
+    check(!session.adapter_drained(), "selected provider before Open still held");
+    auto stream = selected;
+    selected.reset();
+    check(!session.adapter_drained(), "open stream holds provider");
+    std::thread close([lease = std::move(stream)]() mutable { lease.reset(); });
+    close.join();
+    check(!session.wait_for_adapter_drain(std::chrono::milliseconds(1)),
+          "attributes still in use after stream closure");
+    auto waiter = std::async(std::launch::async, [&] {
+        return session.wait_for_adapter_drain(std::chrono::seconds(2));
+    });
+    attributes.reset();
+    check(waiter.get() && session.adapter_drained(), "last attribute reader released");
+    check(observer.expired(), "drain prevents reacquisition through a weak lease");
+    check(!session.begin_publication(), "no reactivation after shutdown");
+
+    vise_vfs::ProviderSession interrupted;
+    check(interrupted.begin_publication(), "start interrupted publication");
+    interrupted.stop_acquisitions();
+    check(!interrupted.adapter_drained(), "shutdown waits for publication");
+    interrupted.finish_publication(true);
+    check(interrupted.adapter_drained() && !interrupted.acquire(), "stop wins over publish");
+
+    vise_vfs::ProviderSession failed;
+    check(failed.begin_publication(), "start failed publication");
+    failed.finish_publication(false);
+    check(!failed.acquire() && failed.adapter_drained(), "failed provider stays unavailable");
 }
 
 void test_path_normalization() {
@@ -2426,6 +2484,8 @@ void test_animation_preflight_and_catalog() {
             std::memcpy(bytes.data() + 4u, &version, 4u);
             const uint32_t name_hash = 0x11u;
             std::memcpy(bytes.data() + 0x14u, &name_hash, 4u);
+            const int32_t size_a = 12;
+            std::memcpy(bytes.data() + 0x18u, &size_a, sizeof(size_a));
             std::ofstream(path, std::ios::binary).write(
                 reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         };
@@ -2644,6 +2704,282 @@ void test_animation_preflight_and_catalog() {
     std::filesystem::remove_all(root, ec);
 }
 
+void append_u8(std::vector<uint8_t>& bytes, uint8_t value) {
+    bytes.push_back(value);
+}
+
+void append_u16(std::vector<uint8_t>& bytes, uint16_t value) {
+    const std::size_t off = bytes.size();
+    bytes.resize(off + sizeof(value));
+    put_u16(bytes, off, value);
+}
+
+void append_u32(std::vector<uint8_t>& bytes, uint32_t value) {
+    const std::size_t off = bytes.size();
+    bytes.resize(off + sizeof(value));
+    put_u32(bytes, off, value);
+}
+
+// 2-state static_pose -> wave_test machine, request "wave", graph name vise_anim_smoke.
+std::vector<uint8_t> make_wave_mrf() {
+    constexpr uint32_t kRequest = 0x84c5269eu;
+    constexpr uint32_t kStatic = 0x4ad75a97u;
+    constexpr uint32_t kWaveTest = 0x15697dcfu;
+    constexpr uint32_t kMachine = 0x1997df3cu;
+    constexpr uint32_t kGraph = 0x374f036au;
+    constexpr uint32_t kChildren = 2u;
+
+    const uint32_t transition_words[] = {kWaveTest, 0x8Cu, 0x00100001u, 0x84u, 3u, kRequest};
+    std::vector<uint8_t> payload(88u + sizeof(transition_words), 0u);
+    put_u32(payload, 8u, kChildren << 16u);
+    put_u32(payload, 28u, 0x34u + kChildren * 8u);
+    put_u32(payload, 60u, 0x3F800000u);
+    put_u32(payload, 72u, 1u);
+    put_u32(payload, 76u, 4u + kChildren * 8u);
+    put_u32(payload, 80u, kStatic);
+    put_u32(payload, 84u, 0x1Cu);
+    std::memcpy(payload.data() + 88u, transition_words, sizeof(transition_words));
+    put_u32(payload, 0u, static_cast<uint32_t>(payload.size()));
+
+    std::vector<uint8_t> nodes;
+    append_u16(nodes, 1u);
+    append_u16(nodes, 0u);
+    append_u32(nodes, kMachine);
+    nodes.insert(nodes.end(), payload.begin(), payload.end());
+
+    const auto append_state = [&](uint32_t name) {
+        std::vector<uint8_t> body;
+        append_u32(body, 0u);
+        append_u32(body, 1u << 16u);
+        append_u32(body, 0u);
+        append_u32(body, 0u);
+        append_u32(body, 0u);
+        append_u32(body, 0u);
+        append_u32(body, 0x0Cu);
+        append_u32(body, 8u);
+        append_u32(body, 1u);
+        append_u32(body, 0x1Cu);
+        append_u32(body, 0x01000001u);
+        append_u32(body, 0u);
+        append_u32(body, name);
+        append_u32(body, 0u);
+        append_u32(body, 0u);
+        append_u32(body, 0u);
+        const uint32_t size = 4u + static_cast<uint32_t>(body.size());
+        append_u16(nodes, 0x16u);
+        append_u16(nodes, 0u);
+        append_u32(nodes, name);
+        append_u32(nodes, size);
+        nodes.insert(nodes.end(), body.begin(), body.end());
+    };
+    append_state(kStatic);
+    append_state(kWaveTest);
+
+    const int32_t size_a = static_cast<int32_t>(12 + 4 + nodes.size());
+    const int32_t size_b = 0;
+    std::vector<uint8_t> file(0x20u, 0u);
+    put_u32(file, 0u, vise_vfs::kMoveMagic);
+    put_u32(file, 4u, vise_vfs::kMoveVersion19);
+    put_u32(file, 0x14u, kGraph);
+    std::memcpy(file.data() + 0x18u, &size_a, sizeof(size_a));
+    std::memcpy(file.data() + 0x1Cu, &size_b, sizeof(size_b));
+    append_u32(file, 1u);
+    append_u32(file, kRequest);
+    append_u32(file, 0u);
+    append_u32(file, 0u);
+    append_u32(file, 1u);
+    append_u32(file, kRequest);
+    append_u8(file, 7u);
+    append_u8(file, 0u);
+    append_u8(file, 0u);
+    append_u32(file, 0u);
+    append_u32(file, 0u);
+    file.insert(file.end(), nodes.begin(), nodes.end());
+    return file;
+}
+
+std::vector<uint8_t> make_typed_signal_mrf(uint8_t sig_type) {
+    const int32_t size_a = 12;
+    const int32_t size_b = 0;
+    std::vector<uint8_t> file(0x20u, 0u);
+    put_u32(file, 0u, vise_vfs::kMoveMagic);
+    put_u32(file, 4u, vise_vfs::kMoveVersion19);
+    put_u32(file, 0x14u, 0x55u);
+    std::memcpy(file.data() + 0x18u, &size_a, sizeof(size_a));
+    std::memcpy(file.data() + 0x1Cu, &size_b, sizeof(size_b));
+    append_u32(file, 0u);
+    append_u32(file, 0u);
+    append_u32(file, 0u);
+    append_u32(file, 1u);
+    append_u32(file, 0xA1B2C3D4u);
+    append_u8(file, sig_type);
+    append_u8(file, 0u);
+    append_u8(file, 0u);
+    append_u32(file, 0u);
+    append_u32(file, 0u);
+    return file;
+}
+
+void test_mrf_network_catalog() {
+    using namespace vise_vfs;
+    const auto wave = make_wave_mrf();
+    const auto parsed = parse_move_network(wave.data(), wave.size());
+    check(parsed.ok && parsed.reason == nullptr && parsed.name_hash == 0x374f036au &&
+              parsed.signals.size() == 1u && parsed.signals[0].hash == 0x84c5269eu &&
+              parsed.signals[0].type == 7u && parsed.has_state_machine && parsed.state_count == 2u,
+          "MoVE v19 wave graph exposes the request hash and two states");
+    check(std::strcmp(move_signal_kind_name(7u), "request") == 0 &&
+              std::strcmp(move_signal_kind_name(0u), "bool") == 0 &&
+              move_signal_kind_name(9u) == nullptr,
+          "signal kinds cover bool, float, int, hash, and request");
+
+    auto truncated = wave;
+    truncated.resize(20u);
+    const auto short_net = parse_move_network(truncated.data(), truncated.size());
+    check(!short_net.ok && short_net.reason != nullptr && std::strstr(short_net.reason, "truncated") != nullptr,
+          "truncated MoVE header is rejected");
+
+    auto bad_magic = wave;
+    bad_magic[0] = static_cast<uint8_t>('X');
+    const auto magic = parse_move_network(bad_magic.data(), bad_magic.size());
+    check(!magic.ok && magic.reason != nullptr && std::strstr(magic.reason, "magic") != nullptr,
+          "MoVE magic mismatch is rejected");
+
+    auto wrapped = wave;
+    put_u32(wrapped, 0u, kRsc8Magic);
+    const auto rsc = parse_move_network(wrapped.data(), wrapped.size());
+    check(!rsc.ok && rsc.reason != nullptr && std::strstr(rsc.reason, "RSC8") != nullptr,
+          "RSC8 bytes are not parsed as a MoVE signal table");
+
+    auto old_ver = wave;
+    put_u32(old_ver, 4u, 18u);
+    const auto ver = parse_move_network(old_ver.data(), old_ver.size());
+    check(!ver.ok && ver.reason != nullptr && std::strstr(ver.reason, "version") != nullptr,
+          "MoVE version 18 is rejected");
+
+    auto leftover = wave;
+    leftover.push_back(0u);
+    const auto extra = parse_move_network(leftover.data(), leftover.size());
+    check(!extra.ok && extra.reason != nullptr && std::strstr(extra.reason, "leftover") != nullptr,
+          "bytes after a closed MoVE network are rejected");
+
+    std::vector<uint8_t> huge_count(0x28u, 0u);
+    put_u32(huge_count, 0u, kMoveMagic);
+    put_u32(huge_count, 4u, kMoveVersion19);
+    const int32_t size_a = 12;
+    std::memcpy(huge_count.data() + 0x18u, &size_a, sizeof(size_a));
+    put_u32(huge_count, 0x20u, 0xFFFFFFFFu);
+    const auto implausible = parse_move_network(huge_count.data(), huge_count.size());
+    check(!implausible.ok && implausible.signals.empty(),
+          "an implausible countA does not allocate or crash");
+
+    auto cut_sig = make_typed_signal_mrf(9u);
+    check(cut_sig.size() > 6u, "typed signal fixture is larger than a header");
+    cut_sig.resize(cut_sig.size() - 6u);
+    const auto cut = parse_move_network(cut_sig.data(), cut_sig.size());
+    check(!cut.ok && cut.reason != nullptr && std::strstr(cut.reason, "truncated") != nullptr,
+          "a signal record cut mid-word is rejected");
+
+    const auto typed = make_typed_signal_mrf(9u);
+    const auto type9 = parse_move_network(typed.data(), typed.size());
+    check(type9.ok && type9.signals.size() == 1u && type9.signals[0].hash == 0xA1B2C3D4u &&
+              type9.signals[0].type == 9u && !type9.has_state_machine,
+          "an unknown signal type parses and does not invent a state machine");
+
+    const auto root = std::filesystem::temp_directory_path() / "vise_vfs_unit_mrf_catalog";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    const auto wave_path = root / "vise_anim_smoke.mrf";
+    const auto empty_path = root / "empty.mrf";
+    const auto bad_path = root / "cut.mrf";
+    {
+        std::ofstream(wave_path, std::ios::binary).write(
+            reinterpret_cast<const char*>(wave.data()), static_cast<std::streamsize>(wave.size()));
+        std::vector<uint8_t> empty(0x3Au, 0u);
+        put_u32(empty, 0u, kMoveMagic);
+        put_u32(empty, 4u, kMoveVersion19);
+        put_u32(empty, 0x14u, 0x11u);
+        const int32_t empty_size_a = 12;
+        std::memcpy(empty.data() + 0x18u, &empty_size_a, sizeof(empty_size_a));
+        std::ofstream(empty_path, std::ios::binary).write(
+            reinterpret_cast<const char*>(empty.data()), static_cast<std::streamsize>(empty.size()));
+        std::ofstream(bad_path, std::ios::binary).write(
+            reinterpret_cast<const char*>(truncated.data()), static_cast<std::streamsize>(truncated.size()));
+    }
+    const auto u8 = [](const std::filesystem::path& path) {
+        const auto bytes = path.u8string();
+        return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    const auto on_disk = validate_animation_loose_file(u8(wave_path), "mrf");
+    const auto empty_ok = validate_animation_loose_file(u8(empty_path), "mrf");
+    const auto bad_file = validate_animation_loose_file(u8(bad_path), "mrf");
+    check(on_disk.ok && on_disk.move_name_hash == 0x374f036au && empty_ok.ok && empty_ok.move_name_hash == 0x11u &&
+              !bad_file.ok && bad_file.reason != nullptr,
+          "loose-file preflight accepts a closed MoVE v19 graph and rejects a truncated one");
+
+    AnimStreamCatalog catalog;
+    catalog.record(kNetworkDefFileTypeId, "mrf", "vise_anim_smoke", 0u, 77u, true, u8(wave_path));
+    catalog.record(kNetworkDefFileTypeId, "mrf", "empty", 0u, 78u, false, u8(empty_path));
+    const std::string json = catalog.snapshot_json();
+    check(json.find("\"kind\":\"network_def\"") != std::string::npos &&
+              json.find("\"name\":\"vise_anim_smoke\"") != std::string::npos &&
+              json.find("\"name_hash\":" + std::to_string(0x374f036au)) != std::string::npos &&
+              json.find("\"signal_count\":1") != std::string::npos &&
+              json.find("\"hash\":" + std::to_string(0x84c5269eu)) != std::string::npos &&
+              json.find("\"kind\":\"request\"") != std::string::npos &&
+              json.find("\"state_count\":2") != std::string::npos &&
+              json.find("\"hash32\":" + std::to_string(0x374f036au)) != std::string::npos,
+          "catalog JSON publishes the network name hash, request signal, and state count");
+
+    bool saw_empty = false;
+    for (const auto& entry : catalog.entries()) {
+        if (entry.path != u8(empty_path)) {
+            continue;
+        }
+        const std::string one = catalog.entry_json(entry);
+        saw_empty = one.find("\"signal_count\":0") != std::string::npos &&
+                    one.find("\"signals\":[]") != std::string::npos &&
+                    one.find("state_count") == std::string::npos &&
+                    one.find("\"name_hash\":17") != std::string::npos;
+    }
+    check(saw_empty, "a graph with no StateMachine omits state_count and still lists zero signals");
+
+    AnimStreamCatalog typed_catalog;
+    const auto type_path = root / "typed.mrf";
+    std::ofstream(type_path, std::ios::binary).write(
+        reinterpret_cast<const char*>(typed.data()), static_cast<std::streamsize>(typed.size()));
+    typed_catalog.record(kNetworkDefFileTypeId, "mrf", "typed", 9u, 3u, true, u8(type_path));
+    const std::string type_json = typed_catalog.snapshot_json();
+    check(type_json.find("\"kind\":\"type_9\"") != std::string::npos &&
+              type_json.find("\"hash\":" + std::to_string(0xA1B2C3D4u)) != std::string::npos,
+          "unknown signal types are exported as type_N");
+
+    check(should_emit_animgraph_registered(StreamEventKind::RegisteredAddon, kNetworkDefFileTypeId, "mrf") &&
+              should_emit_animgraph_registered(StreamEventKind::InterceptedAtMount, kInvalidFileTypeId, "mrf") &&
+              !should_emit_animgraph_registered(StreamEventKind::ReplacedLate, kNetworkDefFileTypeId, "mrf") &&
+              !should_emit_animgraph_registered(StreamEventKind::RegisteredAddon, kClipDictFileTypeId, "zcd") &&
+              std::strcmp(kAnimGraphRegisteredEvent, "vise.vfs.animgraph_registered") == 0,
+          "animgraph_registered fires only when a .mrf is registered or intercepted at mount");
+
+    StreamIndex index;
+    MockStreamBackend backend;
+    std::vector<StreamEventKind> events;
+    std::size_t bad_idx = 0u;
+    check(index.add_entry(u8(bad_path), "cut", "mrf", 0u, &bad_idx), "truncated mrf can be indexed");
+    backend.raw_files[u8(bad_path)] = {20u, {kNetworkDefFileTypeId, 1u, 1u, false}};
+    StreamRouter router(&index, &backend, &mock_stream_log_collector, &events);
+    std::size_t failures = 0u;
+    check(router.bind_pending(&failures) == 0u && failures == 1u,
+          "bind_pending refuses a truncated mrf before RawStreamer");
+    StreamEntry failed{};
+    check(index.get_entry(bad_idx, failed) && failed.state == StreamEntryState::Failed &&
+              !events.empty() && events.front() == StreamEventKind::BindFailed,
+          "truncated mrf is marked Failed and emits BindFailed");
+
+    std::filesystem::remove_all(root, ec);
+}
+
 void test_stream_path_and_map_guardrails() {
     using namespace vise_vfs;
     const auto root = std::filesystem::temp_directory_path() / "vise_vfs_unit_stream_guard";
@@ -2753,9 +3089,82 @@ void test_stream_path_and_map_guardrails() {
     std::filesystem::remove_all(root, ec);
 }
 
+void test_phase2_probe() {
+    using namespace vise_vfs;
+    struct Directory {
+        std::filesystem::path file;
+        int closes = 0;
+        bool selected = true;
+        Directory* select(std::string_view path) noexcept {
+            return selected && path == "visetest:/probe.bin" ? this : nullptr;
+        }
+        Directory* provider() noexcept { return this; }
+        bool regular(Directory*, const char*) noexcept {
+            std::error_code ec;
+            return std::filesystem::is_regular_file(file, ec);
+        }
+        std::optional<FILE*> open(Directory*, const char*) noexcept {
+            FILE* handle = nullptr;
+#if defined(_MSC_VER)
+            if (_wfopen_s(&handle, file.c_str(), L"rb") != 0) {
+                return std::nullopt;
+            }
+#else
+            handle = std::fopen(file.c_str(), "rb");
+            if (handle == nullptr) {
+                return std::nullopt;
+            }
+#endif
+            return handle;
+        }
+        int read(Directory*, FILE* handle, char* dst, std::size_t) noexcept {
+            const auto n = std::fread(dst, 1, 3, handle);
+            return std::ferror(handle) ? -1 : static_cast<int>(n);
+        }
+        bool close(Directory*, FILE* handle) noexcept {
+            ++closes;
+            return std::fclose(handle) == 0;
+        }
+    };
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("vise-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!std::filesystem::create_directory(root)) {
+        check(false, "private directory");
+        return;
+    }
+    Directory backend{root / "probe.bin", 0, true};
+    const std::string bytes("VISE\0probe", 10);
+    std::ofstream(backend.file, std::ios::binary).write(bytes.data(), 10);
+    ProviderSession session;
+    check(session.begin_publication(), "fixture publication");
+    session.finish_publication(true);
+    using Probe = Phase2Probe<Directory>;
+    Probe probe{session, backend, bytes};
+    Probe::dispatch(&probe, 1);
+    check(probe.result.load() == ProbeResult::pending, "ignore other phases");
+    Probe::dispatch(&probe, 2);
+    Probe::dispatch(&probe, 2);
+    check(probe.result.load() == ProbeResult::passed && backend.closes == 1,
+          "one exact read across short chunks");
+    Probe mismatch{session, backend, std::string("VISE")};
+    Probe::dispatch(&mismatch, 2);
+    check(mismatch.result.load() == ProbeResult::content && backend.closes == 2,
+          "reject trailing data and close");
+    backend.selected = false;
+    Probe missing{session, backend, bytes};
+    Probe::dispatch(&missing, 2);
+    check(missing.result.load() == ProbeResult::selection && backend.closes == 2,
+          "reject missing provider");
+    session.stop_acquisitions();
+    std::filesystem::remove(backend.file);
+    std::filesystem::remove(root);
+}
+
 } // namespace
 
 int main() {
+    test_phase2_probe();
+    test_provider_session();
     test_path_normalization();
     test_config_parser();
     test_directory_scan_and_hot_rescan();
@@ -2773,6 +3182,7 @@ int main() {
     test_libcxx_atomic_and_edge_hardening();
     test_readable_regions_cache();
     test_animation_preflight_and_catalog();
+    test_mrf_network_catalog();
     test_stream_path_and_map_guardrails();
 
     if (g_failures != 0) {

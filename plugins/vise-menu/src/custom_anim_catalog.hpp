@@ -835,8 +835,9 @@ private:
 
     mutable std::mutex mutex_;
     std::vector<CustomAnimAsset> assets_;
-    uint64_t vfs_generation_ = 0u;
-    bool have_vfs_generation_ = false;
+    // Read and written only by the Windows VFS refresh above.
+    [[maybe_unused]] uint64_t vfs_generation_ = 0u;
+    [[maybe_unused]] bool have_vfs_generation_ = false;
 };
 
 } // namespace vise_menu::custom_anims

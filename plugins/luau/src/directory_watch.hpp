@@ -2,7 +2,9 @@
 
 #include "luau_config.hpp"
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -11,6 +13,21 @@
 #include <vector>
 
 namespace vise::luau {
+
+// A same-size edit can share one filesystem timestamp. Callers re-read until the
+// stamp is more than two seconds behind the file clock. Compare on that clock:
+// MSVC and libstdc++ file clocks do not share a system_clock epoch.
+inline bool metadata_within_grace(std::filesystem::file_time_type mtime) noexcept
+{
+    using clock = std::filesystem::file_time_type::clock;
+    const auto now = clock::now();
+    if (mtime >= now)
+        return true;
+    const auto grace = std::chrono::duration_cast<clock::duration>(std::chrono::seconds(2));
+    if (now < std::filesystem::file_time_type::min() + grace)
+        return true;
+    return mtime >= (now - grace);
+}
 
 class DirectoryWatch {
 public:
@@ -26,7 +43,10 @@ public:
     std::size_t max_scripts() const noexcept { return max_scripts_; }
     std::size_t max_source_bytes() const noexcept { return max_source_bytes_; }
     // Module consumers also need stable polls when no entry script changed.
-    const Sources* poll(double seconds, bool include_unchanged = false);
+    // force_reload reads every file even when size and mtime match the cache.
+    const Sources* poll(double seconds, bool include_unchanged = false, bool force_reload = false);
+    // Opens performed by the poll that just ran. Zero when every settled file was reused.
+    std::size_t last_content_reads() const noexcept { return last_content_reads_; }
     // The `.luau` files of the snapshot poll() last returned that are over max_source_bytes.
     // They are not in its Sources; a change to this set alone also makes a new snapshot.
     const Names& oversized() const noexcept;
@@ -46,17 +66,26 @@ private:
         bool operator==(const Snapshot&) const = default;
     };
 
-    std::optional<Snapshot> read_snapshot();
+    struct CachedFile {
+        std::uintmax_t file_size = 0;
+        std::filesystem::file_time_type last_write_time{};
+        std::string content;
+        bool oversized = false;
+    };
+
+    std::optional<Snapshot> read_snapshot(bool force_reload);
 
     std::filesystem::path directory_;
     std::size_t max_scripts_ = default_max_scripts;
     std::size_t max_source_bytes_ = default_max_source_bytes;
     std::optional<Snapshot> observed_;
+    std::map<std::u8string, CachedFile> cache_;
     std::vector<char> read_buffer_;
     double until_poll_ = 0;
     bool pending_ = false;
     Unavailable unavailable_ = Unavailable::no;
     std::size_t scripts_found_ = 0;
+    std::size_t last_content_reads_ = 0;
 };
 
 } // namespace vise::luau

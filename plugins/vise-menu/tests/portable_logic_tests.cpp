@@ -1,3 +1,4 @@
+#include "addon_index.hpp"
 #include "hid_gamepad.hpp"
 #include "vehicle_spawn_timing.hpp"
 #include "carry_spawner_logic.hpp"
@@ -4584,6 +4585,20 @@ void test_sony_hid_reports() {
 }
 
 int main() {
+    {
+        ScopedTempDir fixture("addon_profiles");
+        const auto old = fixture.path / "VehicleSDKStudio";
+        const auto active = fixture.path / "VehicleForge";
+        std::filesystem::create_directories(old);
+        std::filesystem::create_directories(active);
+        std::ofstream(old / "addons.tsv") << "legacy";
+        CHECK(forge_index::open(fixture.path).get() == 'l');
+        std::ofstream(active / "addons.tsv") << "forge_kestrel";
+        CHECK(forge_index::open(fixture.path).get() == 'f');
+        std::ofstream(active / "addons.tsv", std::ios::trunc).close();
+        CHECK(forge_index::open(fixture.path).get() == EOF);
+        CHECK(!forge_index::open(fixture.path / "other").is_open());
+    }
     test_vehicle_spawn_timing();
     test_vehicle_spawn_task_arguments();
     test_vehicle_hazard_reassert_timer();

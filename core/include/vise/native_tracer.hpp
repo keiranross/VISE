@@ -82,6 +82,7 @@ public:
     explicit NativeTracer(uint32_t capacity = 4096);
     void configure(Names names, std::filesystem::path default_file, HookControl hook);
     bool is_enabled() const noexcept { return enabled_.load(std::memory_order_relaxed); }
+    bool may_record_game_call(uint64_t hash) const noexcept;
     void set_enabled(bool enabled);
     void set_flags(bool unnamed_only, bool trace_game, bool trace_mods, uint32_t deduplicate_ms);
     vise_status_t add_allow(uint64_t hash) noexcept;
@@ -101,9 +102,12 @@ private:
         uint64_t last_emitted = 0;
     };
     void update_hook();
+    void update_game_prefilter() noexcept;
+    bool matches_filters(uint64_t hash) const;
     void copy_recent(Event* out, size_t count) const;
 
     std::atomic<bool> enabled_{false};
+    std::atomic<bool> game_prefilter_{false};
     mutable std::mutex mutex_;
     bool unnamed_only_ = false, game_ = true, mods_ = true, active_ = false;
     HookControl hook_ = nullptr;
@@ -114,6 +118,10 @@ private:
     std::vector<Event> ring_;
     std::filesystem::path file_ = "vise_native_trace.log";
 };
+
+#if defined(_WIN64) && defined(_MSC_VER)
+bool read_native_trace_memory(const void* source, void* out, std::size_t length) noexcept;
+#endif
 
 } // namespace vise::core
 #endif

@@ -115,7 +115,6 @@ std::atomic<uintptr_t> g_cached_base{0};
 std::atomic<uint64_t> g_cached_base_verified_ms{0};
 std::atomic<uint64_t> g_last_base_miss_ms{0};
 std::atomic<bool> g_cached_base_from_host{false};
-std::atomic<int32_t> g_cached_tls_slot{-1};
 // Plate RVA exec gate, keyed by image base. 1 = the four read targets are executable,
 // -1 = checked and not. Success sticks for that base so driving does not re-query.
 std::atomic<uintptr_t> g_plate_read_exec_base{0};
@@ -1051,6 +1050,15 @@ uintptr_t read_tls_block(int32_t slot) noexcept {
 #endif
 }
 
+int32_t title_tls_slot(uintptr_t base) noexcept {
+    constexpr uintptr_t index_rva = 0x06E08B2Cu; // Scarlett 1.0.2.1 PE _tls_index
+    uint32_t slot = 0u;
+    if (base == 0u || !safe_read(base + index_rva, slot) || slot >= 128u) {
+        return -1;
+    }
+    return static_cast<int32_t>(slot);
+}
+
 uintptr_t seh_call_program_getter(uintptr_t fn_addr, uintptr_t ctx) noexcept {
 #if defined(_MSC_VER)
     __try {
@@ -1098,6 +1106,46 @@ bool seh_unpin_task(uintptr_t base, uint64_t holder[4]) noexcept {
 #endif
 }
 
+bool seh_write_u64(uintptr_t addr, uint64_t value) noexcept {
+    if (addr < 0x10000u) {
+        return false;
+    }
+#if defined(_MSC_VER)
+    __try {
+#endif
+        *reinterpret_cast<uint64_t*>(addr) = value;
+        return true;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#endif
+}
+
+uintptr_t script_program_getter(uintptr_t base, uintptr_t ctx) noexcept {
+    constexpr uintptr_t getter_end = 0x20u + sizeof(uintptr_t);
+    uintptr_t vtbl = 0u;
+    uintptr_t getter = 0u;
+    if (!safe_read(ctx, vtbl) || vtbl < base || vtbl - base > kScarlettImageSize - getter_end ||
+        !safe_read(vtbl + 0x20u, getter) || getter < base ||
+        getter - base >= kScarlettImageSize || !is_exec_rva(getter - base)) {
+        return 0u;
+    }
+
+    // The title walks frames backward in 0x38-byte steps to find the program.
+    constexpr uintptr_t stride = 0x38u;
+    std::array<uintptr_t, 2> frames{};
+    if (!safe_read(ctx + 0x40u, frames) || frames[1] < frames[0]) {
+        return 0u;
+    }
+    const uintptr_t span = frames[1] - frames[0];
+    if (frames[0] % alignof(uintptr_t) != 0u || span > 64u * 0x1000u ||
+        span % stride != 0u || !is_readable_region(frames[0], span + stride)) {
+        return 0u;
+    }
+    return getter;
+}
+
 uintptr_t program_via_tls_slot(uintptr_t base, int32_t slot) noexcept {
     const uintptr_t blk = read_tls_block(slot);
     if (blk == 0u) {
@@ -1107,27 +1155,12 @@ uintptr_t program_via_tls_slot(uintptr_t base, int32_t slot) noexcept {
     if (!safe_read(blk + 0x1478u, ctx) || ctx < 0x10000u) {
         return 0u;
     }
-    // Verify the VM frame stack is non-empty (m_pCurrentFrame >= m_pFrameStackBase) before
-    // calling vtable[4] (0x003DD2E0), which walks backwards from [ctx+0x48] until [frame+0x18] != 0.
-    uintptr_t frame_base = 0u;
-    uintptr_t cur_frame = 0u;
-    if (!safe_read(ctx + 0x40u, frame_base) || !safe_read(ctx + 0x48u, cur_frame) ||
-        frame_base < 0x10000u || cur_frame < frame_base) {
+    const uintptr_t getter = script_program_getter(base, ctx);
+    if (getter == 0u) {
         return 0u;
     }
-    uintptr_t vtbl = 0u;
-    if (!safe_read(ctx, vtbl) || vtbl < base || vtbl >= base + kScarlettImageSize) {
-        return 0u;
-    }
-    uintptr_t fn4 = 0u;
-    if (!safe_read(vtbl + 0x20u, fn4) || fn4 < base || fn4 >= base + kScarlettImageSize) {
-        return 0u;
-    }
-    if (!is_exec_rva(fn4 - base)) {
-        return 0u;
-    }
-    const uintptr_t prog = seh_call_program_getter(fn4, ctx);
-    if (prog < 0x10000u) {
+    const uintptr_t prog = seh_call_program_getter(getter, ctx);
+    if (!is_canonical_user_ptr(prog)) {
         return 0u;
     }
     uint32_t count = 0u;
@@ -1142,21 +1175,12 @@ uintptr_t program_via_tls_slot(uintptr_t base, int32_t slot) noexcept {
 
 uintptr_t find_current_script_program(uintptr_t base, int32_t& out_slot) noexcept {
     out_slot = -1;
-    const int32_t cached = g_cached_tls_slot.load(std::memory_order_acquire);
-    if (cached >= 0 && cached < 128) {
-        if (const uintptr_t prog = program_via_tls_slot(base, cached); prog != 0u) {
-            out_slot = cached;
-            return prog;
-        }
+    const int32_t slot = title_tls_slot(base);
+    const uintptr_t prog = program_via_tls_slot(base, slot);
+    if (prog != 0u) {
+        out_slot = slot;
     }
-    for (int32_t k = 0; k < 128; ++k) {
-        if (const uintptr_t prog = program_via_tls_slot(base, k); prog != 0u) {
-            g_cached_tls_slot.store(k, std::memory_order_release);
-            out_slot = k;
-            return prog;
-        }
-    }
-    return 0u;
+    return prog;
 }
 
 uintptr_t resolve_strong_handle(int32_t preferred_slot, uint32_t handle) noexcept {
@@ -1165,7 +1189,7 @@ uintptr_t resolve_strong_handle(int32_t preferred_slot, uint32_t handle) noexcep
     }
     int32_t slot = preferred_slot;
     if (slot < 0 || slot >= 128) {
-        slot = g_cached_tls_slot.load(std::memory_order_acquire);
+        slot = title_tls_slot(game_image_base());
     }
     const uintptr_t blk = read_tls_block(slot);
     if (blk == 0u) {
@@ -1345,15 +1369,29 @@ bool is_exec_rva(uintptr_t rva) noexcept {
     if (base == 0u || rva >= kScarlettImageSize) {
         return false;
     }
+    const uintptr_t addr = base + rva;
+    static std::atomic<uintptr_t> s_exec_base{0u};
+    static std::atomic<uintptr_t> s_exec_end{0u};
+    const uintptr_t eb = s_exec_base.load(std::memory_order_acquire);
+    const uintptr_t ee = s_exec_end.load(std::memory_order_relaxed);
+    if (eb != 0u && addr >= eb && addr < ee) {
+        return true;
+    }
     MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<const void*>(base + rva), &mbi, sizeof(mbi))) {
+    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) {
         return false;
     }
     constexpr DWORD kExecMask =
         PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    return mbi.State == MEM_COMMIT &&
-           (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u &&
-           (mbi.Protect & kExecMask) != 0u;
+    const bool ok = mbi.State == MEM_COMMIT &&
+                    (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0u &&
+                    (mbi.Protect & kExecMask) != 0u;
+    if (ok && mbi.RegionSize >= 0x100000u) {
+        const uintptr_t rb = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        s_exec_end.store(rb + mbi.RegionSize, std::memory_order_relaxed);
+        s_exec_base.store(rb, std::memory_order_release);
+    }
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -1652,6 +1690,56 @@ BankCreditStatus credit_bank_transaction(int64_t amount, int64_t& out_fits) noex
 // Vehicle Spawner
 // ---------------------------------------------------------------------------
 
+static bool pool_entity_guid_ready_for_exists_cached(uintptr_t base,
+                                                     uintptr_t entity_addr,
+                                                     vise::NativeHandle guid,
+                                                     uintptr_t slots_ptr,
+                                                     size_t slot_index,
+                                                     uint32_t expected_state,
+                                                     ReadableRegionCache& storage_cache,
+                                                     ReadableRegionCache& vtable_cache,
+                                                     ReadableRegionCache& slots_cache) noexcept {
+    // Reject unsettled all-ones guid lanes and uninitialized vtables before calling
+    // DOES_ENTITY_EXIST (0x03C07510 jumps through 0xFFFFFFFFFFFFFFFF at 0x00437501
+    // on half-built or recycling pool slots, e.g. during Sandbox Toys scans on VODKA).
+    if (!guid.valid() || guid.lo == ~0ull || guid.hi == ~0ull ||
+        static_cast<uint32_t>(guid.lo) == 0xFFFFFFFFu ||
+        static_cast<uint32_t>(guid.lo >> 32u) == 0xFFFFFFFFu ||
+        static_cast<uint32_t>(guid.hi) == 0xFFFFFFFFu ||
+        static_cast<uint32_t>(guid.hi >> 32u) == 0xFFFFFFFFu) {
+        return false;
+    }
+    if (seh_resolve_entity(base, kRvaEntityGuidLookup, guid) != entity_addr) {
+        return false;
+    }
+    uintptr_t vtable = 0u;
+    uintptr_t exists_method = 0u;
+    uint32_t current_state = 0u;
+    if (!safe_read_cached(entity_addr, vtable, storage_cache) || vtable < base ||
+        vtable - base > kScarlettImageSize - 2u * sizeof(uintptr_t) ||
+        !safe_read_cached(vtable + sizeof(uintptr_t), exists_method, vtable_cache) || exists_method < base ||
+        !is_exec_rva(exists_method - base) ||
+        !safe_read_cached(slots_ptr + slot_index * sizeof(uint32_t), current_state, slots_cache) ||
+        current_state != expected_state) {
+        return false;
+    }
+    return true;
+}
+
+static bool pool_entity_guid_ready_for_exists(uintptr_t base,
+                                              uintptr_t entity_addr,
+                                              vise::NativeHandle guid,
+                                              uintptr_t slots_ptr,
+                                              size_t slot_index,
+                                              uint32_t expected_state) noexcept {
+    ReadableRegionCache storage_cache{};
+    ReadableRegionCache vtable_cache{};
+    ReadableRegionCache slots_cache{};
+    return pool_entity_guid_ready_for_exists_cached(
+        base, entity_addr, guid, slots_ptr, slot_index, expected_state,
+        storage_cache, vtable_cache, slots_cache);
+}
+
 bool vehicle_spawner_ready() noexcept {
     const uintptr_t base = game_image_base();
     return base != 0u && is_exec_rva(kRvaVehicleCreateSubmit) && is_exec_rva(kRvaEntityToGuid);
@@ -1789,21 +1877,54 @@ int find_spawned_vehicle(const natives::Invoker& inv,
 bool find_nearest_empty_vehicle(const natives::Invoker& inv,
                                 vise::Vec3 player_pos,
                                 float max_distance,
-                                vise::NativeHandle& out_vehicle) noexcept {
+                                vise::NativeHandle& out_vehicle,
+                                vise::NativeHandle tracked,
+                                uint64_t tracked_model) noexcept {
     out_vehicle = {};
-    const uintptr_t base = game_image_base();
-    RawVehiclePool raw{};
-    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !read_raw_vehicle_pool(base, raw)) {
-        return false;
-    }
-
-    std::vector<uint32_t> states(raw.capacity);
-    if (!safe_read_bytes(raw.slots, states.data(), states.size() * sizeof(uint32_t))) {
+    if (!inv.ready() || !finite_vec3(player_pos) || !std::isfinite(max_distance) || max_distance <= 0.0f) {
         return false;
     }
 
     float best_dist = max_distance;
     bool found = false;
+    // The pool can omit add-ons. Revalidate the handle returned by our
+    // successful spawn before considering it alongside native search results.
+    if (tracked_model != 0u && tracked.valid() &&
+        inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, tracked) &&
+        inv.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, tracked) == tracked_model) {
+        const auto pos = inv.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, tracked, true);
+        if (finite_vec3(pos)) {
+            const float dist = std::hypot(pos.x - player_pos.x,
+                                          pos.y - player_pos.y,
+                                          pos.z - player_pos.z);
+            if (std::isfinite(dist) && dist <= best_dist) {
+                bool occupied = false;
+                for (int32_t seat = -1; seat <= 14; ++seat) {
+                    if (inv.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT, tracked, seat).valid()) {
+                        occupied = true;
+                        break;
+                    }
+                }
+                if (!occupied) {
+                    best_dist = dist;
+                    out_vehicle = tracked;
+                    found = true;
+                }
+            }
+        }
+    }
+
+    const uintptr_t base = game_image_base();
+    RawVehiclePool raw{};
+    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !read_raw_vehicle_pool(base, raw)) {
+        return found;
+    }
+
+    std::vector<uint32_t> states(raw.capacity);
+    if (!safe_read_bytes(raw.slots, states.data(), states.size() * sizeof(uint32_t))) {
+        return found;
+    }
+
     for (size_t i = 0; i < states.size(); ++i) {
         if ((states[i] & raw.mask) == raw.mask) {
             continue;
@@ -1882,17 +2003,22 @@ std::vector<vise::NativeHandle> find_nearby_vehicles(const natives::Invoker& inv
         }
         const float safe_max = (std::isfinite(max_distance) && max_distance > 0.5f) ? max_distance : 100.0f;
 
+        ReadableRegionCache storage_cache{};
+        ReadableRegionCache vtable_cache{};
+        ReadableRegionCache slots_cache{};
         for (size_t i = 0u; i < states.size() && out.size() < max_results; ++i) {
             if ((states[i] & raw.mask) == raw.mask) {
                 continue;
             }
             const uintptr_t entity_addr = raw.storage + i * raw.stride;
             uint8_t ent_type = 0u;
-            if (!safe_read(entity_addr + 0x30u, ent_type) || ent_type != 2u) {
+            if (!safe_read_cached(entity_addr + 0x30u, ent_type, storage_cache) || ent_type != 2u) {
                 continue;
             }
             const auto guid = seh_entity_to_guid(base, entity_addr);
-            if (!guid.valid()) {
+            if (!pool_entity_guid_ready_for_exists_cached(
+                    base, entity_addr, guid, raw.slots, i, states[i],
+                    storage_cache, vtable_cache, slots_cache)) {
                 continue;
             }
             if (exclude_vehicle.valid() &&
@@ -2392,16 +2518,19 @@ ModItemIndex read_mod_item_index() noexcept {
     return index;
 }
 
-uintptr_t read_mod_item(const ModItemIndex& index, uint32_t i, ReadableRegionCache& cache) noexcept {
+uintptr_t read_mod_item(const ModItemIndex& index,
+                        uint32_t i,
+                        ReadableRegionCache& offset_cache,
+                        ReadableRegionCache& heap_cache) noexcept {
     uint32_t offset = 0;
     if (!safe_read_bytes_cached(index.offsets + static_cast<uintptr_t>(i) * sizeof(offset),
-                                &offset, sizeof(offset), cache) ||
+                                &offset, sizeof(offset), offset_cache) ||
         offset == 0 || index.heap > std::numeric_limits<uintptr_t>::max() - offset - 0x70u) {
         return 0;
     }
     const uintptr_t item = index.heap + offset;
     uint8_t valid = 0;
-    return safe_read(item + 0x19u, valid) && valid == 1u ? item : 0;
+    return safe_read_cached(item + 0x19u, valid, heap_cache) && valid == 1u ? item : 0;
 }
 
 bool is_body_paint_slot(uint32_t slot) noexcept {
@@ -2424,22 +2553,33 @@ void append_paint(const natives::Invoker& inv, std::vector<PaintModItem>& out, u
 
 namespace {
 
-bool item_has_trait(uintptr_t item, uint32_t trait_id) noexcept {
+bool item_has_trait_cached(uintptr_t item,
+                           uint32_t trait_id,
+                           ReadableRegionCache& item_cache,
+                           ReadableRegionCache& trait_cache) noexcept {
     uint32_t total = 0u;
     uint8_t start = 0u;
     uint8_t id_offset = 0u;
     uintptr_t base = 0u;
-    if (!safe_read(item + 0x2Cu, total) || !safe_read(item + 0x70u, start) ||
-        !safe_read(item + 0x71u, id_offset) || !safe_read(item + 0x50u, base) ||
+    if (!safe_read_cached(item + 0x2Cu, total, item_cache) ||
+        !safe_read_cached(item + 0x70u, start, item_cache) ||
+        !safe_read_cached(item + 0x71u, id_offset, item_cache) ||
+        !safe_read_cached(item + 0x50u, base, item_cache) ||
         base < 0x10000u || total <= start || total - start > 64u) return false;
 
     const uintptr_t traits = base + static_cast<uintptr_t>(id_offset) * sizeof(uint32_t);
     for (uint32_t t = 0; t < total - start; ++t) {
         uint32_t tid = 0u;
-        if (!safe_read(traits + t * sizeof(uint32_t), tid)) return false;
+        if (!safe_read_cached(traits + t * sizeof(uint32_t), tid, trait_cache)) return false;
         if (tid == trait_id) return true;
     }
     return false;
+}
+
+bool item_has_trait(uintptr_t item, uint32_t trait_id) noexcept {
+    ReadableRegionCache item_cache{};
+    ReadableRegionCache trait_cache{};
+    return item_has_trait_cached(item, trait_id, item_cache, trait_cache);
 }
 
 } // namespace
@@ -2493,16 +2633,17 @@ std::vector<uint32_t> read_vehicle_light_groups() {
 std::vector<uint32_t> enumerate_trait_mod_items(uint32_t trait_id) noexcept {
     std::vector<uint32_t> out;
     const auto index = read_mod_item_index();
-    ReadableRegionCache cache{};
-
+    ReadableRegionCache offset_cache{};
+    ReadableRegionCache heap_cache{};
+    ReadableRegionCache trait_cache{};
     try {
         for (uint32_t i = 0; i < index.count; ++i) {
-            const uintptr_t item_ptr = read_mod_item(index, i, cache);
-            if (item_ptr == 0 || !item_has_trait(item_ptr, trait_id)) {
+            const uintptr_t item_ptr = read_mod_item(index, i, offset_cache, heap_cache);
+            if (item_ptr == 0 || !item_has_trait_cached(item_ptr, trait_id, heap_cache, trait_cache)) {
                 continue;
             }
             uint32_t mod_hash = 0u;
-            if (safe_read(item_ptr + 0x20u, mod_hash) && mod_hash != 0u) {
+            if (safe_read_cached(item_ptr + 0x20u, mod_hash, heap_cache) && mod_hash != 0u) {
                 out.push_back(mod_hash);
             }
         }
@@ -2518,17 +2659,19 @@ std::vector<PaintModItem> enumerate_paint_mod_items(const natives::Invoker& inv)
         return out;
     }
     const auto index = read_mod_item_index();
-    ReadableRegionCache cache{};
+    ReadableRegionCache offset_cache{};
+    ReadableRegionCache heap_cache{};
+    ReadableRegionCache meta_cache{};
     try {
         for (uint32_t i = 0; i < index.count; ++i) {
-            const uintptr_t item = read_mod_item(index, i, cache);
+            const uintptr_t item = read_mod_item(index, i, offset_cache, heap_cache);
             uintptr_t metadata = 0;
             uint32_t slot = 0;
             uint32_t hash = 0;
             // Select by the actual slot and let the native validate the paint trait and definition.
-            if (item != 0 && safe_read(item + 0x10u, metadata) && metadata >= 0x10000u &&
-                safe_read(metadata + 0x0Cu, slot) && is_body_paint_slot(slot) &&
-                safe_read(item + 0x20u, hash)) {
+            if (item != 0 && safe_read_cached(item + 0x10u, metadata, heap_cache) && metadata >= 0x10000u &&
+                safe_read_cached(metadata + 0x0Cu, slot, meta_cache) && is_body_paint_slot(slot) &&
+                safe_read_cached(item + 0x20u, hash, heap_cache)) {
                 append_paint(inv, out, slot, hash);
             }
         }
@@ -2543,8 +2686,9 @@ std::vector<PaintModItem> enumerate_vehicle_paint_items(const natives::Invoker& 
     std::vector<PaintModItem> out;
     try {
         for (const uint32_t slot : {kSlotPaint1, kSlotPaint2}) {
-            uintptr_t array = 0;
-            inv.call<void>(natives::hash::GET_MOD_ITEMS_IN_VEHICLE_SLOT, vehicle, slot, &array);
+            alignas(16) uint64_t buf[8]{};
+            inv.call<void>(natives::hash::GET_MOD_ITEMS_IN_VEHICLE_SLOT, vehicle, slot, buf);
+            const uintptr_t array = static_cast<uintptr_t>(buf[0]);
             // The slot native appends packed u32 hashes. The managed array stores count,
             // capacity and stride at +0x08, +0x0C and +0x10, and inline data at +0x28.
             uint32_t header[3]{};
@@ -2968,7 +3112,8 @@ int find_spawned_ped(const natives::Invoker& inv,
             continue;
         }
         const auto guid = seh_entity_to_guid(base, ped_addr);
-        if (!guid.valid() || !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
+        if (!pool_entity_guid_ready_for_exists(base, ped_addr, guid, raw.slots, i, after[i]) ||
+            !inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, guid)) {
             continue;
         }
         const auto pos = inv.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, guid, true);
@@ -3012,13 +3157,19 @@ std::vector<NearbyPedEntry> find_nearby_peds(const natives::Invoker& inv,
         }
         const float safe_max = (std::isfinite(max_distance) && max_distance > 1.0f) ? max_distance : 120.0f;
 
+        ReadableRegionCache storage_cache{};
+        ReadableRegionCache vtable_cache{};
+        ReadableRegionCache slots_cache{};
+        ReadableRegionCache arch_cache{};
         for (size_t i = 0u; i < states.size(); ++i) {
             if ((states[i] & raw.mask) != raw.mask) {
                 continue;
             }
             const uintptr_t ped_addr = raw.storage + i * raw.stride;
             const auto guid = seh_entity_to_guid(base, ped_addr);
-            if (!guid.valid()) {
+            if (!pool_entity_guid_ready_for_exists_cached(
+                    base, ped_addr, guid, raw.slots, i, states[i],
+                    storage_cache, vtable_cache, slots_cache)) {
                 continue;
             }
             if (guid.lo == player_ped.lo && guid.hi == player_ped.hi) {
@@ -3040,8 +3191,8 @@ std::vector<NearbyPedEntry> find_nearby_peds(const natives::Invoker& inv,
 
             uint64_t model64 = 0u;
             uintptr_t archetype = 0u;
-            if (safe_read(ped_addr + 0x20u, archetype) && archetype >= 0x10000u) {
-                (void)safe_read(archetype + 0x60u, model64);
+            if (safe_read_cached(ped_addr + 0x20u, archetype, storage_cache) && archetype >= 0x10000u) {
+                (void)safe_read_cached(archetype + 0x60u, model64, arch_cache);
             }
             if (model64 == 0u) {
                 model64 = inv.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, guid);
@@ -3729,6 +3880,330 @@ uint32_t find_script_task_token_diag(uintptr_t base,
     return 0u;
 }
 
+constexpr uintptr_t kSharedRuntimeProgramBases[] = {0x550000000ull, 0x548000000ull};
+
+bool looks_like_script_program(uintptr_t prog) noexcept {
+    if (prog < 0x10000u || !is_readable_region(prog, 0x150u)) {
+        return false;
+    }
+    uint32_t count = 0u;
+    uintptr_t tab = 0u;
+    if (!safe_read(prog + 0x144u, count) || count == 0u || count > 512u ||
+        !safe_read(prog + 0x148u, tab) || tab < 0x10000u ||
+        !is_readable_region(tab, 24u)) {
+        return false;
+    }
+    return true;
+}
+
+// Full-pass task token scan for any script program (current or lent), cached including misses.
+uint32_t scan_program_task_token(uintptr_t prog, uint64_t type_hash) noexcept {
+    if (prog < 0x10000u || type_hash == 0u) {
+        return 0u;
+    }
+    struct TokenEntry {
+        uintptr_t prog = 0u;
+        uint64_t hash = 0u;
+        uint32_t token = 0u;
+    };
+    static std::vector<TokenEntry> s_known;
+    for (const auto& entry : s_known) {
+        if (entry.prog == prog && entry.hash == type_hash) {
+            return entry.token;
+        }
+    }
+
+    uintptr_t tab = 0u;
+    uint32_t count = 0u;
+    if (!safe_read(prog + 0x148u, tab) || tab < 0x10000u ||
+        !safe_read(prog + 0x144u, count) || count == 0u || count > 64u) {
+        return 0u;
+    }
+
+    ReadableRegionCache region_cache{};
+    constexpr uint32_t kRecStride = 136u;
+    constexpr uint32_t kBatchCount = 128u;
+    static std::array<uint8_t, kBatchCount * kRecStride> buf{};
+    uint32_t found = 0u;
+
+    for (uint32_t i = 0u; i < count && i < 64u && found == 0u; ++i) {
+        struct TypeRangeEntry {
+            uintptr_t mod;
+            uint64_t reserved;
+            uint32_t base_token;
+            uint32_t end_token;
+        };
+        static_assert(sizeof(TypeRangeEntry) == 24u);
+
+        TypeRangeEntry e{};
+        if (!safe_read_bytes_cached(tab + static_cast<uintptr_t>(i) * sizeof(TypeRangeEntry),
+                                    &e, sizeof(e), region_cache) ||
+            e.mod < 0x10000u || e.end_token <= e.base_token ||
+            (e.end_token - e.base_token) > 200000u) {
+            continue;
+        }
+        uintptr_t recs = 0u;
+        if (!safe_read_bytes_cached(e.mod + 0x30u, &recs, sizeof(recs), region_cache) ||
+            recs < 0x10000u) {
+            continue;
+        }
+        for (uint32_t first = e.base_token; first < e.end_token && found == 0u; first += kBatchCount) {
+            const uint32_t n = std::min<uint32_t>(kBatchCount, e.end_token - first);
+            const uintptr_t blk =
+                recs + static_cast<uintptr_t>(first - e.base_token) * static_cast<uintptr_t>(kRecStride);
+            if (!safe_read_bytes_cached(blk, buf.data(), static_cast<size_t>(n) * kRecStride, region_cache)) {
+                break;
+            }
+            for (uint32_t t = 0u; t < n; ++t) {
+                uint64_t h = 0u;
+                std::memcpy(&h, buf.data() + static_cast<size_t>(t) * kRecStride + 0x10u, sizeof(h));
+                if (h == type_hash) {
+                    found = first + t;
+                    break;
+                }
+            }
+        }
+    }
+
+    try {
+        if (s_known.size() > 256u) {
+            s_known.clear();
+        }
+        s_known.push_back(TokenEntry{prog, type_hash, found});
+    } catch (...) {
+    }
+    return found;
+}
+
+// Find an imported or shared runtime script program that owns a token for `type_hash`.
+uintptr_t find_lender_program(uintptr_t prog, uint64_t type_hash) noexcept {
+    if (prog < 0x10000u || type_hash == 0u) {
+        return 0u;
+    }
+    struct LenderEntry {
+        uintptr_t prog = 0u;
+        uint64_t hash = 0u;
+        uintptr_t lender = 0u;
+    };
+    static std::vector<LenderEntry> s_known;
+    for (const auto& entry : s_known) {
+        if (entry.prog == prog && entry.hash == type_hash) {
+            return entry.lender;
+        }
+    }
+
+    uintptr_t found = 0u;
+    try {
+        std::vector<uintptr_t> seen{prog};
+        std::vector<uintptr_t> queue{prog};
+        for (size_t qi = 0u; qi < queue.size() && qi < 64u && found == 0u; ++qi) {
+            const uintptr_t at = queue[qi];
+            uintptr_t tab = 0u;
+            uint32_t count = 0u;
+            if (!safe_read(at + 0x148u, tab) || tab < 0x10000u ||
+                !safe_read(at + 0x144u, count) || count == 0u) {
+                continue;
+            }
+            const uint32_t limit = std::min<uint32_t>(count, 512u);
+            for (uint32_t i = 0u; i < limit && found == 0u; ++i) {
+                const uintptr_t entry_addr = tab + static_cast<uintptr_t>(i) * 24u;
+                if (!is_readable_region(entry_addr, 24u)) {
+                    break;
+                }
+                uintptr_t imp = 0u;
+                if (!safe_read(entry_addr, imp) || imp < 0x10000u) {
+                    continue;
+                }
+                if (std::find(seen.begin(), seen.end(), imp) != seen.end() ||
+                    !looks_like_script_program(imp)) {
+                    continue;
+                }
+                seen.push_back(imp);
+                if (scan_program_task_token(imp, type_hash) != 0u) {
+                    found = imp;
+                } else {
+                    queue.push_back(imp);
+                }
+            }
+        }
+    } catch (...) {
+    }
+
+    if (found == 0u) {
+        for (const uintptr_t candidate : kSharedRuntimeProgramBases) {
+            if (candidate != prog && looks_like_script_program(candidate) &&
+                scan_program_task_token(candidate, type_hash) != 0u) {
+                found = candidate;
+                break;
+            }
+        }
+    }
+
+    try {
+        if (s_known.size() > 64u) {
+            s_known.clear();
+        }
+        s_known.push_back(LenderEntry{prog, type_hash, found});
+    } catch (...) {
+    }
+    return found;
+}
+
+// Temporarily lends another script program to the active thread for one async create native call
+// when the current thread's program does not import the required task type. Restores immediately.
+struct ProgramLend {
+    uintptr_t patch_addr = 0u;
+    uint64_t original_value = 0u;
+
+    struct LendPath {
+        int32_t first = -1;
+        int32_t second = -1;
+    };
+
+    bool begin(uintptr_t base, int32_t slot, uintptr_t lender, std::string* out_reason) noexcept {
+        if (lender < 0x10000u || slot < 0 || base == 0u) {
+            assign_diag_reason(out_reason, "lend_invalid_args");
+            return false;
+        }
+        const uintptr_t blk = read_tls_block(slot);
+        uintptr_t ctx = 0u;
+        if (blk == 0u || !safe_read(blk + 0x1478u, ctx) || ctx < 0x10000u) {
+            assign_diag_reason(out_reason, "lend_no_ctx");
+            return false;
+        }
+        const uintptr_t getter = script_program_getter(base, ctx);
+        if (getter == 0u) {
+            assign_diag_reason(out_reason, "lend_no_fn4");
+            return false;
+        }
+        auto ask = [&]() noexcept -> uintptr_t { return seh_call_program_getter(getter, ctx); };
+        const uintptr_t own = ask();
+        if (own < 0x10000u) {
+            assign_diag_reason(out_reason, "lend_no_own_prog");
+            return false;
+        }
+        if (own == lender) {
+            return true;
+        }
+
+        auto try_at = [&](uintptr_t addr) noexcept -> bool {
+            uint64_t cur = 0u;
+            if (!safe_read(addr, cur) || cur != static_cast<uint64_t>(own)) {
+                return false;
+            }
+            if (!seh_write_u64(addr, static_cast<uint64_t>(lender))) {
+                return false;
+            }
+            if (ask() == lender) {
+                patch_addr = addr;
+                original_value = cur;
+                return true;
+            }
+            (void)seh_write_u64(addr, cur);
+            return false;
+        };
+
+        auto candidate_block = [&](int32_t off) noexcept -> uintptr_t {
+            uintptr_t p = 0u;
+            if (!safe_read(ctx + static_cast<uintptr_t>(off), p) || p < 0x10000u) {
+                return 0u;
+            }
+            if (p == ctx || p == own || (p >= base && p < base + kScarlettImageSize) ||
+                !is_readable_region(p, 0x100u) || looks_like_script_program(p)) {
+                return 0u;
+            }
+            return p;
+        };
+
+        static LendPath s_cached_path{};
+        if (s_cached_path.first >= 0) {
+            if (s_cached_path.second < 0) {
+                if (try_at(ctx + static_cast<uintptr_t>(s_cached_path.first))) {
+                    return true;
+                }
+            } else {
+                const uintptr_t p = candidate_block(s_cached_path.first);
+                if (p != 0u && try_at(p + static_cast<uintptr_t>(s_cached_path.second))) {
+                    return true;
+                }
+            }
+        }
+
+        // Check VM current frame pointer ([ctx+0x48]) first, then remaining thread pointers.
+        auto probe_block = [&](int32_t first_off) noexcept -> bool {
+            const uintptr_t p = candidate_block(first_off);
+            if (p == 0u) {
+                return false;
+            }
+            for (int32_t second_off = 0; second_off < 0x100; second_off += 8) {
+                if (try_at(p + static_cast<uintptr_t>(second_off))) {
+                    s_cached_path = LendPath{first_off, second_off};
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (probe_block(0x48)) {
+            return true;
+        }
+        for (int32_t off = 8; off < 0x100; off += 8) {
+            if (off != 0x48 && probe_block(off)) {
+                return true;
+            }
+        }
+        for (int32_t off = 8; off < 0x400; off += 8) {
+            if (try_at(ctx + static_cast<uintptr_t>(off))) {
+                s_cached_path = LendPath{off, -1};
+                return true;
+            }
+        }
+
+        assign_diag_reason(out_reason, "lend_slot_not_found");
+        return false;
+    }
+
+    ~ProgramLend() noexcept {
+        if (patch_addr != 0u) {
+            (void)seh_write_u64(patch_addr, original_value);
+        }
+    }
+};
+
+uint32_t resolve_task_token_or_lender(uintptr_t base,
+                                      uint64_t type_hash,
+                                      int32_t& out_slot,
+                                      uintptr_t& out_prog,
+                                      uint32_t& out_ranges,
+                                      uintptr_t& out_lender) noexcept {
+    out_slot = -1;
+    out_prog = 0u;
+    out_ranges = 0u;
+    out_lender = 0u;
+    if (base == 0u || type_hash == 0u) {
+        return 0u;
+    }
+    const uintptr_t prog = find_current_script_program(base, out_slot);
+    out_prog = prog;
+    if (prog == 0u) {
+        return 0u;
+    }
+    (void)safe_read(prog + 0x144u, out_ranges);
+    uint32_t token = scan_program_task_token(prog, type_hash);
+    if (token != 0u) {
+        return token;
+    }
+    const uintptr_t lender = find_lender_program(prog, type_hash);
+    if (lender != 0u) {
+        token = scan_program_task_token(lender, type_hash);
+        if (token != 0u) {
+            out_lender = lender;
+            return token;
+        }
+    }
+    return 0u;
+}
+
 void format_no_token_reason(std::string* out_reason,
                             int32_t slot,
                             uintptr_t prog,
@@ -3812,7 +4287,7 @@ bool pin_async_entity_task(uintptr_t base, uintptr_t task, int32_t slot,
     }
     out_task.active = true;
     out_task.strong_handle = strong;
-    out_task.tls_slot = (slot >= 0) ? slot : g_cached_tls_slot.load(std::memory_order_acquire);
+    out_task.tls_slot = (slot >= 0) ? slot : title_tls_slot(base);
     return true;
 }
 
@@ -3842,14 +4317,24 @@ bool submit_vehicle_create_task(const natives::Invoker& inv,
     int32_t slot = -1;
     uintptr_t prog = 0u;
     uint32_t ranges = 0u;
-    const uint32_t token = find_script_task_token_diag(base, kVehicleTaskTypeHash, slot, prog, ranges);
+    uintptr_t lender = 0u;
+    const uint32_t token =
+        resolve_task_token_or_lender(base, kVehicleTaskTypeHash, slot, prog, ranges, lender);
     if (token == 0u) {
         format_no_token_reason(out_reason, slot, prog, ranges);
         return false;
     }
 
     auto call = make_vehicle_create_task_call(model, pos, heading_rad, token);
-    if (!inv.call_raw(natives::hash::CREATE_VEHICLE_ASYNC, call)) {
+    bool called = false;
+    {
+        ProgramLend lend{};
+        if (lender != 0u && !lend.begin(base, slot, lender, out_reason)) {
+            return false;
+        }
+        called = inv.call_raw(natives::hash::CREATE_VEHICLE_ASYNC, call);
+    }
+    if (!called) {
         assign_diag_reason(out_reason, "native_call_failed");
         return false;
     }
@@ -3876,15 +4361,25 @@ bool submit_weapon_object_task(const natives::Invoker& inv, uint32_t key,
     int32_t slot = -1;
     uintptr_t program = 0u;
     uint32_t ranges = 0u;
+    uintptr_t lender = 0u;
     // The standalone weapon callback (0x04AB7510 / 0x04AB8120) writes the
     // same entity result as the object spawner through 0x01F7B090.
-    const auto token = find_script_task_token_diag(base, kObjectTaskTypeHash, slot, program, ranges);
+    const auto token =
+        resolve_task_token_or_lender(base, kObjectTaskTypeHash, slot, program, ranges, lender);
     if (token == 0u) {
         return false;
     }
 
     auto call = make_weapon_object_task_call(key, pos, heading_rad, token);
-    if (!inv.call_raw(vise::natives::WEAPON::_CREATE_WEAPON_OBJECT_ASYNC, call) ||
+    bool called = false;
+    {
+        ProgramLend lend{};
+        if (lender != 0u && !lend.begin(base, slot, lender, nullptr)) {
+            return false;
+        }
+        called = inv.call_raw(vise::natives::WEAPON::_CREATE_WEAPON_OBJECT_ASYNC, call);
+    }
+    if (!called ||
         !pin_async_entity_task(base, static_cast<uintptr_t>(call.return_u64()), slot, out_task, nullptr)) {
         return false;
     }
@@ -3924,7 +4419,9 @@ bool submit_ped_create_task(const natives::Invoker& inv,
     int32_t slot = -1;
     uintptr_t prog = 0u;
     uint32_t ranges = 0u;
-    const uint32_t ped_token = find_script_task_token_diag(base, kPedTaskTypeHash, slot, prog, ranges);
+    uintptr_t lender = 0u;
+    const uint32_t ped_token =
+        resolve_task_token_or_lender(base, kPedTaskTypeHash, slot, prog, ranges, lender);
     if (ped_token == 0u) {
         format_no_token_reason(out_reason, slot, prog, ranges);
         return false;
@@ -3947,7 +4444,15 @@ bool submit_ped_create_task(const natives::Invoker& inv,
     nc.push_u64(0u);
     nc.push_u64(static_cast<uint64_t>(ped_token));
 
-    if (!inv.call_raw(natives::hash::CREATE_PED_OUTFIT_VARIANT, nc)) {
+    bool called = false;
+    {
+        ProgramLend lend{};
+        if (lender != 0u && !lend.begin(base, slot, lender, out_reason)) {
+            return false;
+        }
+        called = inv.call_raw(natives::hash::CREATE_PED_OUTFIT_VARIANT, nc);
+    }
+    if (!called) {
         assign_diag_reason(out_reason, "native_call_failed");
         return false;
     }
@@ -3988,7 +4493,9 @@ bool submit_object_create_task(const natives::Invoker& inv,
     int32_t slot = -1;
     uintptr_t prog = 0u;
     uint32_t ranges = 0u;
-    const uint32_t obj_token = find_script_task_token_diag(base, kObjectTaskTypeHash, slot, prog, ranges);
+    uintptr_t lender = 0u;
+    const uint32_t obj_token =
+        resolve_task_token_or_lender(base, kObjectTaskTypeHash, slot, prog, ranges, lender);
     if (obj_token == 0u) {
         format_no_token_reason(out_reason, slot, prog, ranges);
         return false;
@@ -4008,7 +4515,15 @@ bool submit_object_create_task(const natives::Invoker& inv,
     nc.push_u64(0u);
     nc.push_u64(static_cast<uint64_t>(obj_token));
 
-    if (!inv.call_raw(natives::hash::CREATE_OBJECT_NO_OFFSET, nc)) {
+    bool called = false;
+    {
+        ProgramLend lend{};
+        if (lender != 0u && !lend.begin(base, slot, lender, out_reason)) {
+            return false;
+        }
+        called = inv.call_raw(natives::hash::CREATE_OBJECT_NO_OFFSET, nc);
+    }
+    if (!called) {
         assign_diag_reason(out_reason, "native_call_failed");
         return false;
     }
@@ -4030,7 +4545,7 @@ bool submit_object_create_task(const natives::Invoker& inv,
     out_task.active = true;
     out_task.is_item_task = false;
     out_task.strong_handle = strong;
-    out_task.tls_slot = (slot >= 0) ? slot : g_cached_tls_slot.load(std::memory_order_acquire);
+    out_task.tls_slot = (slot >= 0) ? slot : title_tls_slot(base);
     out_task.frames_polled = 0;
     out_task.max_frames = 300;
     return true;
@@ -4109,7 +4624,7 @@ bool submit_give_item_task_impl(const natives::Invoker& inv,
     out_task.active = true;
     out_task.is_item_task = true;
     out_task.strong_handle = strong; // If 0, poll_async_entity_task completes cleanly on next tick
-    out_task.tls_slot = (slot >= 0) ? slot : g_cached_tls_slot.load(std::memory_order_acquire);
+    out_task.tls_slot = (slot >= 0) ? slot : title_tls_slot(base);
     out_task.frames_polled = 0;
     out_task.max_frames = 90;
     return true;
@@ -5075,6 +5590,45 @@ bool clear_story_outfit_overrides(const natives::Invoker& inv,
         return false;
     }
     return clear_story_outfit_overrides_for_ped(inv, ped, char_hash);
+}
+
+bool read_live_ped_outfit_items(const natives::Invoker& inv,
+                                vise::NativeHandle ped,
+                                std::vector<uint32_t>& out_items) {
+    out_items.clear();
+    if (!inv.ready() || !ped.valid() || game_image_base() == 0u) {
+        return false;
+    }
+    if (!inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, ped)) {
+        return false;
+    }
+    const uint32_t coll = inv.call<uint32_t>(natives::hash::REQUEST_OUTFIT_COLLECTION);
+    if (!natives::is_valid_outfit_collection(coll)) {
+        return false;
+    }
+    bool ok = false;
+    if (inv.call<bool>(natives::hash::COPY_PED_OUTFIT_TO_COLLECTION, ped, coll)) {
+        CollectionView view{};
+        if (read_collection_pairs(coll, view)) {
+            ok = true;
+            const uint32_t n = view.count;
+            if (n > 0u) {
+                alignas(8) uint8_t pair_buf[64u * 8u]{};
+                if (safe_read_bytes(view.pairs, pair_buf, static_cast<size_t>(n) * 8u)) {
+                    out_items.reserve(n);
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        uint32_t item_hash = 0u;
+                        std::memcpy(&item_hash, pair_buf + static_cast<size_t>(i) * 8u, sizeof(item_hash));
+                        if (item_hash != 0u) {
+                            out_items.push_back(item_hash);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    inv.call<void>(natives::hash::RELEASE_OUTFIT_COLLECTION, coll);
+    return ok;
 }
 
 bool remove_ped_metaped_categories(const natives::Invoker& inv,

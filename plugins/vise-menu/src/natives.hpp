@@ -131,6 +131,10 @@ inline constexpr uint32_t kSetEntityHeadingArgCells          = 3u; // guid (2) +
 inline constexpr uint32_t kSetEntityHeadingRetCells          = 0u;
 inline constexpr uint64_t GET_ENTITY_VELOCITY                = 0x27306B56B7FA2D4EULL; // (Entity, i32) -> Vec3 (3 -> 2)
 inline constexpr uint64_t GET_ENTITY_MODEL                   = 0x6DEF2C9A2589560CULL; // (Entity) -> u64 (2 -> 1)
+inline constexpr uint64_t DOES_ENTITY_BELONG_TO_THIS_SCRIPT  = 0x341ECCCD9DD4E67FULL; // (Entity) -> b (2 -> 1)
+inline constexpr uint64_t GET_ENTITY_BONE_INDEX_BY_NAME      = 0x3893EDB145357016ULL; // (Entity, u32 boneName) -> i32 (3 -> 1)
+inline constexpr uint64_t GET_WORLD_POSITION_OF_ENTITY_BONE  = 0xCB97E35A7D305AF1ULL; // (Entity, i32 bone) -> Vec3 (3 -> 2)
+inline constexpr uint64_t GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS = 0xD3651963B68394E5ULL; // (Entity, Vec3) -> Vec3 (4 -> 2)
 inline constexpr uint64_t ATTACH_ENTITY_TO_ENTITY            = 0x54F86920946442C7ULL; // (Entity, Entity, i32 bone, Vec3 pos, Vec3 rotRad, b, b, b, b, i32 rotOrder) -> void (14 -> 0, RADIANS!)
 inline constexpr uint64_t DETACH_ENTITY                      = 0x4071352C9B321629ULL; // (Entity, b dynamic, b collision) -> void (4 -> 0)
 inline constexpr uint64_t SET_PLAYER_CONTROL                 = 0xD9EE36D7A7D55161ULL; // (i32 playerIndex, b bHasControl, i32 flags) -> void (3 -> 0)
@@ -268,12 +272,13 @@ inline constexpr uint64_t KNOCK_OFF_PED_PROP                 = 0xC99EA0B790287E9
 inline constexpr uint64_t RESET_ALL_PED_PROPS_VISIBILITY     = 0xCAFC7CEBDD4BECF4ULL; // (Ped) -> void (2 -> 0)
 
 // Binary-verified 1.0.2.1 Object Spawner (OBJECT::)
-// NOTE: CREATE_OBJECT (10 cells) & CREATE_OBJECT_NO_OFFSET (11 cells) have MANDATORY UNREAD padding at +0x28 (cell 5),
-//       require active scrThread TLS, require scriptResourceId = 0 (NEVER -1!), and return u64 async task handle!
+// NOTE: CREATE_OBJECT_NO_OFFSET (0xB5D931480F975EE7, 11 cells) has mandatory unread pad at cell 5 (+0x28),
+//       requires active scrThread TLS, takes the calling script program's task-type token in cell 10
+//       (hash 0x5A67CA801EB43EC7; passing 0 faults inside 0x0192D41A), and returns an async task pointer.
 // NOTE: GET_CLOSEST_OBJECT_OF_TYPE (6 cells) has MANDATORY UNREAD padding at +0x20 (cell 4)!
 // NOTE: DELETE_OBJECT zeroes 16 bytes via vmovups — always pass alignas(16) AlignedHandle*!
-inline constexpr uint64_t CREATE_OBJECT                      = 0x62D7F2A8EC299D67ULL; // (u64 model64, Vec3, b net, b host, u64 pad0, b forceObj, u32 flags, u64 cb0, i32 resId0) -> u64 (10 -> 1)
-inline constexpr uint64_t CREATE_OBJECT_NO_OFFSET            = 0xB5D931480F975EE7ULL; // (u64 model64, Vec3, b net, b host, u64 pad0, b dyn, b forceObj, u32 flags, u64 cb0, i32 resId0) -> u64 (11 -> 1)
+inline constexpr uint64_t CREATE_OBJECT                      = 0x62D7F2A8EC299D67ULL; // (u64 model64, Vec3, b net, b host, u64 pad0, b forceObj, u32 flags, u64 cb0, u32 taskTok) -> u64 (10 -> 1)
+inline constexpr uint64_t CREATE_OBJECT_NO_OFFSET            = 0xB5D931480F975EE7ULL; // (u64 model64, Vec3, b net, b host, u64 pad0, b dyn, b forceObj, u32 flags, u64 cb0, u32 taskTok) -> u64 (11 -> 1)
 inline constexpr uint64_t DELETE_OBJECT                      = 0x78DD3D9C6CE6EBD9ULL; // (AlignedHandle*) -> void (1 -> 0, zeroes 16B!)
 inline constexpr uint64_t PLACE_OBJECT_ON_GROUND_PROPERLY    = 0x11DF055CA757AF15ULL; // (Object, b p1, b p2) -> b (4 -> 1)
 inline constexpr uint64_t GET_CLOSEST_OBJECT_OF_TYPE         = 0xB6C9BC961EBC05DDULL; // (Vec3, f32 rad, u64 model64, u64 pad0, b mission) -> Object (6 -> 2)
@@ -377,6 +382,7 @@ inline constexpr uint64_t LOWER_CONVERTIBLE_ROOF             = 0x2B04D92D74EB602
 inline constexpr uint64_t RAISE_CONVERTIBLE_ROOF             = 0x7B979FB614C5499EULL; // (Vehicle, b instantly) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS = 0xFD75FA0D36FC7AA1ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t DELETE_VEHICLE                     = 0x73B58F071DF56F62ULL; // (AlignedHandle*) -> void (1 -> 0, zeroes 16B!)
+inline constexpr uint64_t GET_CLOSEST_VEHICLE                = 0xC9BAE7E4AD0BA2FCULL; // (Vec3, f32 radius, u64 model, i32 flags) -> Vehicle (5 -> 2)
 
 // Weapons & Fire
 inline constexpr uint64_t IS_WEAPON_VALID                    = 0xA30CCB4C6C838EE9ULL; // (u32) -> b (1 -> 1)
@@ -407,10 +413,10 @@ inline constexpr uint64_t SET_LONGARM_CARRY_LIMIT                = 0x8534B36C684
 inline constexpr uint64_t RESET_LONGARM_CARRY_LIMIT              = 0xE099B0504524EC04ULL; // (i32 invId) -> b (1 -> 1)
 
 // Streaming & Models
-inline constexpr uint64_t REQUEST_MODEL                      = 0x9DB903CF05D701C5ULL; // (u64) -> void (1 -> 0)
-inline constexpr uint64_t HAS_MODEL_LOADED                   = 0x622A2E49ED7C4747ULL; // (u64) -> b (1 -> 1)
+inline constexpr uint64_t REQUEST_MODEL                      = 0x9DB903CF05D701C5ULL; // (u64, b p1=false) -> void (2 -> 0)
+inline constexpr uint64_t HAS_MODEL_LOADED                   = 0x622A2E49ED7C4747ULL; // (u64) -> b low byte (1 -> 1)
 inline constexpr uint64_t SET_MODEL_AS_NO_LONGER_NEEDED      = 0xD742B065B5269106ULL; // (u64) -> void (1 -> 0)
-inline constexpr uint64_t IS_MODEL_VALID                     = 0xF848F103C6D37271ULL; // (u64) -> b (1 -> 1)
+inline constexpr uint64_t IS_MODEL_VALID                     = 0xF848F103C6D37271ULL; // (u64) -> b low byte (1 -> 1)
 inline constexpr uint64_t IS_MODEL_A_PED                     = 0x292E82253C0F6216ULL; // (u64) -> b (1 -> 1)
 inline constexpr uint64_t IS_MODEL_A_VEHICLE                 = 0xD21824F5CAB09D98ULL; // (u64) -> b (1 -> 1)
 inline constexpr uint64_t IS_THIS_MODEL_AN_OBJECT            = 0xF3059961D8B11E46ULL; // (u64) -> b (1 -> 1)

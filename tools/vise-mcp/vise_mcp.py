@@ -328,6 +328,9 @@ class DevBridgeClient:
     def reload(self) -> dict[str, Any]:
         return self._request_json("POST", "/v1/reload", json_body={})
 
+    def menu_state(self) -> dict[str, Any]:
+        return self._request_json("GET", "/v1/menu")
+
     def eval(self, code: str, *, timeout_ms: int = 2000) -> dict[str, Any]:
         if not isinstance(code, str) or not code.strip():
             raise ValueError("Luau 'code' must be a non-empty string.")
@@ -960,6 +963,35 @@ def format_scripts(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_menu_state(data: dict[str, Any]) -> str:
+    hp = data.get("hover_preview") or {}
+    wd = data.get("wardrobe") or {}
+    items = wd.get("outfit_items") or []
+    lines = [
+        f"VISE Menu: open={data.get('menu_open')} page='{data.get('current_page', '')}' "
+        f"search={data.get('search_active')} live_previews={data.get('live_hover_previews')} "
+        f"ticks={data.get('script_ticks', 0)}",
+        f"  HoverPreview: kind={hp.get('kind')} target={hp.get('target_hash')} "
+        f"var={hp.get('target_variant')} phase={hp.get('phase')} activated={hp.get('activated')}",
+        f"    appearance={hp.get('appearance_collection')} changed={hp.get('appearance_changed')} "
+        f"release_after={hp.get('release_after_restore')} reapply_pending={hp.get('restore_reapply_pending')} "
+        f"deferred={hp.get('deferred_collections', 0)}",
+        f"    counts: previews={hp.get('preview_count', 0)} restores={hp.get('restore_count', 0)} "
+        f"strips={hp.get('strip_count', 0)} reapplies={hp.get('reapply_count', 0)}",
+        f"  Wardrobe: ped_valid={wd.get('ped_valid')} protag={wd.get('protagonist_hash')} "
+        f"outfit_read_ok={wd.get('outfit_read_ok')} items={len(items)}",
+    ]
+    for it in items[:20]:
+        if isinstance(it, dict):
+            name = it.get("name") or "(unnamed)"
+            cat = it.get("category_idx")
+            cat_s = f" cat={cat}" if cat is not None else ""
+            lines.append(f"    - {it.get('hash')} {name}{cat_s}")
+    if len(items) > 20:
+        lines.append(f"    ... +{len(items) - 20} more")
+    return "\n".join(lines)
+
+
 def format_eval(data: dict[str, Any]) -> str:
     ok = bool(data.get("ok", False))
     elapsed = data.get("elapsed_ms", 0)
@@ -1036,6 +1068,465 @@ def format_crash_report(report: dict[str, Any]) -> str:
             lines.extend(tail[-25:])
 
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Offline catalog search (checked-in headers + native map)
+# ---------------------------------------------------------------------------
+
+ASSET_CATEGORIES = ("wardrobe", "vehicle", "ped", "weapon", "prop", "anim", "natives")
+SEARCH_LIMIT_MIN = 1
+SEARCH_LIMIT_MAX = 100
+SEARCH_LIMIT_DEFAULT = 25
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_ASSET_CACHE: Optional[dict[str, list[dict[str, Any]]]] = None
+
+_CSTRING_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+_WARDROBE_ITEM_RE = re.compile(
+    r"\{\s*(0x[0-9A-Fa-f]+)u\s*,\s*(\d+)u\s*,\s*(\d+)u\s*,\s*(\d+)u\s*,\s*(\d+)u\s*\}"
+)
+_PROP_GROUP_RE = re.compile(
+    r'\{\s*"((?:\\.|[^"\\])*)"\s*,\s*(\d+)u\s*,\s*(\d+)u\s*\}'
+)
+_PROP_RE = re.compile(
+    r'\{\s*(0x[0-9A-Fa-f]+)ULL\s*,\s*"((?:\\.|[^"\\])*)"\s*,\s*"((?:\\.|[^"\\])*)"\s*\}'
+)
+_VARIANT_RE = re.compile(
+    r'\{\s*"((?:\\.|[^"\\])*)"\s*,\s*(0x[0-9A-Fa-f]+)u\s*\}'
+)
+_WEAPON_RE = re.compile(
+    r'\{\s*(0x[0-9A-Fa-f]+)u\s*,\s*"((?:\\.|[^"\\])*)"\s*,\s*"((?:\\.|[^"\\])*)"\s*,\s*(\d+)u\s*\}'
+)
+_VEHICLE_RE = re.compile(
+    r'\{\s*"((?:\\.|[^"\\])*)"\s*,\s*"((?:\\.|[^"\\])*)"\s*,\s*"((?:\\.|[^"\\])*)"\s*,\s*'
+    r"(0x[0-9A-Fa-f]+)ULL\s*,\s*(true|false)\s*\}"
+)
+_PED_CAT_RE = re.compile(
+    r'\{\s*"((?:\\.|[^"\\])*)"\s*,\s*(\d+)u\s*,\s*(\d+)u\s*\}'
+)
+_PED_RE = re.compile(
+    r'\{\s*"((?:\\.|[^"\\])*)"\s*,\s*(\d+)u\s*,\s*(0x[0-9A-Fa-f]+)ULL'
+    r'(?:\s*,\s*"((?:\\.|[^"\\])*)")?\s*\}'
+)
+_ANIM_RE = re.compile(
+    r'\{\s*"((?:\\.|[^"\\])*)"\s*,\s*"((?:\\.|[^"\\])*)"\s*,\s*"((?:\\.|[^"\\])*)"\s*,\s*'
+    r'"((?:\\.|[^"\\])*)"\s*,\s*(0x[0-9A-Fa-f]+)u\s*,\s*"((?:\\.|[^"\\])*)"\s*\}'
+)
+
+
+def _unescape_c_string(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        if text[i] != "\\" or i + 1 >= len(text):
+            out.append(text[i])
+            i += 1
+            continue
+        nxt = text[i + 1]
+        mapped = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", '"': '"', "'": "'"}.get(nxt)
+        if mapped is not None:
+            out.append(mapped)
+            i += 2
+            continue
+        if nxt == "x" and i + 3 < len(text):
+            try:
+                out.append(chr(int(text[i + 2 : i + 4], 16)))
+                i += 4
+                continue
+            except ValueError:
+                pass
+        out.append(nxt)
+        i += 2
+    return "".join(out)
+
+
+def _strip_cpp_comments(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    in_str = False
+    esc = False
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_initializer(text: str, marker: str) -> str:
+    idx = text.find(marker)
+    if idx < 0:
+        raise ValueError(f"catalog marker missing: {marker}")
+    start = text.find("{", idx)
+    if start < 0:
+        raise ValueError(f"catalog initializer missing: {marker}")
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1 : i]
+    raise ValueError(f"catalog initializer not closed: {marker}")
+
+
+def _read_catalog(path: pathlib.Path) -> str:
+    if not path.is_file():
+        raise ValueError(f"catalog file missing: {path}")
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _fmt_hash(value: int, bits: int) -> str:
+    width = 8 if bits <= 32 else 16
+    mask = (1 << (width * 4)) - 1
+    return f"0x{value & mask:0{width}X}"
+
+
+def _parse_hash(token: str) -> int:
+    return int(token, 16)
+
+
+def _c_strings(block: str) -> list[str]:
+    return [_unescape_c_string(m.group(1)) for m in _CSTRING_RE.finditer(block)]
+
+
+def _row(category: str, name: str, hash_text: str, extra: dict[str, Any]) -> dict[str, Any]:
+    public_extra = {key: value for key, value in extra.items() if value not in ("", None)}
+    parts = [name, hash_text]
+    if hash_text.lower().startswith("0x"):
+        parts.append(hash_text[2:])
+    for value in public_extra.values():
+        if isinstance(value, str):
+            parts.append(value)
+    blob = "\n".join(parts).lower()
+    return {
+        "category": category,
+        "name": name,
+        "hash": hash_text,
+        "extra": public_extra,
+        "_blob": blob,
+    }
+
+
+def _require_rows(category: str, rows: list[dict[str, Any]], minimum: int) -> list[dict[str, Any]]:
+    if len(rows) < minimum:
+        raise ValueError(f"catalog '{category}' parsed {len(rows)} rows (expected at least {minimum})")
+    return rows
+
+
+def _group_name(groups: list[tuple[str, int, int]], index: int) -> str:
+    for name, first, count in groups:
+        if first <= index < first + count:
+            return name
+    return ""
+
+
+def _parse_wardrobe(text: str) -> list[dict[str, Any]]:
+    body = _strip_cpp_comments(text)
+    categories = _c_strings(_extract_initializer(body, "kWardrobeCategories"))
+    strings = _c_strings(_extract_initializer(body, "kWardrobeStrings"))
+    items_body = _extract_initializer(body, "kWardrobeItems")
+    rows: list[dict[str, Any]] = []
+    for match in _WARDROBE_ITEM_RE.finditer(items_body):
+        item_hash = _parse_hash(match.group(1))
+        category_idx = int(match.group(2))
+        name_idx = int(match.group(3))
+        variant_idx = int(match.group(4))
+        gender = int(match.group(5))
+        base = strings[name_idx] if 0 <= name_idx < len(strings) else ""
+        group = categories[category_idx] if 0 <= category_idx < len(categories) else ""
+        if base:
+            label = base
+        else:
+            kind = "Outfit" if group == "Outfits & Uniforms" else "Item"
+            label = f"{kind} {_fmt_hash(item_hash, 32)}"
+        variant = ""
+        if variant_idx != 0 and 0 <= variant_idx < len(strings):
+            variant = strings[variant_idx]
+            if variant:
+                label = f"{label} ({variant})"
+        gender_name = {0: "any", 1: "male", 2: "female"}.get(gender, str(gender))
+        rows.append(
+            _row(
+                "wardrobe",
+                label,
+                _fmt_hash(item_hash, 32),
+                {"group": group, "variant": variant, "gender": gender_name},
+            )
+        )
+    return _require_rows("wardrobe", rows, 1000)
+
+
+def _parse_vehicles(text: str) -> list[dict[str, Any]]:
+    body = _strip_cpp_comments(_extract_initializer(text, "kVehicleCatalog"))
+    rows: list[dict[str, Any]] = []
+    for match in _VEHICLE_RE.finditer(body):
+        model, display, group, hash_token, verified = match.groups()
+        rows.append(
+            _row(
+                "vehicle",
+                _unescape_c_string(display),
+                _fmt_hash(_parse_hash(hash_token), 64),
+                {
+                    "model": _unescape_c_string(model),
+                    "group": _unescape_c_string(group),
+                    "verified": verified == "true",
+                },
+            )
+        )
+    return _require_rows("vehicle", rows, 100)
+
+
+def _parse_peds(text: str) -> list[dict[str, Any]]:
+    stripped = _strip_cpp_comments(text)
+    groups = [
+        (_unescape_c_string(name), int(first), int(count))
+        for name, first, count in _PED_CAT_RE.findall(_extract_initializer(stripped, "kPedCategories"))
+    ]
+    rows: list[dict[str, Any]] = []
+    for index, match in enumerate(_PED_RE.finditer(_extract_initializer(stripped, "kPedCatalog"))):
+        model = _unescape_c_string(match.group(1))
+        display = _unescape_c_string(match.group(4)) if match.group(4) else ""
+        rows.append(
+            _row(
+                "ped",
+                display or model,
+                _fmt_hash(_parse_hash(match.group(3)), 64),
+                {"model": model, "group": _group_name(groups, index)},
+            )
+        )
+    return _require_rows("ped", rows, 1000)
+
+
+def _parse_weapons(weapon_text: str, extra_text: str) -> list[dict[str, Any]]:
+    body = _strip_cpp_comments(_extract_initializer(weapon_text, "kWeaponCatalog"))
+    rows: list[dict[str, Any]] = []
+    for match in _WEAPON_RE.finditer(body):
+        rows.append(
+            _row(
+                "weapon",
+                _unescape_c_string(match.group(2)),
+                _fmt_hash(_parse_hash(match.group(1)), 32),
+                {
+                    "group": _unescape_c_string(match.group(3)),
+                    "ammo": match.group(4),
+                    "kind": "catalog",
+                },
+            )
+        )
+    coil = re.search(r"kCoilShocker\s*=\s*(0x[0-9A-Fa-f]+)u", weapon_text)
+    if coil is None:
+        raise ValueError("catalog marker missing: kCoilShocker")
+    rows.append(
+        _row(
+            "weapon",
+            "Coil Shocker",
+            _fmt_hash(_parse_hash(coil.group(1)), 32),
+            {"kind": "constant", "spec": "weaponspec_special_stungun_default"},
+        )
+    )
+    variants = _strip_cpp_comments(_extract_initializer(extra_text, "inline constexpr Variant variants[]"))
+    for match in _VARIANT_RE.finditer(variants):
+        base = _fmt_hash(_parse_hash(match.group(2)), 32)
+        rows.append(
+            _row(
+                "weapon",
+                _unescape_c_string(match.group(1)),
+                base,
+                {"kind": "variant", "base": base},
+            )
+        )
+    return _require_rows("weapon", rows, 100)
+
+
+def _parse_props(text: str) -> list[dict[str, Any]]:
+    stripped = _strip_cpp_comments(text)
+    groups = [
+        (_unescape_c_string(name), int(first), int(count))
+        for name, first, count in _PROP_GROUP_RE.findall(
+            _extract_initializer(stripped, "inline constexpr PropGroup groups[]")
+        )
+    ]
+    rows: list[dict[str, Any]] = []
+    for index, match in enumerate(
+        _PROP_RE.finditer(_extract_initializer(stripped, "inline constexpr Prop props[]"))
+    ):
+        rows.append(
+            _row(
+                "prop",
+                _unescape_c_string(match.group(3)),
+                _fmt_hash(_parse_hash(match.group(1)), 64),
+                {
+                    "model": _unescape_c_string(match.group(2)),
+                    "group": _group_name(groups, index),
+                },
+            )
+        )
+    return _require_rows("prop", rows, 1000)
+
+
+def _parse_anims(text: str) -> list[dict[str, Any]]:
+    body = _strip_cpp_comments(_extract_initializer(text, "kCuratedAnimPresets"))
+    rows: list[dict[str, Any]] = []
+    for match in _ANIM_RE.finditer(body):
+        rows.append(
+            _row(
+                "anim",
+                _unescape_c_string(match.group(2)),
+                _fmt_hash(_parse_hash(match.group(5)), 32),
+                {
+                    "id": _unescape_c_string(match.group(1)),
+                    "raw_key": _unescape_c_string(match.group(4)),
+                    "tag": _unescape_c_string(match.group(6)),
+                    "group": _unescape_c_string(match.group(3)),
+                },
+            )
+        )
+    return _require_rows("anim", rows, 40)
+
+
+def _parse_natives(path: pathlib.Path) -> list[dict[str, Any]]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"native map unreadable: {path}") from exc
+    natives = payload.get("natives") if isinstance(payload, dict) else None
+    if not isinstance(natives, list):
+        raise ValueError("native map missing natives array")
+    rows: list[dict[str, Any]] = []
+    for entry in natives:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        hash_text = entry.get("hash")
+        if not isinstance(name, str) or not isinstance(hash_text, str):
+            continue
+        try:
+            formatted = _fmt_hash(_parse_hash(hash_text), 64)
+        except ValueError:
+            continue
+        namespace = name.split("::", 1)[0] if "::" in name else ""
+        rva = entry.get("rva")
+        rows.append(
+            _row(
+                "natives",
+                name,
+                formatted,
+                {"rva": rva.upper() if isinstance(rva, str) else "", "namespace": namespace},
+            )
+        )
+    return _require_rows("natives", rows, 1000)
+
+
+def _load_asset_catalogs() -> dict[str, list[dict[str, Any]]]:
+    global _ASSET_CACHE
+    if _ASSET_CACHE is not None:
+        return _ASSET_CACHE
+    menu = _REPO_ROOT / "plugins" / "vise-menu" / "src"
+    extra = _read_catalog(menu / "extra_catalog_data.hpp")
+    catalogs = {
+        "wardrobe": _parse_wardrobe(_read_catalog(menu / "wardrobe_catalog_data.hpp")),
+        "vehicle": _parse_vehicles(_read_catalog(menu / "vehicle_catalog.hpp")),
+        "ped": _parse_peds(_read_catalog(menu / "ped_catalog_data.hpp")),
+        "weapon": _parse_weapons(_read_catalog(menu / "weapon_catalog.hpp"), extra),
+        "prop": _parse_props(extra),
+        "anim": _parse_anims(_read_catalog(menu / "anim_player.hpp")),
+        "natives": _parse_natives(_REPO_ROOT / "profiles" / "natives.1.0.2.1.json"),
+    }
+    _ASSET_CACHE = catalogs
+    return catalogs
+
+
+def _clamp_search_limit(limit: Any) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        try:
+            if isinstance(limit, bool):
+                raise ValueError
+            limit = int(limit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit must be an integer") from exc
+    if limit < SEARCH_LIMIT_MIN:
+        return SEARCH_LIMIT_MIN
+    if limit > SEARCH_LIMIT_MAX:
+        return SEARCH_LIMIT_MAX
+    return limit
+
+
+def _normalize_category(category: str) -> str:
+    name = category.strip().lower()
+    if name == "all" or name in ASSET_CATEGORIES:
+        return name
+    raise ValueError(f"Unknown asset category: {category!r}")
+
+
+def search_assets(query: str, category: str = "all", limit: int = SEARCH_LIMIT_DEFAULT) -> dict[str, Any]:
+    """Search checked-in VISE catalogs. Empty queries return no rows."""
+    if not isinstance(query, str):
+        raise ValueError("Missing required string parameter 'query'.")
+    selected = _normalize_category(category if isinstance(category, str) else "")
+    clamped = _clamp_search_limit(limit)
+    needle = query.strip().lower()
+    if not needle:
+        return {"query": "", "category": selected, "total_matches": 0, "results": []}
+    catalogs = _load_asset_catalogs()
+    names = ASSET_CATEGORIES if selected == "all" else (selected,)
+    matches: list[dict[str, Any]] = []
+    for name in names:
+        for row in catalogs[name]:
+            if needle in row["_blob"]:
+                matches.append(
+                    {
+                        "category": row["category"],
+                        "name": row["name"],
+                        "hash": row["hash"],
+                        "extra": row["extra"],
+                    }
+                )
+    return {
+        "query": query,
+        "category": selected,
+        "total_matches": len(matches),
+        "results": matches[:clamped],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1182,6 +1673,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "vise_menu_state",
+        "description": (
+            "Inspect live VISE Menu, HoverPreview (kind, target hash, phase, appearance collection, "
+            "strip/restore/reapply counters), and player ped live outfit items from g_OutfitCollectionPool."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "vise_reload",
         "description": "Trigger an immediate hot-reload of watched Luau scripts in VISE.",
         "inputSchema": {
@@ -1263,6 +1766,37 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "vise_search_assets",
+        "description": (
+            "Search VISE's checked-in catalogs (wardrobe, vehicles, peds, weapons, props, "
+            "curated anims, and the 1.0.2.1 native map) by case-insensitive substring. "
+            "Works offline. An empty query returns no rows."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Substring matched against name, hash, and extra string fields.",
+                },
+                "category": {
+                    "type": "string",
+                    "description": "wardrobe, vehicle, ped, weapon, prop, anim, natives, or all.",
+                    "default": "all",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum rows to return. Clamped to 1..100 (default 25).",
+                    "default": 25,
+                    "minimum": 1,
+                    "maximum": 100,
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -1284,10 +1818,12 @@ class ViseMcpServer:
             "vise_logs": self._tool_logs,
             "vise_perf": self._tool_perf,
             "vise_scripts": self._tool_scripts,
+            "vise_menu_state": self._tool_menu_state,
             "vise_reload": self._tool_reload,
             "vise_inspect_player": self._tool_inspect_player,
             "vise_inspect_anim": self._tool_inspect_anim,
             "vise_crash_report": self._tool_crash_report,
+            "vise_search_assets": self._tool_search_assets,
         }
 
     # --- Tool Implementations ---
@@ -1441,6 +1977,34 @@ class ViseMcpServer:
             "isError": not bool(report.get("ok", False)),
         }
 
+    def _tool_search_assets(self, args: dict[str, Any]) -> dict[str, Any]:
+        query = args.get("query")
+        if not isinstance(query, str):
+            raise ValueError("Missing required string parameter 'query'.")
+        category = args.get("category", "all")
+        if category is None:
+            category = "all"
+        if not isinstance(category, str):
+            raise ValueError("Parameter 'category' must be a string.")
+        limit = args.get("limit", SEARCH_LIMIT_DEFAULT)
+        if limit is None:
+            limit = SEARCH_LIMIT_DEFAULT
+        payload = search_assets(query, category=category, limit=limit)
+        return {
+            "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+            "isError": False,
+        }
+
+    def _tool_menu_state(self, _args: dict[str, Any]) -> dict[str, Any]:
+        data = self.client.menu_state()
+        text = format_menu_state(data)
+        return {
+            "content": [
+                {"type": "text", "text": f"{text}\n\n```json\n{json.dumps(data, indent=2)}\n```"}
+            ],
+            "isError": not bool(data.get("ok", False)),
+        }
+
     # --- JSON-RPC 2.0 Protocol Handler ---
 
     @staticmethod
@@ -1503,8 +2067,8 @@ class ViseMcpServer:
                         "Use vise_status to verify connection, vise_screenshot to inspect "
                         "the live DX12 frame, vise_eval / vise_inspect_player / vise_inspect_anim "
                         "to run Luau diagnostics on the game thread, vise_logs & vise_perf for "
-                        "telemetry, vise_reload for hot-reload, and vise_crash_report for offline "
-                        "crash triage."
+                        "telemetry, vise_reload for hot-reload, vise_crash_report for offline "
+                        "crash triage, and vise_search_assets to search checked-in catalogs."
                     ),
                 },
             )

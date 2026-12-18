@@ -244,6 +244,46 @@ class MockDevBridgeHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        if parsed.path == "/v1/menu":
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "menu_open": True,
+                    "search_active": False,
+                    "current_page": "wardrobe_cat_3",
+                    "live_hover_previews": True,
+                    "script_ticks": 1234,
+                    "hover_preview": {
+                        "kind": "wardrobe",
+                        "target_hash": "0x12345678",
+                        "target_variant": "0x00000000",
+                        "phase": "visible",
+                        "activated": False,
+                        "appearance_collection": "0xE0042",
+                        "appearance_changed": True,
+                        "release_after_restore": False,
+                        "restore_reapply_pending": False,
+                        "previewed_categories": 3,
+                        "previewed_items": 1,
+                        "deferred_collections": 0,
+                        "preview_count": 2,
+                        "restore_count": 1,
+                        "strip_count": 1,
+                        "reapply_count": 0,
+                    },
+                    "wardrobe": {
+                        "ped_valid": True,
+                        "protagonist_hash": "0xAABBCCDD",
+                        "outfit_read_ok": True,
+                        "outfit_items": [
+                            {"hash": "0x12345678", "name": "Test Hoodie", "category_idx": 3},
+                        ],
+                    },
+                },
+            )
+            return
+
         if parsed.path == "/v1/screenshot":
             if self.state.fail_screenshot_503:
                 self._send_json(503, {"ok": False, "error": "DX12 overlay not installed"})
@@ -492,12 +532,26 @@ class TestViseMcpServer(unittest.TestCase):
             "vise_logs",
             "vise_perf",
             "vise_scripts",
+            "vise_menu_state",
             "vise_reload",
             "vise_inspect_player",
             "vise_inspect_anim",
             "vise_crash_report",
+            "vise_search_assets",
         }
         self.assertEqual(names, expected)
+
+    def test_menu_state_tool_and_cli(self) -> None:
+        res = self._call_tool("vise_menu_state")
+        self.assertFalse(res["isError"])
+        text = res["content"][0]["text"]
+        self.assertIn("wardrobe_cat_3", text)
+        self.assertIn("Test Hoodie", text)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = vise_debug.main(["--url", self.mock.url, "menu"])
+        self.assertEqual(rc, 0)
+        self.assertIn("HoverPreview: kind=wardrobe", buf.getvalue())
 
     def test_unknown_method_and_tool_errors(self) -> None:
         bad_method = self.server.handle_message({"jsonrpc": "2.0", "id": 9, "method": "nope/foo"})
@@ -741,6 +795,106 @@ class TestViseMcpServer(unittest.TestCase):
         msg = resp["result"]["content"][0]["text"]
         self.assertIn("Cannot reach VISE DevBridge", msg)
         self.assertIn("vise.ini", msg)
+
+    def test_search_assets_categories(self) -> None:
+        prop = vise_mcp.search_assets("prop_am_beach_bag_01a", category="prop", limit=5)
+        self.assertGreaterEqual(prop["total_matches"], 1)
+        beach = next(row for row in prop["results"] if row["extra"]["model"] == "prop_am_beach_bag_01a")
+        self.assertEqual(beach["category"], "prop")
+        self.assertEqual(beach["name"], "Beach Bag 01A")
+        self.assertEqual(beach["hash"], "0x54D3A6BA1BF1A5F2")
+        self.assertEqual(beach["extra"]["group"], "Beach & Water")
+
+        weapon = vise_mcp.search_assets("Duke 1922", category="weapon")
+        duke = next(
+            row for row in weapon["results"] if row["name"] == "Duke 1922" and row["extra"].get("kind") == "catalog"
+        )
+        self.assertEqual(duke["hash"], "0x63701876")
+        self.assertEqual(duke["extra"]["group"], "weap_cat_pistols")
+        variant = vise_mcp.search_assets("Assassin Nipper", category="weapon")
+        self.assertTrue(any(row["extra"].get("kind") == "variant" for row in variant["results"]))
+        coil = vise_mcp.search_assets("F591E1D5", category="weapon")
+        self.assertTrue(any(row["name"] == "Coil Shocker" for row in coil["results"]))
+
+        vehicle = vise_mcp.search_assets("Obey Animus", category="vehicle")
+        self.assertEqual(vehicle["results"][0]["extra"]["model"], "animus")
+        self.assertEqual(vehicle["results"][0]["hash"], "0xDA58F0E6EFC40711")
+
+        ped = vise_mcp.search_assets("ag_beu_player01_m_00", category="ped")
+        self.assertEqual(ped["results"][0]["name"], "ag_beu_player01_m_00")
+        self.assertEqual(ped["results"][0]["hash"], "0x682F75490EDA43FB")
+        self.assertEqual(ped["results"][0]["extra"]["group"], "Player & Protagonists")
+
+        anim = vise_mcp.search_assets("stand_dance_hiphop_high", category="anim")
+        self.assertEqual(anim["results"][0]["name"], "Dance: Hip-Hop (High Energy)")
+        self.assertEqual(anim["results"][0]["hash"], "0xA9227024")
+        self.assertEqual(anim["results"][0]["extra"]["tag"], "DANCE")
+
+        wardrobe = vise_mcp.search_assets("247 Big Chug", category="wardrobe")
+        self.assertGreater(wardrobe["total_matches"], 0)
+        self.assertTrue(any("247 Big Chug" in row["name"] for row in wardrobe["results"]))
+        self.assertTrue(any("(Light Pink)" in row["name"] for row in wardrobe["results"]))
+
+        native = vise_mcp.search_assets("ped::_send_signal_to_ped", category="natives")
+        self.assertEqual(native["total_matches"], 1)
+        self.assertEqual(native["results"][0]["name"], "PED::_SEND_SIGNAL_TO_PED")
+        self.assertEqual(native["results"][0]["hash"], "0x78C7A7C05A6882F3")
+        self.assertEqual(native["results"][0]["extra"]["namespace"], "PED")
+
+        self.assertEqual(vise_mcp.search_assets("ag_beu_player01_m_00", category="weapon")["total_matches"], 0)
+        everyone = vise_mcp.search_assets("PED::_SEND_SIGNAL_TO_PED", category="all", limit=5)
+        self.assertGreaterEqual(everyone["total_matches"], 1)
+        self.assertTrue(any(row["category"] == "natives" for row in everyone["results"]))
+
+        bare = vise_mcp.search_assets("63701876", category="weapon")
+        prefixed = vise_mcp.search_assets("0x63701876", category="weapon")
+        upper = vise_mcp.search_assets("0X63701876", category="weapon")
+        self.assertGreaterEqual(bare["total_matches"], 1)
+        self.assertEqual(bare["total_matches"], prefixed["total_matches"])
+        self.assertEqual(bare["total_matches"], upper["total_matches"])
+
+    def test_search_assets_empty_query_and_limit(self) -> None:
+        for query in ("", "   ", "\t\n"):
+            empty = vise_mcp.search_assets(query, category="all", limit=25)
+            self.assertEqual(empty["query"], "")
+            self.assertEqual(empty["total_matches"], 0)
+            self.assertEqual(empty["results"], [])
+
+        missing = vise_mcp.search_assets("zzz_no_such_asset_qqq", category="all")
+        self.assertEqual(missing["total_matches"], 0)
+        self.assertEqual(missing["results"], [])
+
+        with self.assertRaises(ValueError):
+            vise_mcp.search_assets("duke", category="nope")
+
+        wide = vise_mcp.search_assets("a", category="ped", limit=10**9)
+        self.assertLessEqual(len(wide["results"]), 100)
+        self.assertGreater(wide["total_matches"], len(wide["results"]))
+        self.assertEqual(len(wide["results"]), 100)
+
+        negative = vise_mcp.search_assets("Duke 1922", category="weapon", limit=-5)
+        self.assertEqual(len(negative["results"]), 1)
+        self.assertGreaterEqual(negative["total_matches"], 1)
+        zero = vise_mcp.search_assets("Duke 1922", category="weapon", limit=0)
+        self.assertEqual(len(zero["results"]), 1)
+        self.assertGreaterEqual(zero["total_matches"], len(zero["results"]) or 1)
+
+        res = self._call_tool(
+            "vise_search_assets",
+            {"query": "PED::_SEND_SIGNAL_TO_PED", "category": "natives", "limit": 5},
+        )
+        self.assertFalse(res["isError"])
+        payload = json.loads(res["content"][0]["text"])
+        self.assertEqual(payload["results"][0]["hash"], "0x78C7A7C05A6882F3")
+        self.assertEqual(payload["category"], "natives")
+
+        bad = self._call_tool("vise_search_assets", {"query": "x", "category": "nope"})
+        self.assertTrue(bad["isError"])
+        self.assertIn("Unknown asset category", bad["content"][0]["text"])
+
+        omitted = self._call_tool("vise_search_assets", {})
+        self.assertTrue(omitted["isError"])
+        self.assertIn("query", omitted["content"][0]["text"])
 
 
 # ---------------------------------------------------------------------------

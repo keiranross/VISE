@@ -1,4 +1,5 @@
 #include "trainer.hpp"
+#include "addon_index.hpp"
 #include "menu_rows.hpp"
 #include "extra_catalog_data.hpp"
 #include "factory_versions.hpp"
@@ -1097,6 +1098,9 @@ void Trainer::detach_host() {
     }
     last_veh_handle_ = {};
     last_spawned_veh_ = {};
+    addon_handle_ = {};
+    addon_hash_ = 0u;
+    addon_delete_until_ = 0.0;
     diag_last_veh_ = {};
     original_protagonist_ped_ = {};
     original_protagonist_model_hash_ = 0u;
@@ -1356,6 +1360,41 @@ void Trainer::on_script_tick(double dt_seconds) {
           pending_outfit_strip_.phase != OutfitStripPhase::Idle));
     hover_preview_.tick(inv_, ped, std::isfinite(dt) ? dt : 0.0, preview_blocked);
     advance_outfit_strip(ped, dt);
+    {
+        const auto hp = hover_preview_.debug_state();
+        const uint64_t event_sig =
+            hp.preview_count + (hp.restore_count << 16u) + (hp.strip_count << 32u) +
+            (hp.reapply_count << 48u);
+        const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
+        dev_outfit_poll_timer_sec_ += safe_dt;
+        const bool should_refresh_outfit =
+            ped.valid() && scarlett::game_image_base() != 0u &&
+            (dev_outfit_poll_timer_sec_ >= 0.5 || event_sig != dev_outfit_last_event_sig_);
+        std::vector<uint32_t> refreshed_items;
+        bool refreshed_ok = false;
+        uint32_t protag_hash = 0u;
+        if (should_refresh_outfit) {
+            dev_outfit_poll_timer_sec_ = 0.0;
+            dev_outfit_last_event_sig_ = event_sig;
+            protag_hash = scarlett::resolve_ped_perschar_hash(inv_, ped);
+            refreshed_ok = scarlett::read_live_ped_outfit_items(inv_, ped, refreshed_items);
+        }
+        std::lock_guard<std::mutex> dlk(dev_state_mutex_);
+        dev_state_snapshot_.hover = hp;
+        dev_state_snapshot_.ped_valid = ped.valid();
+        dev_state_snapshot_.live_dress_cleanup_active = pending_live_dress_cleanup_.active;
+        dev_state_snapshot_.outfit_strip_active = (pending_outfit_strip_.phase != OutfitStripPhase::Idle);
+        dev_state_snapshot_.wardrobe_op_active = (pending_wardrobe_op_.phase != WardrobeOpPhase::Idle);
+        if (should_refresh_outfit) {
+            dev_state_snapshot_.protagonist_hash = protag_hash;
+            dev_state_snapshot_.outfit_read_ok = refreshed_ok;
+            dev_state_snapshot_.outfit_items = std::move(refreshed_items);
+        } else if (!ped.valid()) {
+            dev_state_snapshot_.protagonist_hash = 0u;
+            dev_state_snapshot_.outfit_read_ok = false;
+            dev_state_snapshot_.outfit_items.clear();
+        }
+    }
     if (!ped.valid()) {
         const double safe_dt = (std::isfinite(dt) && dt > 0.0) ? dt : 0.0;
         auto expire_pending = [&](auto& pending, auto idle_phase) {
@@ -1424,6 +1463,21 @@ void Trainer::on_script_tick(double dt_seconds) {
     }
 
     advance_teleport(ped, dt);
+    if (addon_delete_until_ > 0.0) {
+        const auto h = addon_handle_;
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h)) {
+            remove_spawned_vehicle_blip(h);
+            if (handles_equal(last_spawned_veh_, h)) last_spawned_veh_ = {};
+            if (handles_equal(last_veh_handle_, h)) last_veh_handle_ = {};
+            addon_handle_ = {};
+            addon_hash_ = 0u;
+            addon_delete_until_ = 0.0;
+            notify("Add-on removal confirmed");
+        } else if (uptime_seconds_ >= addon_delete_until_) {
+            addon_delete_until_ = 0.0;
+            notify("Deletion not confirmed. Vehicle still exists.");
+        }
+    }
     advance_protag_bring(ped);
     advance_live_dress_cleanup(ped);
     advance_vehicle_spawn(ped, dt);
@@ -4463,7 +4517,8 @@ void Trainer::begin_vehicle_spawn(const std::string& model_name, const std::stri
 void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string& model_name,
                                           const std::string& display_name,
                                           std::optional<VehiclePreset> preset,
-                                          bool spawn_beside, uint32_t factory_preset) {
+                                          bool spawn_beside, uint32_t factory_preset,
+                                          std::optional<bool> addon_seat) {
     hover_preview_.activate(inv_, HoverPreviewKind::Vehicle);
     if (!inv_.ready()) {
         notify("Natives unavailable");
@@ -4473,8 +4528,8 @@ void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string
         notify("Vehicle spawner unavailable (game image not ready)");
         return;
     }
-    if (pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
-        notify("Vehicle spawn already in progress");
+    if (addon_delete_until_ > 0.0 || pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
+        notify("Vehicle operation pending");
         return;
     }
 
@@ -4523,6 +4578,7 @@ void Trainer::begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string
     pending_spawn_.model_name = model_name;
     pending_spawn_.display_name = display_name;
     pending_spawn_.model_hash = model_hash;
+    pending_spawn_.addon_seat = addon_seat;
     pending_spawn_.owner_ped = ped;
     pending_spawn_.spawn_heading = hdg_rad;
     pending_spawn_.spawn_pos = spawn_pos;
@@ -4671,9 +4727,9 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         bool tag_blip = false;
         {
             std::lock_guard<std::mutex> lk(state_mutex_);
-            spawn_inside = vehicle_.spawn_inside;
+            spawn_inside = pending_spawn_.addon_seat.value_or(vehicle_.spawn_inside);
             unlock_spawn = vehicle_.unlock_on_spawn;
-            delete_prev = vehicle_.delete_previous_spawn;
+            delete_prev = !pending_spawn_.addon_seat.has_value() && vehicle_.delete_previous_spawn;
             spawn_upgraded = vehicle_.spawn_upgraded;
             spawn_god = vehicle_.spawn_godmode;
             tag_blip = vehicle_.tag_spawned_vehicles_blip;
@@ -4774,6 +4830,10 @@ void Trainer::advance_vehicle_spawn(vise::NativeHandle ped, double dt) {
         }
 
         if (delete_prev) pending_spawn_.previous_vehicle = last_spawned_veh_;
+        if (pending_spawn_.addon_seat.has_value()) {
+            addon_handle_ = found;
+            addon_hash_ = pending_spawn_.model_hash;
+        }
         last_spawned_veh_ = found;
         if (tag_blip) {
             attach_spawned_vehicle_blip(found);
@@ -7381,6 +7441,124 @@ void Trainer::set_open_menu_page(std::string_view page_id) {
 void Trainer::set_hover_preview_selection(HoverPreviewSelection selection) {
     std::lock_guard<std::mutex> lk(state_mutex_);
     hover_preview_selection_ = selection;
+}
+
+std::string Trainer::dev_state_json() const {
+    auto append_escaped = [](std::string& dst, std::string_view sv) {
+        dst.push_back('"');
+        for (const unsigned char c : sv) {
+            if (c == '"' || c == '\\') {
+                dst.push_back('\\');
+                dst.push_back(static_cast<char>(c));
+            } else if (c < 0x20u) {
+                char hex[8]{};
+                std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned>(c));
+                dst += hex;
+            } else {
+                dst.push_back(static_cast<char>(c));
+            }
+        }
+        dst.push_back('"');
+    };
+    auto kind_name = [](HoverPreviewKind k) -> const char* {
+        switch (k) {
+        case HoverPreviewKind::Vehicle: return "vehicle";
+        case HoverPreviewKind::Weapon: return "weapon";
+        case HoverPreviewKind::Wardrobe: return "wardrobe";
+        default: return "none";
+        }
+    };
+
+    const bool open = menu_open_.load(std::memory_order_acquire);
+    const bool search_active = menu_search_active_.load(std::memory_order_acquire);
+    const uint64_t ticks = script_tick_count_.load(std::memory_order_relaxed);
+    std::string page_id;
+    bool live_previews = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        page_id = open_menu_page_;
+        live_previews = settings_.live_hover_previews;
+    }
+    DevStateSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> dlk(dev_state_mutex_);
+        snap = dev_state_snapshot_;
+    }
+
+    char hex_buf[32]{};
+    std::string out;
+    out.reserve(1024u);
+    out += "{\"ok\":true,\"menu_open\":";
+    out += (open ? "true" : "false");
+    out += ",\"search_active\":";
+    out += (search_active ? "true" : "false");
+    out += ",\"current_page\":";
+    append_escaped(out, page_id);
+    out += ",\"live_hover_previews\":";
+    out += (live_previews ? "true" : "false");
+    out += ",\"script_ticks\":" + std::to_string(ticks);
+    out += ",\"hover_preview\":{\"kind\":";
+    append_escaped(out, kind_name(snap.hover.kind));
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%llX",
+                  static_cast<unsigned long long>(snap.hover.target_hash));
+    out += ",\"target_hash\":";
+    append_escaped(out, hex_buf);
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X", snap.hover.target_variant);
+    out += ",\"target_variant\":";
+    append_escaped(out, hex_buf);
+    out += ",\"phase\":";
+    append_escaped(out, snap.hover.phase ? snap.hover.phase : "unknown");
+    out += ",\"activated\":";
+    out += (snap.hover.activated ? "true" : "false");
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%X", snap.hover.appearance_collection);
+    out += ",\"appearance_collection\":";
+    append_escaped(out, hex_buf);
+    out += ",\"appearance_changed\":";
+    out += (snap.hover.appearance_changed ? "true" : "false");
+    out += ",\"release_after_restore\":";
+    out += (snap.hover.release_after_restore ? "true" : "false");
+    out += ",\"restore_reapply_pending\":";
+    out += (snap.hover.restore_reapply_pending ? "true" : "false");
+    out += ",\"previewed_categories\":" + std::to_string(snap.hover.previewed_categories_count);
+    out += ",\"previewed_items\":" + std::to_string(snap.hover.previewed_items_count);
+    out += ",\"deferred_collections\":" + std::to_string(snap.hover.deferred_collections_count);
+    out += ",\"preview_count\":" + std::to_string(snap.hover.preview_count);
+    out += ",\"restore_count\":" + std::to_string(snap.hover.restore_count);
+    out += ",\"strip_count\":" + std::to_string(snap.hover.strip_count);
+    out += ",\"reapply_count\":" + std::to_string(snap.hover.reapply_count);
+    out += "},\"wardrobe\":{\"ped_valid\":";
+    out += (snap.ped_valid ? "true" : "false");
+    std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X", snap.protagonist_hash);
+    out += ",\"protagonist_hash\":";
+    append_escaped(out, hex_buf);
+    out += ",\"live_dress_cleanup_active\":";
+    out += (snap.live_dress_cleanup_active ? "true" : "false");
+    out += ",\"outfit_strip_active\":";
+    out += (snap.outfit_strip_active ? "true" : "false");
+    out += ",\"wardrobe_op_active\":";
+    out += (snap.wardrobe_op_active ? "true" : "false");
+    out += ",\"outfit_read_ok\":";
+    out += (snap.outfit_read_ok ? "true" : "false");
+    out += ",\"outfit_items\":[";
+    for (std::size_t i = 0u; i < snap.outfit_items.size(); ++i) {
+        if (i > 0u) {
+            out.push_back(',');
+        }
+        const uint32_t h = snap.outfit_items[i];
+        const auto* ci = wardrobe_catalog::find_wardrobe_item(h);
+        std::snprintf(hex_buf, sizeof(hex_buf), "0x%08X", h);
+        out += "{\"hash\":";
+        append_escaped(out, hex_buf);
+        if (ci != nullptr) {
+            out += ",\"name\":";
+            const std::string item_label = wardrobe_catalog::format_wardrobe_item_label(*ci);
+            append_escaped(out, item_label);
+            out += ",\"category_idx\":" + std::to_string(ci->category_idx);
+        }
+        out.push_back('}');
+    }
+    out += "]}}";
+    return out;
 }
 
 void Trainer::set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name) {
@@ -10713,7 +10891,7 @@ MenuPage Trainer::build_vehicle_page() {
                 if (!ped.valid()) { notify("Local player not ready"); return; }
                 const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
                 vise::NativeHandle veh{};
-                if (!scarlett::find_nearest_empty_vehicle(inv_, pos, 75.0f, veh)) {
+                if (!scarlett::find_nearest_empty_vehicle(inv_, pos, 75.0f, veh, addon_handle_, addon_hash_)) {
                     notify("No empty vehicle within 75m");
                     return;
                 }
@@ -11841,6 +12019,141 @@ MenuPage Trainer::build_vehicle_spawner_page() {
     MenuPage p{};
     p.id = "veh_spawner";
     p.show_preview_status = true;
+    // Session snapshot of Vehicle Forge add-on vehicles (credited to zexrox/vise-forge).
+    // Never query game state from the menu renderer.
+    struct InstalledAddon {
+        std::string id;
+        std::string name;
+        uint64_t hash;
+    };
+    static const auto packages = [] {
+        std::vector<InstalledAddon> result;
+        wchar_t root[32768]{};
+        const auto size = GetEnvironmentVariableW(L"LOCALAPPDATA", root, 32768);
+        if (!size || size >= 32768) return result;
+        auto in = forge_index::open(root);
+        std::string line;
+        while (result.size() < 256u && std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            std::istringstream input(line);
+            std::string id, hex, name;
+            if (!std::getline(input, id, '\t') || !std::getline(input, hex, '\t') || !std::getline(input, name)) {
+                continue;
+            }
+            if (id.empty() || id.size() > 48u || name.empty() || name.size() > 400u ||
+                id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos ||
+                hex.size() != 16u || hex.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                continue;
+            }
+            const auto hash = natives::model_hash64(id.c_str());
+            if (hash != 0u && hash == std::strtoull(hex.c_str(), nullptr, 16)) {
+                result.push_back({std::move(id), std::move(name), hash});
+            }
+        }
+        return result;
+    }();
+    if (!packages.empty()) {
+        p.rows.push_back(make_section("INSTALLED ADD-ONS (" + std::to_string(packages.size()) + ")"));
+        if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION", nullptr, 0)) {
+            p.rows.push_back(make_action("Test airfield", "Private session only", [this] {
+                enqueue([this] { begin_ground_sweep_teleport(get_player_ped(), -4257.f, 5549.9f, "SDK airfield"); });
+            }));
+        }
+        for (const auto& a : packages) {
+            for (const bool enter : {false, true}) {
+                p.rows.push_back(make_action(
+                    a.name + (enter ? " / Spawn and enter" : " / Spawn"),
+                    a.id,
+                    [this, a, enter] {
+                        enqueue([this, a, enter] {
+                            begin_vehicle_spawn_by_hash(a.hash, a.id, a.name, std::nullopt, false, 0u, enter);
+                        });
+                    }));
+            }
+            p.rows.push_back(make_action(
+                "Check registration / " + a.name,
+                a.id,
+                [this, a] {
+                    enqueue([this, a] {
+                        if (!inv_.ready()) {
+                            notify("Natives unavailable");
+                            return;
+                        }
+                        const bool ok = inv_.call<bool>(natives::hash::IS_MODEL_VALID, a.hash) &&
+                                        inv_.call<bool>(natives::hash::IS_MODEL_A_VEHICLE, a.hash);
+                        notify(a.id + (ok ? " registered" : " missing from native registry"));
+                    });
+                }));
+        }
+        if (GetEnvironmentVariableW(L"VEHICLE_SDK_ROAD_INSPECTION", nullptr, 0)) {
+            p.rows.push_back(make_action(
+                "Inspect seating",
+                "Read occupied vehicle frame and occupant coordinates",
+                [this] {
+                    enqueue([this] {
+                        const auto ped = get_player_ped();
+                        if (!inv_.ready() || !ped.valid()) return;
+                        const auto h = get_player_vehicle(ped);
+                        if (!h.valid() || !handles_equal(h, addon_handle_)) return;
+                        auto report = [&](const std::string& label, vise::Vec3 world) {
+                            const auto v = inv_.call<vise::Vec3>(0xD3651963B68394E5ULL, h, world);
+                            notify(label + " " + std::to_string(v.x) + " " + std::to_string(v.y) + " " + std::to_string(v.z));
+                        };
+                        report("Ped origin", inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true));
+                        for (auto key : {"SKEL_Head", "SKEL_Pelvis", "SKEL_L_Hand"}) {
+                            const auto idx = inv_.call<int32_t>(0x3893EDB145357016ULL, ped, natives::joaat32(key));
+                            if (idx >= 0) {
+                                report(std::string(key) + " #" + std::to_string(idx),
+                                       inv_.call<vise::Vec3>(0xCB97E35A7D305AF1ULL, ped, idx));
+                            }
+                        }
+                        for (auto key : {"seat_dside_f", "seat_pside_f", "seat_base_lf_mover", "seat_base_lf", "seat_back_lf", "steeringwheel"}) {
+                            const auto idx = inv_.call<int32_t>(0x3893EDB145357016ULL, h, natives::joaat32(key));
+                            if (idx < 0) {
+                                notify(std::string(key) + " unavailable");
+                                continue;
+                            }
+                            report(std::string(key) + " #" + std::to_string(idx),
+                                   inv_.call<vise::Vec3>(0xCB97E35A7D305AF1ULL, h, idx));
+                        }
+                    });
+                }));
+        }
+        p.rows.push_back(make_action("Delete last add-on", "Exit the vehicle first.", [this] {
+            enqueue([this] {
+                const auto h = addon_handle_;
+                if (!inv_.ready() || !h.valid() ||
+                    !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, h) ||
+                    inv_.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, h) != addon_hash_) {
+                    notify("No matching add-on entity");
+                    return;
+                }
+                for (int32_t seat = -1; seat <= 14; ++seat) {
+                    const auto ped = inv_.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT, h, seat);
+                    if (ped.valid()) {
+                        notify("Vehicle occupied");
+                        return;
+                    }
+                }
+                if (addon_delete_until_ > 0.0 || pending_spawn_.phase != SpawnPhase::Idle || vehicle_spawn_task_.active) {
+                    notify("Vehicle operation pending");
+                    return;
+                }
+                // Same owner check used by native vehicle destruction. Never take
+                // another script's entity just to satisfy a removal request.
+                constexpr uint64_t belongs_to_script = 0x341ECCCD9DD4E67FULL;
+                if (!inv_.call<bool>(belongs_to_script, h)) {
+                    notify("Removal refused: current script does not own this add-on");
+                    return;
+                }
+                // The native clears its input even on rejection. Retain the
+                // original handle for the existing deferred existence check.
+                natives::delete_entity_safe(inv_, h);
+                addon_delete_until_ = uptime_seconds_ + 5.0;
+                notify("Removal requested");
+            });
+        }));
+    }
     const auto spawn_count = kVehicleCatalog.size() + kVehicleVariants.size();
     p.subtitle = "VEHICLE SPAWNER (" + std::to_string(spawn_count) + ")";
 
@@ -16986,10 +17299,6 @@ void Trainer::spawn_object_by_hash(uint64_t hash64, const std::string& label,
             notify("Local player not ready");
             return;
         }
-        if (!inv_.call<bool>(natives::hash::IS_MODEL_VALID, hash64)) {
-            notify("Object model not valid in build: " + resolved_label);
-            return;
-        }
         const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
         const float hdg = inv_.call<float>(natives::hash::GET_ENTITY_HEADING, ped);
         if (!finite_vec3(pos)) {
@@ -17008,11 +17317,12 @@ void Trainer::spawn_object_by_hash(uint64_t hash64, const std::string& label,
         pending_obj_spawn_.model_hash = hash64;
         pending_obj_spawn_.label = resolved_label;
         pending_obj_spawn_.spawn_pos = spawn_pos;
+        pending_obj_spawn_.spawn_heading = safe_hdg;
         pending_obj_spawn_.place_on_ground = place_on_ground;
         pending_obj_spawn_.spawn_frozen = spawn_frozen;
         pending_obj_spawn_.dynamic = dynamic;
 
-        inv_.call<void>(natives::hash::REQUEST_MODEL, hash64);
+        inv_.call<void>(natives::hash::REQUEST_MODEL, hash64, false);
         inv_.call<void>(natives::hash::REQUEST_COLLISION_AT_COORD, spawn_pos);
         notify("Loading prop " + resolved_label + "...");
     });
@@ -17041,6 +17351,10 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
 
     auto abort_obj = [&](const std::string& msg, bool spawned = false) {
         if (!scarlett::retire_async_entity_task(pending_obj_spawn_.spawn_task)) {
+            if (!pending_obj_spawn_.abort_notified && !msg.empty()) {
+                pending_obj_spawn_.abort_notified = true;
+                notify(msg);
+            }
             return;
         }
         const bool from_set = pending_obj_spawn_.rotation.has_value();
@@ -17062,31 +17376,38 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
     }
 
     // Poll every tick when waiting on a live TLS async object task or retrying transient token lookup;
-    // throttle legacy polling to 80ms.
+    // keep model request refresh at 50ms.
     const bool fast_poll =
         (pending_obj_spawn_.phase == ObjectSpawnPhase::WaitingEntity && pending_obj_spawn_.use_task_spawner) ||
         (pending_obj_spawn_.phase == ObjectSpawnPhase::WaitingModel && pending_obj_spawn_.spawn_task.submit_retries > 0);
-    if (!fast_poll && pending_obj_spawn_.poll_timer_sec < 0.08) {
+    if (!fast_poll && pending_obj_spawn_.poll_timer_sec < 0.05) {
         return;
     }
+    const bool refresh_model = (pending_obj_spawn_.poll_timer_sec >= 0.05);
     pending_obj_spawn_.poll_timer_sec = 0.0;
 
     if (pending_obj_spawn_.phase == ObjectSpawnPhase::WaitingModel) {
-        if (!inv_.call<bool>(natives::hash::HAS_MODEL_LOADED, pending_obj_spawn_.model_hash)) {
+        if (refresh_model) {
+            inv_.call<void>(natives::hash::REQUEST_MODEL, pending_obj_spawn_.model_hash, false);
+        }
+        const bool loaded =
+            (inv_.call<uint64_t>(natives::hash::HAS_MODEL_LOADED, pending_obj_spawn_.model_hash) & 0xFFu) != 0u;
+        if (!loaded) {
+            if (pending_obj_spawn_.elapsed_sec > 6.0) {
+                abort_obj("Prop didn't load: " + pending_obj_spawn_.label);
+            }
             return;
         }
         // On live GTA VI 1.0.2.1 (game_image_base() != 0), ALWAYS use the TLS object task token spawner
-        // and NEVER fall back to create_object_no_offset_async(..., resId=0), which faults in 0x0192D41A.
-        // Only use the offline fallback when game_image_base() == 0 (offline/mocked tests).
+        // (with imported/shared program lending) and NEVER pass token=0 (faults in 0x0192D41A).
+        // Cell 6 (dynamic) stays false on create; physics/freeze is applied after entity creation.
         if (scarlett::game_image_base() != 0u) {
-            constexpr int32_t kMaxTaskSubmitRetries = 90;
-            const int32_t retries = pending_obj_spawn_.spawn_task.submit_retries;
             std::string reason;
             if (scarlett::submit_object_create_task(
                     inv_,
                     pending_obj_spawn_.model_hash,
                     pending_obj_spawn_.spawn_pos,
-                    pending_obj_spawn_.dynamic,
+                    false,
                     false,
                     0u,
                     pending_obj_spawn_.spawn_task,
@@ -17096,8 +17417,8 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
                 pending_obj_spawn_.elapsed_sec = 0.0;
                 return;
             }
-            if (scarlett::is_transient_task_token_reason(reason) && retries < kMaxTaskSubmitRetries) {
-                pending_obj_spawn_.spawn_task.submit_retries = retries + 1;
+            if (scarlett::is_transient_task_token_reason(reason)) {
+                pending_obj_spawn_.spawn_task.submit_retries += 1;
                 return;
             }
             const std::string detail = reason.empty() ? "unknown" : reason;
@@ -17106,6 +17427,7 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
             return;
         }
 
+        // Offline/mocked unit-test fallback only (game_image_base() == 0).
         pending_obj_spawn_.use_task_spawner = false;
         const uint64_t task = natives::create_object_no_offset_async(
             inv_,
@@ -17152,13 +17474,17 @@ void Trainer::advance_object_spawn(vise::NativeHandle ped, double dt) {
         }
 
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, obj, true, true);
-        if (pending_obj_spawn_.place_on_ground) {
-            (void)inv_.call<bool>(natives::hash::PLACE_OBJECT_ON_GROUND_PROPERLY, obj, true, false);
-        }
         if (pending_obj_spawn_.rotation) {
             inv_.call<void>(natives::hash::SET_ENTITY_ROTATION, obj, *pending_obj_spawn_.rotation, int32_t{2}, true);
+        } else {
+            inv_.call<void>(natives::hash::SET_ENTITY_HEADING, obj, pending_obj_spawn_.spawn_heading);
         }
-        if (pending_obj_spawn_.spawn_frozen) {
+        if (pending_obj_spawn_.place_on_ground) {
+            (void)inv_.call<bool>(natives::hash::PLACE_OBJECT_ON_GROUND_PROPERLY, obj, false, false);
+        }
+        if (pending_obj_spawn_.dynamic) {
+            inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, obj, false);
+        } else if (pending_obj_spawn_.spawn_frozen) {
             inv_.call<void>(natives::hash::FREEZE_ENTITY_POSITION, obj, true);
         }
         inv_.call<void>(natives::hash::SET_ENTITY_COLLISION, obj, pending_obj_spawn_.collision, true, false);

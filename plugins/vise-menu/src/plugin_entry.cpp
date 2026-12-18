@@ -387,4 +387,30 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_set_toggle_state(
     return vise_menu::plugin_menu_abi_trampolines::ext_set_toggle_state(handle, enabled);
 }
 
+VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_dev_state(
+    char* out_json,
+    size_t out_cap,
+    size_t* out_len) {
+    if (out_len == nullptr) {
+        return VISE_ERR_INVALID_ARG;
+    }
+    if (!g_runtime) {
+        *out_len = 0u;
+        return VISE_ERR_UNAVAILABLE;
+    }
+    try {
+        const std::string json = g_runtime->trainer.dev_state_json();
+        *out_len = json.size();
+        if (out_json == nullptr || out_cap < json.size() + 1u) {
+            return VISE_ERR_OUT_OF_MEMORY;
+        }
+        std::memcpy(out_json, json.data(), json.size());
+        out_json[json.size()] = '\0';
+        return VISE_OK;
+    } catch (...) {
+        *out_len = 0u;
+        return VISE_ERR_INTERNAL;
+    }
+}
+
 } // extern "C"

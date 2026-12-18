@@ -16,6 +16,7 @@
 #include "../src/luau_config.hpp"
 #include "../src/opus_audio.hpp"
 #include "../src/storage.hpp"
+#include "../src/vehicle_addons.hpp"
 #include <vise/offline_plugin.hpp>
 #include "luau_ecosystem_config.hpp"
 
@@ -6504,6 +6505,341 @@ bool list_menu_helpers_tests()
     return true;
 }
 
+bool age_file(const std::filesystem::path& file, std::chrono::seconds age)
+{
+    std::error_code ec;
+    using clock = std::filesystem::file_time_type::clock;
+    const auto back = std::chrono::duration_cast<clock::duration>(age);
+    const auto now = clock::now();
+    if (now < std::filesystem::file_time_type::min() + back)
+        return false;
+    std::filesystem::last_write_time(file, now - back, ec);
+    return !ec;
+}
+
+// Holds a file so a content read fails while size and mtime still answer.
+struct ContentLock {
+#if defined(_WIN32)
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    explicit ContentLock(const std::filesystem::path& file)
+    {
+        handle = ::CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    ~ContentLock()
+    {
+        if (handle != INVALID_HANDLE_VALUE)
+            ::CloseHandle(handle);
+    }
+    bool ok() const noexcept { return handle != INVALID_HANDLE_VALUE; }
+#else
+    std::filesystem::path file;
+    bool held = false;
+    explicit ContentLock(const std::filesystem::path& path) : file(path)
+    {
+        if (::geteuid() == 0)
+            return;
+        std::error_code ec;
+        std::filesystem::permissions(file, std::filesystem::perms::owner_read,
+                                     std::filesystem::perm_options::remove, ec);
+        held = !ec;
+    }
+    ~ContentLock()
+    {
+        if (!held)
+            return;
+        std::error_code ec;
+        std::filesystem::permissions(
+            file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+            std::filesystem::perm_options::add, ec);
+    }
+    bool ok() const noexcept { return held; }
+#endif
+    ContentLock(const ContentLock&) = delete;
+    ContentLock& operator=(const ContentLock&) = delete;
+};
+
+bool directory_watch_fast_poll_tests()
+{
+    const std::string body_a = "return 1\n";
+    const std::string body_b = "return 2\n";
+    const std::string body_c = "return 3\n";
+    CHECK(body_a.size() == body_b.size() && body_b.size() == body_c.size());
+
+    // Settled files are not opened. A same-size edit that still shares a recent
+    // timestamp is. Deleted, oversized, and new files keep the old results.
+    {
+        TempDir dir("unit-dw-fast");
+        CHECK(!dir.path.empty());
+        CHECK(dir.write("settled.luau", body_a));
+        CHECK(dir.write("recent.luau", body_a));
+        CHECK(dir.write("big.luau", std::string(vise::luau::min_max_source_bytes + 32u, 'x')));
+        CHECK(age_file(dir.path / "settled.luau", std::chrono::seconds(30)));
+        CHECK(age_file(dir.path / "big.luau", std::chrono::seconds(30)));
+        std::error_code ec;
+        CHECK(std::filesystem::create_directory(dir.path / "not_a_file.luau", ec) && !ec);
+        std::filesystem::create_symlink(dir.path / "settled.luau", dir.path / "link.luau", ec);
+        const bool linked = !ec;
+
+        vise::luau::DirectoryWatch watch(dir.path, 8u, vise::luau::min_max_source_bytes);
+        CHECK(watch.poll(0.25) == nullptr);
+        CHECK(!watch.unavailable());
+        CHECK(watch.last_content_reads() == 3u);
+        const auto* snapshot = watch.poll(0.25);
+        CHECK(snapshot != nullptr);
+        CHECK(snapshot->size() == 2u);
+        CHECK(snapshot->at(u8"settled.luau") == body_a);
+        CHECK(snapshot->at(u8"recent.luau") == body_a);
+        CHECK(!snapshot->contains(u8"not_a_file.luau"));
+        CHECK(!snapshot->contains(u8"big.luau"));
+        CHECK(watch.oversized().size() == 1u && watch.oversized().contains(u8"big.luau"));
+        if (linked)
+            CHECK(!snapshot->contains(u8"link.luau"));
+        // settled and big are outside the grace window. recent still is.
+        CHECK(watch.last_content_reads() == 1u);
+
+        CHECK(age_file(dir.path / "recent.luau", std::chrono::seconds(30)));
+        CHECK(watch.poll(0.25, true) == snapshot);
+        CHECK(watch.last_content_reads() == 1u);
+        CHECK(watch.poll(0.25, true) == snapshot);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(snapshot->at(u8"settled.luau") == body_a);
+
+        // Same size, same old mtime: the cached bytes stay, and nothing is opened.
+        const auto settled_mtime = std::filesystem::last_write_time(dir.path / "settled.luau", ec);
+        CHECK(!ec);
+        CHECK(dir.write("settled.luau", body_b));
+        std::filesystem::last_write_time(dir.path / "settled.luau", settled_mtime, ec);
+        CHECK(!ec);
+        CHECK(watch.poll(0.25, true) == snapshot);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(snapshot->at(u8"settled.luau") == body_a);
+        {
+#if !defined(_WIN32)
+            if (::geteuid() != 0)
+#endif
+            {
+                ContentLock lock(dir.path / "settled.luau");
+                CHECK(lock.ok());
+                CHECK(watch.poll(0.25, true) == snapshot);
+                CHECK(!watch.unavailable());
+                CHECK(watch.last_content_reads() == 0u);
+                CHECK(snapshot->at(u8"settled.luau") == body_a);
+            }
+        }
+
+        // A recent same-size, same-mtime overwrite is still read.
+        CHECK(dir.write("rapid.luau", body_a));
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && snapshot->at(u8"rapid.luau") == body_a);
+        const auto rapid_mtime = std::filesystem::last_write_time(dir.path / "rapid.luau", ec);
+        CHECK(!ec);
+        CHECK(dir.write("rapid.luau", body_b));
+        std::filesystem::last_write_time(dir.path / "rapid.luau", rapid_mtime, ec);
+        CHECK(!ec);
+        CHECK(watch.poll(0.25, true) == nullptr);
+        snapshot = watch.poll(0.25, true);
+        CHECK(snapshot && snapshot->at(u8"rapid.luau") == body_b);
+
+        // force_reload reads through an old matching timestamp.
+        CHECK(age_file(dir.path / "rapid.luau", std::chrono::seconds(30)));
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.last_content_reads() == 0u);
+        const auto aged_rapid = std::filesystem::last_write_time(dir.path / "rapid.luau", ec);
+        CHECK(!ec);
+        CHECK(dir.write("rapid.luau", body_c));
+        std::filesystem::last_write_time(dir.path / "rapid.luau", aged_rapid, ec);
+        CHECK(!ec);
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(watch.poll(0.25, true, true) == nullptr);
+        CHECK(watch.last_content_reads() >= 1u);
+        snapshot = watch.poll(0.25, true, true);
+        CHECK(snapshot && snapshot->at(u8"rapid.luau") == body_c);
+        CHECK(watch.last_content_reads() >= 1u);
+        CHECK(watch.poll(0.25, true) == snapshot);
+        CHECK(watch.last_content_reads() == 0u);
+
+        // Deleting evicts the cache: the same size and old mtime must not revive stale bytes.
+        const auto rapid_old = std::filesystem::last_write_time(dir.path / "rapid.luau", ec);
+        CHECK(!ec);
+        CHECK(std::filesystem::remove(dir.path / "rapid.luau", ec) && !ec);
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && !snapshot->contains(u8"rapid.luau"));
+        CHECK(dir.write("rapid.luau", body_a));
+        std::filesystem::last_write_time(dir.path / "rapid.luau", rapid_old, ec);
+        CHECK(!ec);
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && snapshot->at(u8"rapid.luau") == body_a);
+
+        // A new file is the only one opened. An unchanged oversized file is not.
+        CHECK(age_file(dir.path / "rapid.luau", std::chrono::seconds(30)));
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.poll(0.25, true) != nullptr);
+        CHECK(watch.last_content_reads() == 0u);
+        CHECK(watch.oversized().contains(u8"big.luau"));
+        CHECK(dir.write("added.luau", body_a));
+        CHECK(watch.poll(0.25) == nullptr);
+        CHECK(watch.last_content_reads() == 1u);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && snapshot->contains(u8"added.luau"));
+        CHECK(snapshot->at(u8"added.luau") == body_a);
+
+        // Shrinking an oversized file puts it back with the scripts.
+        CHECK(dir.write("big.luau", body_a));
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && snapshot->contains(u8"big.luau"));
+        CHECK(snapshot->at(u8"big.luau") == body_a);
+        CHECK(watch.oversized().empty());
+
+        // Growing a settled file removes it again.
+        CHECK(dir.write("settled.luau", std::string(vise::luau::min_max_source_bytes + 8u, 'z')));
+        CHECK(watch.poll(0.25) == nullptr);
+        snapshot = watch.poll(0.25);
+        CHECK(snapshot && !snapshot->contains(u8"settled.luau"));
+        CHECK(watch.oversized().contains(u8"settled.luau"));
+        CHECK(!watch.unavailable());
+    }
+
+    // The game tick must hot-reload a same-second edit, and must not open a settled module.
+    {
+        TempDir dir("unit-dw-hot");
+        CHECK(!dir.path.empty());
+        std::error_code ec;
+        CHECK(std::filesystem::create_directories(dir.path / "lib", ec) && !ec);
+        const std::string mod_v1 = "return \"v1\"\n";
+        const std::string mod_v2 = "return \"v2\"\n";
+        const std::string mod_v3 = "return \"v3\"\n";
+        const std::string mod_v4 = "return \"v4\"\n";
+        CHECK(mod_v1.size() == mod_v2.size() && mod_v2.size() == mod_v3.size() &&
+              mod_v3.size() == mod_v4.size());
+        auto script_of = [](char version) {
+            std::string source = "local value = require(\"mod\")\nlocal script_version = \"s0\"\n";
+            source[source.size() - 3u] = version;
+            source += "vise.on_tick(function()\n"
+                      "    vise.log(\"mod:\" .. value .. \" script:\" .. script_version)\n"
+                      "end)\n";
+            return source;
+        };
+        const std::string script_s1 = script_of('1');
+        const std::string script_s2 = script_of('2');
+        const std::string script_s3 = script_of('3');
+        CHECK(script_s1.size() == script_s2.size() && script_s2.size() == script_s3.size());
+        CHECK(script_s1 != script_s2 && script_s2 != script_s3);
+
+        CHECK(dir.write("main.luau", script_s1));
+        CHECK(dir.write("lib/mod.luau", mod_v1));
+        const auto script_path = dir.path / "main.luau";
+        const auto mod_path = dir.path / "lib" / "mod.luau";
+
+        Host host;
+        CHECK(host.start());
+        CHECK(host.watch(dir.path) == VISE_OK);
+        auto poll = [&] { return host.core.dispatch(0.25) == VISE_OK; };
+        CHECK(poll() && poll());
+        CHECK(host.logs.last_info() == "mod:v1 script:s1");
+        CHECK(host.logs.reload_failures == 0u);
+
+        const auto mod_mtime = std::filesystem::last_write_time(mod_path, ec);
+        CHECK(!ec);
+        CHECK(dir.write("lib/mod.luau", mod_v2));
+        std::filesystem::last_write_time(mod_path, mod_mtime, ec);
+        CHECK(!ec);
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v1 script:s1");
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s1");
+
+        const auto script_mtime = std::filesystem::last_write_time(script_path, ec);
+        CHECK(!ec);
+        CHECK(dir.write("main.luau", script_s2));
+        std::filesystem::last_write_time(script_path, script_mtime, ec);
+        CHECK(!ec);
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s1");
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s2");
+        CHECK(host.logs.reload_failures == 0u);
+
+        CHECK(age_file(mod_path, std::chrono::seconds(30)));
+        CHECK(age_file(script_path, std::chrono::seconds(30)));
+        CHECK(poll() && poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s2");
+        CHECK(host.logs.reload_failures == 0u);
+
+        const auto aged_mod = std::filesystem::last_write_time(mod_path, ec);
+        CHECK(!ec);
+        const auto aged_script = std::filesystem::last_write_time(script_path, ec);
+        CHECK(!ec);
+        CHECK(dir.write("lib/mod.luau", mod_v3));
+        std::filesystem::last_write_time(mod_path, aged_mod, ec);
+        CHECK(!ec);
+        CHECK(dir.write("main.luau", script_s3));
+        std::filesystem::last_write_time(script_path, aged_script, ec);
+        CHECK(!ec);
+        for (int i = 0; i < 4; ++i)
+            CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s2");
+        CHECK(host.logs.reload_failures == 0u);
+
+#if !defined(_WIN32)
+        if (::geteuid() != 0)
+#endif
+        {
+            ContentLock lock(mod_path);
+            CHECK(lock.ok());
+            CHECK(poll() && poll() && poll());
+            CHECK(host.logs.reload_failures == 0u);
+            CHECK(host.logs.last_info() == "mod:v2 script:s2");
+        }
+
+        using clock = std::filesystem::file_time_type::clock;
+        std::filesystem::last_write_time(mod_path, clock::now() + std::chrono::seconds(5), ec);
+        CHECK(!ec);
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v2 script:s2");
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v3 script:s2");
+
+        std::filesystem::last_write_time(script_path, clock::now() + std::chrono::seconds(8), ec);
+        CHECK(!ec);
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v3 script:s2");
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v3 script:s3");
+        CHECK(host.logs.reload_failures == 0u);
+
+        CHECK(std::filesystem::remove(mod_path, ec) && !ec);
+        CHECK(poll() && poll());
+        CHECK(host.logs.reload_failures == 1u);
+        CHECK(host.logs.last_info() == "mod:v3 script:s3");
+
+        CHECK(dir.write("lib/mod.luau", mod_v4));
+        std::filesystem::last_write_time(mod_path, clock::now() + std::chrono::seconds(12), ec);
+        CHECK(!ec);
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v3 script:s3");
+        CHECK(poll());
+        CHECK(host.logs.last_info() == "mod:v4 script:s3");
+
+        CHECK(dir.write("extra.luau", "vise.log(\"added-script\")\n"));
+        CHECK(poll() && poll());
+        CHECK(std::count(host.logs.infos.begin(), host.logs.infos.end(), "added-script") == 1);
+        CHECK(std::filesystem::remove(dir.path / "extra.luau", ec) && !ec);
+        CHECK(poll() && poll());
+        CHECK(std::count(host.logs.infos.begin(), host.logs.infos.end(), "added-script") == 1);
+        CHECK(host.logs.last_info() == "mod:v4 script:s3");
+        CHECK(host.logs.tick_failures == 0u);
+        host.plugin.stop();
+    }
+    return true;
+}
+
 bool directory_watch_unit_tests()
 {
     // 1. Clamping of max_scripts and max_source_bytes.
@@ -6720,6 +7056,7 @@ bool directory_watch_unit_tests()
         }
     }
 
+    CHECK(directory_watch_fast_poll_tests());
     return true;
 }
 
@@ -14912,6 +15249,357 @@ bool anim_library_tests()
     CHECK(bus.logs.last_info() == "count:1");
     CHECK(bus.logs.reload_failures == 0u && bus.logs.tick_failures == 0u && bus.logs.event_failures == 0u);
     bus.plugin.stop();
+
+    static_assert(vise::luau::anim::kSendSignalToPed == 0x78C7A7C05A6882F3ULL);
+    static_assert(vise::luau::anim::kPedBlackboardTriggerEvent == 0xAEAA97FF9C8439D2ULL);
+    static_assert(vise::luau::anim::kSetPedBlackboardBool == 0xE734F08A346BFE06ULL);
+    static_assert(vise::luau::anim::kSetPedBlackboardFloat == 0xB0141D42BC83F724ULL);
+    static_assert(vise::luau::anim::kSetPedBlackboardInt == 0xB3C09450A0ACFEF3ULL);
+    static_assert(vise::luau::anim::kSetPedBlackboardHash == 0x30E9A1F2589D3629ULL);
+    static_assert(vise::luau::anim::kGetPedBlackboardBool == 0x67D296BAB670D188ULL);
+    static_assert(vise::luau::anim::kGetPedBlackboardFloat == 0xEE704BA1A91A72B2ULL);
+    static_assert(vise::luau::anim::kGetPedBlackboardInt == 0xEA39920003C072AFULL);
+    static_assert(vise::luau::anim::kGetPedBlackboardHash == 0x4406F5C340A186E4ULL);
+    static_assert(vise::luau::anim::kRequestTaskInteractionStateTransition == 0x12066AC5987D965FULL);
+
+    const char* network_payload =
+        R"({"kind":"network_def","name":"move_wave","hash32":17,"str_index":9,"addon":true,"path":"C:\\mods\\move_wave.mrf","clips":[]})";
+    const char* clip_payload =
+        R"({"kind":"clip_dict","name":"custom@wave","hash32":2813243498,"str_index":1,"addon":false,"path":"C:\\mods\\wave","clips":[]})";
+    vise::luau::anim::clear_custom_catalog();
+    CHECK(vise::luau::anim::list_network_defs().empty());
+    CHECK(vise::luau::anim::ingest_registered_payload(clip_payload));
+    CHECK(vise::luau::anim::list_network_defs().empty());
+    CHECK(vise::luau::anim::ingest_registered_payload(network_payload));
+    const auto defs = vise::luau::anim::list_network_defs();
+    CHECK(defs.size() == 1u);
+    CHECK(defs[0].kind == "network_def");
+    CHECK(defs[0].name == "move_wave");
+    CHECK(defs[0].hash32 == 17u);
+    CHECK(vise::luau::anim::has_network_def(17u, "", false));
+    CHECK(vise::luau::anim::has_network_def(0u, "MOVE_WAVE", true));
+    CHECK(!vise::luau::anim::has_network_def(1u, "custom@wave", true));
+    CHECK(!vise::luau::anim::has_network_def(0u, "missing", true));
+    vise::luau::anim::clear_custom_catalog();
+
+    Host graph_off;
+    CHECK(graph_off.start());
+    CHECK(graph_off.queue(R"lua(
+        local function fails(fn)
+            local ok = pcall(fn)
+            assert(ok == false)
+        end
+        assert(type(vise.anim.graph) == "table")
+        assert(type(vise.anim.graph.list) == "function")
+        assert(type(vise.anim.graph.has) == "function")
+        assert(type(vise.anim.graph.send_signal) == "function")
+        assert(type(vise.anim.graph.trigger_event) == "function")
+        assert(type(vise.anim.graph.set_bool) == "function")
+        assert(type(vise.anim.graph.set_float) == "function")
+        assert(type(vise.anim.graph.set_int) == "function")
+        assert(type(vise.anim.graph.set_hash) == "function")
+        assert(type(vise.anim.graph.get_bool) == "function")
+        assert(type(vise.anim.graph.get_float) == "function")
+        assert(type(vise.anim.graph.get_int) == "function")
+        assert(type(vise.anim.graph.get_hash) == "function")
+        assert(type(vise.anim.graph.request_transition) == "function")
+        fails(function() vise.anim.graph.list = nil end)
+        fails(function() vise.anim.graph = nil end)
+        local ped = string.char(0x11,0,0,0,0,0,0,0, 0x22,0,0,0,0,0,0,0)
+        local bad = string.char(1, 2, 3)
+        fails(function() vise.anim.graph.send_signal(nil, "MoveSignal") end)
+        fails(function() vise.anim.graph.send_signal(bad, "MoveSignal") end)
+        fails(function() vise.anim.graph.send_signal(ped) end)
+        fails(function() vise.anim.graph.send_signal(ped, "") end)
+        fails(function() vise.anim.graph.send_signal(ped, "  ") end)
+        fails(function() vise.anim.graph.send_signal(ped, "0x") end)
+        fails(function() vise.anim.graph.send_signal(ped, "0x1FFFFFFFF") end)
+        fails(function() vise.anim.graph.send_signal(ped, -1) end)
+        fails(function() vise.anim.graph.send_signal(ped, 1.5) end)
+        fails(function() vise.anim.graph.send_signal(ped, nil) end)
+        fails(function() vise.anim.graph.trigger_event(ped, "") end)
+        fails(function() vise.anim.graph.set_bool(ped, "k") end)
+        fails(function() vise.anim.graph.set_bool(ped, "k", 1) end)
+        fails(function() vise.anim.graph.set_bool(ped, "", true) end)
+        fails(function() vise.anim.graph.set_bool(ped, "k", true, 1.5) end)
+        fails(function() vise.anim.graph.set_bool(ped, "k", true, 1e20) end)
+        fails(function() vise.anim.graph.set_float(ped, "k", 0/0) end)
+        fails(function() vise.anim.graph.set_float(ped, "k", "1") end)
+        fails(function() vise.anim.graph.set_int(ped, "k", 1.5) end)
+        fails(function() vise.anim.graph.set_int(ped, "k", true) end)
+        fails(function() vise.anim.graph.set_hash(ped, "k", "") end)
+        fails(function() vise.anim.graph.set_hash(ped, "k", nil) end)
+        fails(function() vise.anim.graph.get_bool(bad, "k") end)
+        fails(function() vise.anim.graph.get_float(ped, -1) end)
+        fails(function() vise.anim.graph.get_int(ped, 1.5) end)
+        fails(function() vise.anim.graph.get_hash(ped, "") end)
+        fails(function() vise.anim.graph.request_transition(ped, "") end)
+        fails(function() vise.anim.graph.request_transition(ped, "Idle", 1) end)
+        fails(function() vise.anim.graph.has("") end)
+        fails(function() vise.anim.graph.has("0x") end)
+        fails(function() vise.anim.graph.has(-1) end)
+        fails(function() vise.anim.graph.has(nil) end)
+        assert(vise.anim.hash("MoveSignal") == vise.anim.hash("movesignal"))
+        assert(vise.anim.graph.send_signal(ped, "MoveSignal") == false)
+        assert(vise.anim.graph.trigger_event(ped, "MoveSignal") == false)
+        assert(vise.anim.graph.set_bool(ped, "IsAiming", true) == false)
+        assert(vise.anim.graph.set_float(ped, "Speed", 1.5) == false)
+        assert(vise.anim.graph.set_int(ped, "Count", -3) == false)
+        assert(vise.anim.graph.set_hash(ped, "State", "IdleState") == false)
+        assert(vise.anim.graph.get_bool(ped, "IsAiming") == false)
+        assert(vise.anim.graph.get_float(ped, "Speed") == false)
+        assert(vise.anim.graph.get_int(ped, "Count") == false)
+        assert(vise.anim.graph.get_hash(ped, "State") == false)
+        assert(vise.anim.graph.request_transition(ped, "Idle") == false)
+        local listed = vise.anim.graph.list()
+        assert(type(listed) == "table")
+        assert(#listed == 0)
+        assert(vise.anim.graph.has("move_wave") == false)
+        assert(vise.anim.graph.has(17) == false)
+        vise.log("graph_offline_ok")
+    )lua") == VISE_OK);
+    CHECK(graph_off.core.dispatch(0.016) == VISE_OK);
+    CHECK(graph_off.logs.reload_failures == 0u && graph_off.logs.tick_failures == 0u);
+    CHECK(graph_off.logs.last_info() == "graph_offline_ok");
+    graph_off.plugin.stop();
+
+    struct GraphLog {
+        struct Rec {
+            uint64_t native = 0;
+            uint32_t argc = 0;
+            uint64_t args[6]{};
+        };
+        Rec recs[24]{};
+        int n = 0;
+        int transitions = 0;
+
+        void add(uint64_t native, const vise::core::NativeCallContext& call) noexcept
+        {
+            if (n >= 24)
+                return;
+            Rec& rec = recs[n++];
+            rec.native = native;
+            rec.argc = call.arg_count;
+            const uint32_t narg = call.arg_count < 6u ? call.arg_count : 6u;
+            for (uint32_t i = 0; i < narg; ++i)
+                rec.args[i] = call.arg_u64(i);
+        }
+    } graph_log;
+
+    const auto on_signal = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kSendSignalToPed, call);
+        return VISE_OK;
+    };
+    const auto on_event = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kPedBlackboardTriggerEvent, call);
+        return VISE_OK;
+    };
+    const auto on_set_bool = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kSetPedBlackboardBool, call);
+        return VISE_OK;
+    };
+    const auto on_set_float = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kSetPedBlackboardFloat, call);
+        return VISE_OK;
+    };
+    const auto on_set_int = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kSetPedBlackboardInt, call);
+        return VISE_OK;
+    };
+    const auto on_set_hash = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kSetPedBlackboardHash, call);
+        return VISE_OK;
+    };
+    const auto on_get_bool = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kGetPedBlackboardBool, call);
+        call.set_return_u64(1u);
+        return VISE_OK;
+    };
+    const auto on_get_float = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kGetPedBlackboardFloat, call);
+        call.set_return_f32(1.5f);
+        return VISE_OK;
+    };
+    const auto on_get_int = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kGetPedBlackboardInt, call);
+        call.set_return_i32(-3);
+        return VISE_OK;
+    };
+    const auto on_get_hash = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        static_cast<GraphLog*>(user)->add(vise::luau::anim::kGetPedBlackboardHash, call);
+        call.set_return_u64(0xA7B3C1D2u);
+        return VISE_OK;
+    };
+    const auto on_transition = [](void* user, vise::core::NativeCallContext& call) noexcept {
+        auto* log = static_cast<GraphLog*>(user);
+        log->add(vise::luau::anim::kRequestTaskInteractionStateTransition, call);
+        ++log->transitions;
+        call.set_return_u64(log->transitions == 1 ? 1u : 0u);
+        return VISE_OK;
+    };
+
+    vise::core::NativeRegistry graph_registry;
+    CHECK(graph_registry.register_native(vise::luau::anim::kSendSignalToPed, on_signal, &graph_log) ==
+          VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kPedBlackboardTriggerEvent, on_event,
+                                          &graph_log) == VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kSetPedBlackboardBool, on_set_bool,
+                                          &graph_log) == VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kSetPedBlackboardFloat, on_set_float,
+                                          &graph_log) == VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kSetPedBlackboardInt, on_set_int, &graph_log) ==
+          VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kSetPedBlackboardHash, on_set_hash,
+                                          &graph_log) == VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kGetPedBlackboardBool, on_get_bool, &graph_log) ==
+          VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kGetPedBlackboardFloat, on_get_float,
+                                          &graph_log) == VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kGetPedBlackboardInt, on_get_int, &graph_log) ==
+          VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kGetPedBlackboardHash, on_get_hash, &graph_log) ==
+          VISE_OK);
+    CHECK(graph_registry.register_native(vise::luau::anim::kRequestTaskInteractionStateTransition,
+                                          on_transition, &graph_log) == VISE_OK);
+
+    Host graph_live;
+    graph_live.core.set_native_registry(&graph_registry);
+    CHECK(graph_live.start());
+    CHECK(graph_live.queue(R"lua(
+        local ped = string.char(0x11,0,0,0,0,0,0,0, 0x22,0,0,0,0,0,0,0)
+        assert(vise.anim.graph.send_signal(ped, "MoveSignal") == true)
+        assert(vise.anim.graph.send_signal(ped, vise.anim.hash("MoveSignal")) == true)
+        assert(vise.anim.graph.trigger_event(ped, "0xA7B3C1D2") == true)
+        assert(vise.anim.graph.set_bool(ped, "IsAiming", true) == true)
+        assert(vise.anim.graph.set_bool(ped, "IsAiming", false, 250) == true)
+        assert(vise.anim.graph.set_float(ped, "Speed", 1.5, -4) == true)
+        assert(vise.anim.graph.set_int(ped, "Count", -3) == true)
+        assert(vise.anim.graph.set_hash(ped, "State", "IdleState") == true)
+        assert(vise.anim.graph.set_hash(ped, vise.anim.hash("State"), 0xA7B3C1D2, 0) == true)
+        assert(vise.anim.graph.get_bool(ped, "IsAiming") == true)
+        assert(vise.anim.graph.get_float(ped, "Speed") == 1.5)
+        assert(vise.anim.graph.get_int(ped, "Count") == -3)
+        assert(vise.anim.graph.get_hash(ped, "State") == 0xA7B3C1D2)
+        assert(vise.anim.graph.request_transition(ped, "Idle") == true)
+        assert(vise.anim.graph.request_transition(ped, 0xA7B3C1D2, true) == false)
+        vise.log("graph_natives_ok")
+    )lua") == VISE_OK);
+    CHECK(graph_live.core.dispatch(0.016) == VISE_OK);
+    CHECK(graph_live.logs.reload_failures == 0u && graph_live.logs.tick_failures == 0u);
+    CHECK(graph_live.logs.last_info() == "graph_natives_ok");
+    CHECK(graph_log.n == 15);
+    CHECK(graph_log.transitions == 2);
+    const uint32_t signal_hash = vise::luau::anim::joaat32_lower("MoveSignal");
+    const uint32_t aiming_hash = vise::luau::anim::joaat32_lower("IsAiming");
+    const uint32_t speed_hash = vise::luau::anim::joaat32_lower("Speed");
+    const uint32_t count_hash = vise::luau::anim::joaat32_lower("Count");
+    const uint32_t state_hash = vise::luau::anim::joaat32_lower("State");
+    const uint32_t idle_hash = vise::luau::anim::joaat32_lower("IdleState");
+    const uint32_t idle_name_hash = vise::luau::anim::joaat32_lower("Idle");
+    for (int i = 0; i < graph_log.n; ++i) {
+        CHECK(graph_log.recs[i].args[0] == 0x11u);
+        CHECK(graph_log.recs[i].args[1] == 0x22u);
+    }
+    CHECK(graph_log.recs[0].native == vise::luau::anim::kSendSignalToPed);
+    CHECK(graph_log.recs[0].argc == 3u);
+    CHECK(graph_log.recs[0].args[2] == signal_hash);
+    CHECK(graph_log.recs[1].native == vise::luau::anim::kSendSignalToPed);
+    CHECK(graph_log.recs[1].argc == 3u);
+    CHECK(graph_log.recs[1].args[2] == signal_hash);
+    CHECK(graph_log.recs[2].native == vise::luau::anim::kPedBlackboardTriggerEvent);
+    CHECK(graph_log.recs[2].argc == 3u);
+    CHECK(graph_log.recs[2].args[2] == 0xA7B3C1D2u);
+    CHECK(graph_log.recs[3].native == vise::luau::anim::kSetPedBlackboardBool);
+    CHECK(graph_log.recs[3].argc == 5u);
+    CHECK(graph_log.recs[3].args[2] == aiming_hash);
+    CHECK(graph_log.recs[3].args[3] == 1u);
+    CHECK(graph_log.recs[3].args[4] == 0u);
+    CHECK(graph_log.recs[4].native == vise::luau::anim::kSetPedBlackboardBool);
+    CHECK(graph_log.recs[4].argc == 5u);
+    CHECK(graph_log.recs[4].args[3] == 0u);
+    CHECK(graph_log.recs[4].args[4] == 250u);
+    CHECK(graph_log.recs[5].native == vise::luau::anim::kSetPedBlackboardFloat);
+    CHECK(graph_log.recs[5].argc == 5u);
+    CHECK(graph_log.recs[5].args[2] == speed_hash);
+    CHECK(graph_log.recs[5].args[3] == static_cast<uint64_t>(std::bit_cast<uint32_t>(1.5f)));
+    CHECK(static_cast<uint32_t>(graph_log.recs[5].args[4]) == static_cast<uint32_t>(int32_t{-4}));
+    CHECK(graph_log.recs[6].native == vise::luau::anim::kSetPedBlackboardInt);
+    CHECK(graph_log.recs[6].argc == 5u);
+    CHECK(graph_log.recs[6].args[2] == count_hash);
+    CHECK(static_cast<uint32_t>(graph_log.recs[6].args[3]) == static_cast<uint32_t>(int32_t{-3}));
+    CHECK(graph_log.recs[6].args[4] == 0u);
+    CHECK(graph_log.recs[7].native == vise::luau::anim::kSetPedBlackboardHash);
+    CHECK(graph_log.recs[7].argc == 5u);
+    CHECK(graph_log.recs[7].args[2] == state_hash);
+    CHECK(graph_log.recs[7].args[3] == idle_hash);
+    CHECK(graph_log.recs[7].args[4] == 0u);
+    CHECK(graph_log.recs[8].native == vise::luau::anim::kSetPedBlackboardHash);
+    CHECK(graph_log.recs[8].argc == 5u);
+    CHECK(graph_log.recs[8].args[2] == state_hash);
+    CHECK(graph_log.recs[8].args[3] == 0xA7B3C1D2u);
+    CHECK(graph_log.recs[8].args[4] == 0u);
+    CHECK(graph_log.recs[9].native == vise::luau::anim::kGetPedBlackboardBool);
+    CHECK(graph_log.recs[9].argc == 3u);
+    CHECK(graph_log.recs[9].args[2] == aiming_hash);
+    CHECK(graph_log.recs[10].native == vise::luau::anim::kGetPedBlackboardFloat);
+    CHECK(graph_log.recs[10].argc == 3u);
+    CHECK(graph_log.recs[10].args[2] == speed_hash);
+    CHECK(graph_log.recs[11].native == vise::luau::anim::kGetPedBlackboardInt);
+    CHECK(graph_log.recs[11].argc == 3u);
+    CHECK(graph_log.recs[11].args[2] == count_hash);
+    CHECK(graph_log.recs[12].native == vise::luau::anim::kGetPedBlackboardHash);
+    CHECK(graph_log.recs[12].argc == 3u);
+    CHECK(graph_log.recs[12].args[2] == state_hash);
+    CHECK(graph_log.recs[13].native == vise::luau::anim::kRequestTaskInteractionStateTransition);
+    CHECK(graph_log.recs[13].argc == 4u);
+    CHECK(graph_log.recs[13].args[2] == idle_name_hash);
+    CHECK(graph_log.recs[13].args[3] == 0u);
+    CHECK(graph_log.recs[14].native == vise::luau::anim::kRequestTaskInteractionStateTransition);
+    CHECK(graph_log.recs[14].argc == 4u);
+    CHECK(graph_log.recs[14].args[2] == 0xA7B3C1D2u);
+    CHECK(graph_log.recs[14].args[3] == 1u);
+    graph_live.plugin.stop();
+
+    vise::luau::anim::clear_custom_catalog();
+    Host graph_bus;
+    CHECK(graph_bus.start());
+    CHECK(graph_bus.queue(R"lua(
+        vise.events.on("vise.vfs.anim_registered", function()
+            local list = vise.anim.graph.list()
+            if #list < 1 then
+                return
+            end
+            assert(#list == 1)
+            assert(list[1].kind == "network_def")
+            assert(list[1].name == "move_wave")
+            assert(list[1].hash32 == 17)
+            assert(list[1].str_index == 9)
+            assert(list[1].addon == true)
+            assert(list[1].path == "C:\\mods\\move_wave.mrf")
+            assert(#list[1].clips == 0)
+            assert(vise.anim.graph.has("move_wave") == true)
+            assert(vise.anim.graph.has("MOVE_WAVE") == true)
+            assert(vise.anim.graph.has(17) == true)
+            assert(vise.anim.graph.has("0x11") == true)
+            assert(vise.anim.graph.has("custom@wave") == false)
+            assert(vise.anim.graph.has(2813243498) == false)
+            vise.log("graph_catalog_ok")
+        end)
+    )lua") == VISE_OK);
+    CHECK(graph_bus.core.dispatch(0.016) == VISE_OK);
+    CHECK(graph_bus.core.emit_event("vise.vfs.anim_registered", clip_payload) == VISE_OK);
+    CHECK(graph_bus.core.emit_event("vise.vfs.anim_registered", network_payload) == VISE_OK);
+    CHECK(graph_bus.core.dispatch(0.016) == VISE_OK);
+    bool saw_graph_catalog = false;
+    for (const auto& line : graph_bus.logs.infos) {
+        if (line == "graph_catalog_ok")
+            saw_graph_catalog = true;
+    }
+    CHECK(saw_graph_catalog);
+    CHECK(graph_bus.logs.reload_failures == 0u && graph_bus.logs.tick_failures == 0u &&
+          graph_bus.logs.event_failures == 0u);
+    graph_bus.plugin.stop();
+    vise::luau::anim::clear_custom_catalog();
     return true;
 }
 
@@ -15352,6 +16040,475 @@ bool dev_bridge_tests()
     return true;
 }
 
+bool write_text_file(const std::filesystem::path& file, std::string_view content)
+{
+    std::error_code ec;
+    if (!file.parent_path().empty())
+        std::filesystem::create_directories(file.parent_path(), ec);
+    if (ec)
+        return false;
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    if (!out)
+        return false;
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.close();
+    return static_cast<bool>(out);
+}
+
+std::string addon_record(std::string_view id, std::string_view name)
+{
+    const std::uint64_t hash = vise::luau::model_hash64(id);
+    static constexpr char digits[] = "0123456789abcdef";
+    char hex[16];
+    std::uint64_t value = hash;
+    for (int i = 15; i >= 0; --i) {
+        hex[i] = digits[value & 0xFu];
+        value >>= 4u;
+    }
+    std::string line;
+    line.reserve(id.size() + name.size() + 18u);
+    line.append(id);
+    line.push_back('\t');
+    line.append(hex, 16u);
+    line.push_back('\t');
+    line.append(name);
+    line.push_back('\n');
+    return line;
+}
+
+std::string generic_utf8(const std::filesystem::path& path)
+{
+    const auto text = path.generic_u8string();
+    return std::string(text.begin(), text.end());
+}
+
+bool same_path(const std::filesystem::path& left, const std::filesystem::path& right)
+{
+    return left.lexically_normal() == right.lexically_normal();
+}
+
+const vise::luau::VehicleAddon* find_addon(const std::vector<vise::luau::VehicleAddon>& rows,
+                                           std::string_view id)
+{
+    for (const auto& row : rows) {
+        if (row.id == id)
+            return &row;
+    }
+    return nullptr;
+}
+
+bool vehicle_addons_tests()
+{
+    constexpr std::uint64_t kCreekHash = 5212437989764621ULL;
+    constexpr std::string_view kCreekHex = "001284af4acb2e0d";
+    constexpr std::uint64_t kKestrelHash = 0xb9b296cd940e3afeULL;
+    constexpr std::string_view kKestrelHex = "b9b296cd940e3afe";
+    constexpr std::uint64_t kExactHashLimit = 9007199254740992ULL;
+
+    CHECK(vise::luau::model_hash64("forge_kestrel") == kKestrelHash);
+    CHECK(vise::luau::model_hash64("ckw") == kCreekHash);
+    CHECK(vise::luau::model_hash64("CKW") == kCreekHash);
+    static_assert(static_cast<double>(kCreekHash) == 5212437989764621.0);
+    static_assert(kCreekHash <= kExactHashLimit);
+    static_assert(kKestrelHash > kExactHashLimit);
+
+    std::uint64_t parsed_hash = 1u;
+    CHECK(vise::luau::addon_hash_from_number(0.0, parsed_hash) && parsed_hash == 0u);
+    CHECK(vise::luau::addon_hash_from_number(static_cast<double>(kCreekHash), parsed_hash) &&
+          parsed_hash == kCreekHash);
+    CHECK(vise::luau::addon_hash_from_number(static_cast<double>(kExactHashLimit), parsed_hash) &&
+          parsed_hash == kExactHashLimit);
+    CHECK(!vise::luau::addon_hash_from_number(-1.0, parsed_hash));
+    CHECK(!vise::luau::addon_hash_from_number(1.5, parsed_hash));
+    CHECK(!vise::luau::addon_hash_from_number(static_cast<double>(kExactHashLimit) + 2.0, parsed_hash));
+    CHECK(!vise::luau::addon_hash_from_number(std::numeric_limits<double>::quiet_NaN(), parsed_hash));
+    CHECK(!vise::luau::addon_hash_from_number(std::numeric_limits<double>::infinity(), parsed_hash));
+    CHECK(!vise::luau::addon_hash_from_number(static_cast<double>(kKestrelHash), parsed_hash));
+
+    const auto creek_name = vise::luau::parse_addon_query("  Creek  ");
+    CHECK(creek_name.kind == vise::luau::AddonQueryKind::name);
+    CHECK(creek_name.name == "Creek");
+    const auto creek_hex = vise::luau::parse_addon_query(std::string(" ") + std::string(kCreekHex) + " ");
+    CHECK(creek_hex.kind == vise::luau::AddonQueryKind::hash && creek_hex.hash == kCreekHash);
+    const auto creek_prefixed = vise::luau::parse_addon_query(std::string("0X") + std::string(kCreekHex));
+    CHECK(creek_prefixed.kind == vise::luau::AddonQueryKind::hash && creek_prefixed.hash == kCreekHash);
+    const auto kestrel_hex = vise::luau::parse_addon_query(std::string(kKestrelHex));
+    CHECK(kestrel_hex.kind == vise::luau::AddonQueryKind::hash && kestrel_hex.hash == kKestrelHash);
+    const std::string kestrel_upper = [&] {
+        std::string text(kKestrelHex);
+        for (char& ch : text) {
+            if (ch >= 'a' && ch <= 'f')
+                ch = static_cast<char>(ch - 'a' + 'A');
+        }
+        return text;
+    }();
+    const auto kestrel_upper_query = vise::luau::parse_addon_query(kestrel_upper);
+    CHECK(kestrel_upper_query.kind == vise::luau::AddonQueryKind::hash);
+    CHECK(kestrel_upper_query.hash == kKestrelHash);
+    CHECK(vise::luau::parse_addon_query("").kind == vise::luau::AddonQueryKind::invalid);
+    CHECK(vise::luau::parse_addon_query("   ").kind == vise::luau::AddonQueryKind::invalid);
+    CHECK(vise::luau::parse_addon_query("0x").kind == vise::luau::AddonQueryKind::invalid);
+    CHECK(vise::luau::parse_addon_query(std::string("0x") + std::string(16u, 'f') + "1").kind ==
+          vise::luau::AddonQueryKind::invalid);
+    CHECK(vise::luau::parse_addon_query(std::string("\tckw\n")).kind == vise::luau::AddonQueryKind::invalid);
+    CHECK(vise::luau::parse_addon_query(std::string(129u, 'a')).kind == vise::luau::AddonQueryKind::invalid);
+    const auto long_name = vise::luau::parse_addon_query(std::string(128u, 'a'));
+    CHECK(long_name.kind == vise::luau::AddonQueryKind::name && long_name.name.size() == 128u);
+    const auto decimal_text = vise::luau::parse_addon_query(std::to_string(kCreekHash));
+    CHECK(decimal_text.kind == vise::luau::AddonQueryKind::hash);
+    CHECK(decimal_text.hash != kCreekHash);
+    const auto decimal_name = vise::luau::parse_addon_query("521243798976462");
+    CHECK(decimal_name.kind == vise::luau::AddonQueryKind::name);
+
+    CHECK(vise::luau::vehicle_addon_root_for_scripts_dir({}).empty());
+    CHECK(vise::luau::list_vehicle_addons({}).empty());
+
+    TempDir missing("addon-missing");
+    CHECK(!missing.path.empty());
+    CHECK(vise::luau::list_vehicle_addons(missing.path).empty());
+    CHECK(vise::luau::list_vehicle_addons(missing.path / "no-such").empty());
+    CHECK(vise::luau::vehicle_addon_root_for_scripts_dir(missing.path / "scripts").empty());
+    CHECK(write_text_file(missing.path / "not-a-dir", "x"));
+    CHECK(vise::luau::vehicle_addon_root_for_scripts_dir(missing.path / "not-a-dir").empty());
+
+    const auto scripts = missing.path / "scripts";
+    CHECK(std::filesystem::create_directories(scripts));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "mods" / "stream"));
+
+    CHECK(write_text_file(missing.path / "vise-vfs.ini",
+                          "[other]\nstream_dir = wrong\n[VFS]\nStream_Dir = \"packs/quoted\" ; note\n"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "packs" / "quoted"));
+    CHECK(write_text_file(missing.path / "vise-vfs.ini", "[vfs]\nstream_dir = ../outside\n"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "mods" / "stream"));
+    CHECK(write_text_file(missing.path / "vise-vfs.ini", "[vfs]\nstream_dir =\n"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "mods" / "stream"));
+    CHECK(write_text_file(scripts / "vise-vfs.ini", "[vfs]\nstream_dir = from-scripts\n"));
+    CHECK(write_text_file(missing.path / "vise-vfs.ini", "[vfs]\nstream_dir = from-game\n"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "from-game"));
+    CHECK(std::filesystem::remove(missing.path / "vise-vfs.ini"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "from-scripts"));
+    CHECK(std::filesystem::remove(scripts / "vise-vfs.ini"));
+
+    TempDir absolute_root("addon-abs");
+    CHECK(!absolute_root.path.empty());
+    CHECK(write_text_file(missing.path / "vise-vfs.ini",
+                          "[vfs]\nstream_dir = " + generic_utf8(absolute_root.path) + "\n"));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts), absolute_root.path));
+    CHECK(write_text_file(absolute_root.path / "VehicleForge" / "addons.tsv",
+                          addon_record("ckw", "Creek")));
+    const auto absolute_rows = vise::luau::list_vehicle_addons(
+        vise::luau::vehicle_addon_root_for_scripts_dir(scripts));
+    CHECK(absolute_rows.size() == 1u);
+    CHECK(absolute_rows[0].id == "ckw");
+    CHECK(absolute_rows[0].hash == kCreekHex);
+    std::string huge_ini(65537u, ' ');
+    huge_ini.replace(0u, 24u, "[vfs]\nstream_dir = nope\n");
+    CHECK(write_text_file(missing.path / "vise-vfs.ini", huge_ini));
+    CHECK(same_path(vise::luau::vehicle_addon_root_for_scripts_dir(scripts),
+                    missing.path / "mods" / "stream"));
+
+    TempDir catalog("addon-catalog");
+    CHECK(!catalog.path.empty());
+    const auto stream = catalog.path / "mods" / "stream";
+    const std::string kestrel = addon_record("forge_kestrel", "Kestrel");
+    const std::string creek = addon_record("ckw", "Creek");
+    CHECK(creek.find(std::string(kCreekHex)) != std::string::npos);
+    CHECK(kestrel.find(std::string(kKestrelHex)) != std::string::npos);
+
+    CHECK(vise::luau::list_vehicle_addons(catalog.path).empty());
+    CHECK(write_text_file(stream / "VehicleSDKStudio" / "addons.tsv", kestrel));
+    const auto legacy_only = vise::luau::list_vehicle_addons(stream);
+    CHECK(legacy_only.size() == 1u);
+    CHECK(legacy_only[0].id == "forge_kestrel");
+    CHECK(legacy_only[0].name == "Kestrel");
+    CHECK(legacy_only[0].model == "forge_kestrel");
+    CHECK(legacy_only[0].hash == kKestrelHex);
+    CHECK(legacy_only[0].hash_value == kKestrelHash);
+    CHECK(legacy_only[0].maker.empty() && legacy_only[0].category.empty());
+    CHECK(legacy_only[0].path.ends_with("VehicleSDKStudio/addons.tsv"));
+    const auto nested = vise::luau::list_vehicle_addons(catalog.path);
+    CHECK(nested.size() == 1u && nested[0].id == "forge_kestrel");
+
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", ""));
+    CHECK(vise::luau::list_vehicle_addons(stream).empty());
+    CHECK(vise::luau::list_vehicle_addons(catalog.path).empty());
+
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", "this is not a record\n"));
+    CHECK(vise::luau::list_vehicle_addons(stream).empty());
+
+    CHECK(std::filesystem::remove(stream / "VehicleForge" / "addons.tsv"));
+    CHECK(vise::luau::list_vehicle_addons(stream).size() == 1u);
+
+    std::string mixed;
+    mixed += creek;
+    mixed += "\n";
+    mixed += "not a record\n";
+    mixed += "CKW\t" + std::string(kCreekHex) + "\tNope\n";
+    mixed += "ckw\t" + kestrel_upper + "\tBadHex\n";
+    mixed += "ckw\t0000000000000001\tMismatch\n";
+    mixed += std::string(65u, 'a') + "\t" + std::string(kCreekHex) + "\tTooLongId\n";
+    mixed += addon_record("edge", std::string(65u, 'B'));
+    mixed += addon_record(std::string(64u, 'a'), "Boundary");
+    mixed += addon_record("edge", std::string(64u, 'C'));
+    mixed += "ckw\t" + std::string(kCreekHex) + "\tCreek\textra\n";
+    mixed += "abcdef0123456789\t" + std::string(kCreekHex) + "\tWrongHash\n";
+    mixed += kestrel;
+    mixed += creek;
+    std::string crlf_bus = addon_record("crlf_bus", "Bus");
+    CHECK(!crlf_bus.empty() && crlf_bus.back() == '\n');
+    crlf_bus.pop_back();
+    crlf_bus += "\r\n";
+    mixed += crlf_bus;
+    mixed += addon_record("abcdef0123456789", "Hex Id");
+    std::string bom_mixed;
+    bom_mixed.push_back(static_cast<char>(0xEF));
+    bom_mixed.push_back(static_cast<char>(0xBB));
+    bom_mixed.push_back(static_cast<char>(0xBF));
+    bom_mixed += mixed;
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", bom_mixed));
+
+    const auto rows = vise::luau::list_vehicle_addons(stream);
+    CHECK(rows.size() == 6u);
+    CHECK(rows[0].id == "ckw" && rows[0].name == "Creek" && rows[0].model == "ckw");
+    CHECK(rows[0].hash == kCreekHex && rows[0].hash_value == kCreekHash);
+    CHECK(rows[0].maker.empty() && rows[0].category.empty());
+    CHECK(rows[0].path.ends_with("VehicleForge/addons.tsv"));
+    CHECK(rows[1].id == std::string(64u, 'a') && rows[1].name == "Boundary");
+    CHECK(rows[2].id == "edge" && rows[2].name == std::string(64u, 'C'));
+    CHECK(rows[3].id == "forge_kestrel" && rows[3].name == "Kestrel");
+    CHECK(rows[4].id == "crlf_bus" && rows[4].name == "Bus");
+    CHECK(rows[5].id == "abcdef0123456789" && rows[5].name == "Hex Id");
+    CHECK(find_addon(rows, "ckw") != nullptr && find_addon(rows, "CKW") == nullptr);
+    const auto* hex_id = find_addon(rows, "abcdef0123456789");
+    CHECK(hex_id != nullptr);
+    const auto hex_id_query = vise::luau::parse_addon_query(hex_id->id);
+    CHECK(hex_id_query.kind == vise::luau::AddonQueryKind::hash);
+    CHECK(hex_id_query.hash != hex_id->hash_value);
+    CHECK(vise::luau::addon_matches(*hex_id, hex_id_query));
+
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("ckw")));
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("CKW")));
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("  creek  ")));
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("FORGE_KESTREL")));
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("kestrel")));
+    CHECK(vise::luau::any_addon_matches(rows, creek_hex));
+    CHECK(vise::luau::any_addon_matches(rows, creek_prefixed));
+    CHECK(vise::luau::any_addon_matches(rows, kestrel_hex));
+    CHECK(vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query(std::string("0x") + std::string(kKestrelHex))));
+    vise::luau::AddonQuery creek_number;
+    creek_number.kind = vise::luau::AddonQueryKind::hash;
+    creek_number.hash = kCreekHash;
+    CHECK(vise::luau::any_addon_matches(rows, creek_number));
+    CHECK(!vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("missing")));
+    CHECK(!vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query(std::to_string(kCreekHash))));
+    CHECK(!vise::luau::any_addon_matches(rows, vise::luau::parse_addon_query("")));
+    vise::luau::AddonQuery other_number;
+    other_number.kind = vise::luau::AddonQueryKind::hash;
+    other_number.hash = 1u;
+    CHECK(!vise::luau::any_addon_matches(rows, other_number));
+    CHECK(!vise::luau::any_addon_matches({}, creek_number));
+
+    std::string capped;
+    for (int i = 0; i < 257; ++i) {
+        std::string id = "car_";
+        if (i < 100)
+            id.push_back('0');
+        if (i < 10)
+            id.push_back('0');
+        id += std::to_string(i);
+        capped += addon_record(id, "N");
+    }
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", capped));
+    const auto capped_rows = vise::luau::list_vehicle_addons(stream);
+    CHECK(capped_rows.size() == 256u);
+    CHECK(capped_rows.front().id == "car_000");
+    CHECK(capped_rows.back().id == "car_255");
+    CHECK(find_addon(capped_rows, "car_256") == nullptr);
+
+    std::string exact = creek;
+    CHECK(exact.size() < 65536u);
+    exact.append(65536u - exact.size(), '\n');
+    CHECK(exact.size() == 65536u);
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", exact));
+    const auto exact_rows = vise::luau::list_vehicle_addons(stream);
+    CHECK(exact_rows.size() == 1u && exact_rows[0].id == "ckw");
+    exact.push_back('x');
+    CHECK(exact.size() == 65537u);
+    CHECK(write_text_file(stream / "VehicleForge" / "addons.tsv", exact));
+    CHECK(vise::luau::list_vehicle_addons(stream).empty());
+
+    CHECK(std::filesystem::remove_all(stream / "VehicleForge"));
+    CHECK(std::filesystem::create_directory(stream / "VehicleForge"));
+    CHECK(write_text_file(stream / "VehicleSDKStudio" / "addons.tsv", kestrel));
+    CHECK(vise::luau::list_vehicle_addons(stream).size() == 1u);
+    CHECK(std::filesystem::create_directories(stream / "VehicleForge" / "addons.tsv"));
+    CHECK(vise::luau::list_vehicle_addons(stream).empty());
+    CHECK(std::filesystem::remove_all(stream / "VehicleForge"));
+    CHECK(write_text_file(stream / "VehicleForge", "not-a-directory"));
+    CHECK(vise::luau::list_vehicle_addons(stream).empty());
+
+    // Fallback root (e.g. %LOCALAPPDATA% on Windows) is consulted only when primary is absent.
+    TempDir fb_dir("addon-fallback");
+    CHECK(!fb_dir.path.empty());
+    CHECK(write_text_file(fb_dir.path / "VehicleForge" / "addons.tsv", creek));
+    const auto empty_primary = fb_dir.path / "empty_primary";
+    CHECK(std::filesystem::create_directories(empty_primary));
+    const auto fb_rows = vise::luau::list_vehicle_addons_with_fallback(empty_primary, fb_dir.path);
+    CHECK(fb_rows.size() == 1u && fb_rows[0].id == "ckw");
+    // An empty primary index is authoritative and does not fall back.
+    CHECK(write_text_file(empty_primary / "VehicleForge" / "addons.tsv", ""));
+    CHECK(vise::luau::list_vehicle_addons_with_fallback(empty_primary, fb_dir.path).empty());
+
+    Host bare;
+    CHECK(bare.start());
+    CHECK(bare.queue(R"lua(
+        assert(type(vise.vehicle_addons) == "table")
+        assert(type(vise.vehicle_addons.list) == "function")
+        assert(type(vise.vehicle_addons.has) == "function")
+        assert(#vise.vehicle_addons.list() == 0)
+        assert(vise.vehicle_addons.has("ckw") == false)
+        assert(vise.vehicle_addons.has("Creek") == false)
+        assert(vise.vehicle_addons.has(5212437989764621) == false)
+        local function fails(fn)
+            assert(pcall(fn) == false)
+        end
+        fails(function() vise.vehicle_addons.has(nil) end)
+        fails(function() vise.vehicle_addons.has(true) end)
+        fails(function() vise.vehicle_addons.has({}) end)
+        fails(function() vise.vehicle_addons.list = nil end)
+        fails(function() vise.vehicle_addons.extra = 1 end)
+        vise.log("addons_unwatched_ok")
+    )lua") == VISE_OK);
+    CHECK(bare.core.dispatch(0.016) == VISE_OK);
+    CHECK(bare.logs.reload_failures == 0u && bare.logs.tick_failures == 0u);
+    CHECK(bare.logs.last_info() == "addons_unwatched_ok");
+    bare.plugin.stop();
+
+    TempDir watched_missing("addon-watch-missing");
+    CHECK(!watched_missing.path.empty());
+    const auto missing_scripts = watched_missing.path / "scripts";
+    CHECK(write_text_file(missing_scripts / "probe.luau", R"lua(
+        assert(#vise.vehicle_addons.list() == 0)
+        assert(vise.vehicle_addons.has("ckw") == false)
+        assert(vise.vehicle_addons.has("001284af4acb2e0d") == false)
+        assert(vise.vehicle_addons.has(5212437989764621) == false)
+        vise.log("addons_missing_ok")
+    )lua"));
+    Host missing_host;
+    CHECK(missing_host.start());
+    CHECK(missing_host.watch(missing_scripts) == VISE_OK);
+    CHECK(missing_host.core.dispatch(0.0) == VISE_OK);
+    CHECK(missing_host.core.dispatch(0.25) == VISE_OK);
+    CHECK(missing_host.logs.reload_failures == 0u && missing_host.logs.tick_failures == 0u);
+    CHECK(missing_host.logs.last_info() == "addons_missing_ok");
+    missing_host.plugin.stop();
+
+    TempDir watched_forge("addon-watch-forge");
+    CHECK(!watched_forge.path.empty());
+    const auto forge_scripts = watched_forge.path / "scripts";
+    const auto forge_stream = watched_forge.path / "data" / "stream";
+    std::string forge_catalog = creek;
+    forge_catalog += "not a record\n";
+    forge_catalog += "CKW\t" + std::string(kCreekHex) + "\tNope\n";
+    forge_catalog += std::string(65u, 'd') + "\t" + std::string(kCreekHex) + "\tToo\n";
+    forge_catalog += kestrel;
+    forge_catalog += creek;
+    CHECK(write_text_file(forge_stream / "VehicleForge" / "addons.tsv", forge_catalog));
+    CHECK(write_text_file(forge_stream / "VehicleSDKStudio" / "addons.tsv",
+                          addon_record("legacy_only", "Legacy")));
+    CHECK(write_text_file(watched_forge.path / "vise-vfs.ini", "[vfs]\nstream_dir = data/stream\n"));
+    const auto forge_rows = vise::luau::list_vehicle_addons(forge_stream);
+    CHECK(forge_rows.size() == 2u);
+    CHECK(forge_rows[0].id == "ckw" && forge_rows[1].id == "forge_kestrel");
+    const std::string forge_source =
+        "local list = vise.vehicle_addons.list()\n"
+        "assert(#list == 2)\n"
+        "local function row(item, id, name, hash)\n"
+        "    assert(item.id == id)\n"
+        "    assert(item.name == name)\n"
+        "    assert(item.model == id)\n"
+        "    assert(item.hash == hash)\n"
+        "    assert(item.maker == \"\")\n"
+        "    assert(item.category == \"\")\n"
+        "    assert(string.find(item.path, \"VehicleForge/addons.tsv\", 1, true) ~= nil)\n"
+        "end\n"
+        "row(list[1], \"ckw\", \"Creek\", \"" + std::string(kCreekHex) + "\")\n"
+        "row(list[2], \"forge_kestrel\", \"Kestrel\", \"" + std::string(kKestrelHex) + "\")\n"
+        "assert(vise.vehicle_addons.has(\"ckw\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"CKW\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"  Creek  \") == true)\n"
+        "assert(vise.vehicle_addons.has(\"FORGE_KESTREL\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"kestrel\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"legacy_only\") == false)\n"
+        "assert(vise.vehicle_addons.has(\"" + std::string(kCreekHex) + "\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"0x" + std::string(kCreekHex) + "\") == true)\n"
+        "assert(vise.vehicle_addons.has(\"0X" + std::string(kKestrelHex) + "\") == true)\n"
+        "assert(vise.vehicle_addons.has(" + std::to_string(kCreekHash) + ") == true)\n"
+        "assert(vise.vehicle_addons.has(\"" + std::to_string(kCreekHash) + "\") == false)\n"
+        "assert(vise.vehicle_addons.has(\"missing\") == false)\n"
+        "assert(vise.vehicle_addons.has(\"\") == false)\n"
+        "assert(vise.vehicle_addons.has(-1) == false)\n"
+        "assert(vise.vehicle_addons.has(1.5) == false)\n"
+        "assert(vise.vehicle_addons.has(0/0) == false)\n"
+        "assert(vise.vehicle_addons.has(1/0) == false)\n"
+        "assert(vise.vehicle_addons.has(9007199254740994) == false)\n"
+        "assert(vise.vehicle_addons.has(string.rep(\"a\", 129)) == false)\n"
+        "assert(vise.vehicle_addons.has(string.char(1)) == false)\n"
+        "local function fails(fn)\n"
+        "    assert(pcall(fn) == false)\n"
+        "end\n"
+        "fails(function() vise.vehicle_addons.has(nil) end)\n"
+        "fails(function() vise.vehicle_addons.has({}) end)\n"
+        "vise.log(\"addons_forge_ok\")\n";
+    CHECK(write_text_file(forge_scripts / "probe.luau", forge_source));
+    Host forge_host;
+    CHECK(forge_host.start());
+    CHECK(forge_host.watch(forge_scripts) == VISE_OK);
+    CHECK(forge_host.core.dispatch(0.0) == VISE_OK);
+    CHECK(forge_host.core.dispatch(0.25) == VISE_OK);
+    CHECK(forge_host.logs.reload_failures == 0u && forge_host.logs.tick_failures == 0u);
+    CHECK(forge_host.logs.last_info() == "addons_forge_ok");
+    forge_host.plugin.stop();
+
+    TempDir watched_legacy("addon-watch-legacy");
+    CHECK(!watched_legacy.path.empty());
+    const auto legacy_scripts = watched_legacy.path / "scripts";
+    CHECK(write_text_file(watched_legacy.path / "mods" / "stream" / "VehicleSDKStudio" / "addons.tsv",
+                          kestrel));
+    CHECK(write_text_file(legacy_scripts / "probe.luau", R"lua(
+        local list = vise.vehicle_addons.list()
+        assert(#list == 1)
+        assert(list[1].id == "forge_kestrel")
+        assert(list[1].name == "Kestrel")
+        assert(list[1].model == "forge_kestrel")
+        assert(list[1].hash == "b9b296cd940e3afe")
+        assert(list[1].maker == "")
+        assert(list[1].category == "")
+        assert(string.find(list[1].path, "VehicleSDKStudio/addons.tsv", 1, true) ~= nil)
+        assert(vise.vehicle_addons.has("forge_kestrel") == true)
+        assert(vise.vehicle_addons.has("KESTREL") == true)
+        assert(vise.vehicle_addons.has("0xb9b296cd940e3afe") == true)
+        assert(vise.vehicle_addons.has("ckw") == false)
+        vise.log("addons_legacy_ok")
+    )lua"));
+    Host legacy_host;
+    CHECK(legacy_host.start());
+    CHECK(legacy_host.watch(legacy_scripts) == VISE_OK);
+    CHECK(legacy_host.core.dispatch(0.0) == VISE_OK);
+    CHECK(legacy_host.core.dispatch(0.25) == VISE_OK);
+    CHECK(legacy_host.logs.reload_failures == 0u && legacy_host.logs.tick_failures == 0u);
+    CHECK(legacy_host.logs.last_info() == "addons_legacy_ok");
+    legacy_host.plugin.stop();
+
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     const std::string_view scenario = argc == 2 ? argv[1] : "";
@@ -15442,8 +16599,10 @@ int main(int argc, char** argv)
         return v070_api_tests() ? 0 : 1;
     if (scenario == "anim")
         return anim_library_tests() ? 0 : 1;
+    if (scenario == "vehicle_addons")
+        return vehicle_addons_tests() ? 0 : 1;
     std::fputs(
-        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, game_ui_map, or v070\n",
+        "Expected unit, story, events, storage, input, linux_evdev_input, diagnostics, showcases, timers_hashes, require_and_config, module_reload, settings_callbacks, gameui_cleanup, gameui_pages, gameui_ownership, gameui_demo, gameui_choices, menu_owners, menu_bridge_and_libs, list_menu_helpers, directory_watch, unload, audio_opus, audio_spatial, game_ui_map_points, game_ui_labels, error_messages, phone_canvas, phone_contacts, phone_home_apps, phone_call_screen, ui_kit, gameui_atlas, modder_dx, debug_draw, game_ui_map, v070, or vehicle_addons\n",
         stderr);
     return 2;
 }

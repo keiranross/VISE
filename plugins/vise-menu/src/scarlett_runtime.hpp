@@ -157,10 +157,15 @@ struct VehiclePoolSnapshot {
                                        vise::NativeHandle& out_vehicle) noexcept;
 
 // Finds the closest empty vehicle within max_distance meters of player_pos.
+// The raw pool can omit a Vehicle Forge add-on, so `tracked` (the last add-on
+// spawn, model `tracked_model`) is considered before the pool walk. Pass a
+// default handle and 0 to ignore it. The pool walk itself is unchanged.
 [[nodiscard]] bool find_nearest_empty_vehicle(const natives::Invoker& inv,
                                               vise::Vec3 player_pos,
                                               float max_distance,
-                                              vise::NativeHandle& out_vehicle) noexcept;
+                                              vise::NativeHandle& out_vehicle,
+                                              vise::NativeHandle tracked = {},
+                                              uint64_t tracked_model = 0u) noexcept;
 
 // SEH-guarded walk of g_RawVehiclePool (0x0ABBE8C8) returning vehicles within max_distance
 // meters of center (excluding exclude_vehicle). Offline-safe (returns empty when image not mapped).
@@ -776,6 +781,13 @@ struct OutfitSlotStripResult {
 [[nodiscard]] OutfitSlotStripResult strip_ped_outfit_slot(const natives::Invoker& inv,
                                                          vise::NativeHandle ped,
                                                          uint32_t menu_tag_hash) noexcept;
+
+// Reads the live outfit item hashes currently worn by `ped` from g_OutfitCollectionPool
+// via COPY_PED_OUTFIT_TO_COLLECTION without mutating the ped. Returns false offline or if
+// the collection pool cannot be inspected.
+[[nodiscard]] bool read_live_ped_outfit_items(const natives::Invoker& inv,
+                                              vise::NativeHandle ped,
+                                              std::vector<uint32_t>& out_items);
 
 // Clears PERSCHAR / preset outfit overrides for a story protagonist so live wardrobe
 // changes are not overwritten by story mission outfits.

@@ -631,9 +631,9 @@ struct InputPoller {
         return (GetAsyncKeyState(vk) & 0x8000) != 0;
     }
 
-    static char vk_to_filter_char(int vk, bool shift, bool altgr) noexcept {
+    static std::string vk_to_filter_utf8(int vk, bool shift, bool altgr) {
         if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
-            return static_cast<char>('0' + (vk - VK_NUMPAD0));
+            return std::string(1u, static_cast<char>('0' + (vk - VK_NUMPAD0)));
         }
         BYTE key_state[256]{};
         if (shift) {
@@ -649,16 +649,23 @@ struct InputPoller {
         if ((GetKeyState(VK_CAPITAL) & 1) != 0) {
             key_state[VK_CAPITAL] = 0x01u;
         }
-        wchar_t buf[4]{};
+        wchar_t buf[8]{};
         const UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);
-        const int n = ToUnicode(static_cast<UINT>(vk), scan, key_state, buf, 4, 0x04u);
-        if (n == 1 && buf[0] >= 0x20 && buf[0] <= 0x7E) {
-            return static_cast<char>(buf[0]);
+        const int n = ToUnicode(static_cast<UINT>(vk), scan, key_state, buf, 8, 0x04u);
+        if (n > 0) {
+            const int utf8_len = WideCharToMultiByte(CP_UTF8, 0, buf, n, nullptr, 0, nullptr, nullptr);
+            if (utf8_len > 0) {
+                std::string out(static_cast<std::size_t>(utf8_len), '\0');
+                if (WideCharToMultiByte(CP_UTF8, 0, buf, n, out.data(), utf8_len, nullptr, nullptr) == utf8_len) {
+                    return out;
+                }
+            }
         }
         if (n < 0) {
-            return '\0';
+            return {};
         }
-        return altgr ? '\0' : fallback_filter_char_us(vk, shift);
+        const char fallback = altgr ? '\0' : fallback_filter_char_us(vk, shift);
+        return fallback != '\0' ? std::string(1u, fallback) : std::string{};
     }
 
     void tick(MenuUi* ui,
@@ -782,10 +789,10 @@ struct InputPoller {
             if (!ctrl_held || altgr_held) {
                 for (int vk : kPrintableFilterVks) {
                     if (filter_keys[static_cast<std::size_t>(vk)].poll(vk_down(vk), now_ms, true)) {
-                        const char ch = vk_to_filter_char(vk, shift_held, altgr_held);
-                        if (ch != '\0') {
+                        const std::string utf8 = vk_to_filter_utf8(vk, shift_held, altgr_held);
+                        if (!utf8.empty()) {
                             last_input_was_gamepad = false;
-                            run_noexcept_action("kbd.filter_char", [&]() { ui->filter_push_char(ch); });
+                            run_noexcept_action("kbd.filter_char", [&]() { ui->filter_push_utf8(utf8); });
                         }
                     }
                 }
@@ -1208,11 +1215,7 @@ HWND create_overlay_window(HINSTANCE hinst,
     // WS_EX_LAYERED | WS_EX_TRANSPARENT is mandatory on Windows 10/11 for cross-thread
     // top-level mouse click-through; WS_EX_TRANSPARENT alone still intercepts mouse input
     // from other threads (breaking native mouse capture such as CNF-Larp).
-    DWORD ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
-                     WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-    if (use_noredirection_bitmap) {
-        ex_style |= WS_EX_NOREDIRECTIONBITMAP;
-    }
+    DWORD ex_style = static_cast<DWORD>(overlay_window_ex_style(use_noredirection_bitmap));
 
     HWND hwnd = CreateWindowExW(
         ex_style,
@@ -1784,6 +1787,32 @@ void OverlayD3D11::thread_main() {
     };
 
     const bool wine_runtime = is_running_under_wine();
+    MenuWindowIni menu_window_ini{};
+    {
+        wchar_t exe_buf[MAX_PATH]{};
+        const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+        if (exe_len > 0u && exe_len < MAX_PATH) {
+            std::wstring ini_path(exe_buf, exe_len);
+            const std::size_t slash = ini_path.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) {
+                ini_path.resize(slash + 1u);
+                ini_path.append(L"vise.ini");
+                HANDLE hfile = CreateFileW(ini_path.c_str(), GENERIC_READ,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hfile != INVALID_HANDLE_VALUE) {
+                    char buf[8192]{};
+                    DWORD read_bytes = 0u;
+                    if (ReadFile(hfile, buf, static_cast<DWORD>(sizeof(buf)), &read_bytes, nullptr) &&
+                        read_bytes > 0u) {
+                        menu_window_ini = parse_menu_window_ini(std::string_view(buf, read_bytes));
+                    }
+                    CloseHandle(hfile);
+                }
+            }
+        }
+    }
+    const bool popup_suppressed = overlay_popup_suppressed(wine_runtime, menu_window_ini);
     bool allow_composition = !wine_runtime;
     HRESULT composition_hr = S_OK;
     RenderMode logged_mode = RenderMode::None;
@@ -2027,10 +2056,11 @@ void OverlayD3D11::thread_main() {
         }
 
         const bool any_content = ui_->has_visible_content(hud);
-        const bool should_show = graphics_ready
-            ? ((d3d.mode == RenderMode::HwndFallback) ? ui_->is_open() : any_content)
-            : (ui_->is_open() ||
-               (any_content && (now - first_target_ready_time) >= std::chrono::milliseconds(1500)));
+        const bool hwnd_fallback = wine_runtime || d3d.mode == RenderMode::HwndFallback;
+        const bool ready_for_passive =
+            graphics_ready || (now - first_target_ready_time) >= std::chrono::milliseconds(1500);
+        const bool should_show = overlay_hwnd_should_show(
+            ui_->is_open(), any_content, ready_for_passive, hwnd_fallback, popup_suppressed);
 
         if (!should_show) {
             if (overlay_visible && hwnd) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <system_error>
 #include <utility>
 
 #if !defined(_WIN32)
@@ -53,8 +54,9 @@ std::size_t DirectoryWatch::entry_limit() const noexcept
     return std::max(min_directory_limit, max_scripts_ * 4u);
 }
 
-std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
+std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot(bool force_reload)
 {
+    last_content_reads_ = 0;
     unavailable_ = Unavailable::unreadable;
     std::error_code error;
     if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory_, error)) || error)
@@ -69,6 +71,22 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
     std::size_t loadable = 0;
     const std::size_t directory_limit = entry_limit();
     auto& contents = read_buffer_;
+    std::map<std::u8string, CachedFile> next_cache;
+    // Kept until the scan finishes so a mid-loop failure does not publish a partial cache.
+    auto publish = [&](CachedFile entry, const std::u8string& name) {
+        if (entry.oversized) {
+            entry.content.clear();
+            snapshot.oversized.insert(name);
+            next_cache.insert_or_assign(name, std::move(entry));
+            return;
+        }
+        if (++loadable > max_scripts_) {
+            next_cache.insert_or_assign(name, std::move(entry));
+            return;
+        }
+        sources.emplace(name, entry.content);
+        next_cache.insert_or_assign(name, std::move(entry));
+    };
     for (; !error && it != end; it.increment(error)) {
         if (++scanned > directory_limit) {
             unavailable_ = Unavailable::too_many_entries;
@@ -83,9 +101,30 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
             return std::nullopt;
         if (!std::filesystem::is_regular_file(status))
             continue;
+
+        const std::u8string name = path.filename().u8string();
+        std::error_code size_ec;
+        std::error_code time_ec;
+        // directory_entry already has both from FindNextFileW / the cached stat.
+        const auto file_size = it->file_size(size_ec);
+        const auto mtime = it->last_write_time(time_ec);
+        const bool have_meta = !size_ec && !time_ec;
+        if (have_meta && !force_reload) {
+            const auto cached = cache_.find(name);
+            if (cached != cache_.end() && cached->second.file_size == file_size &&
+                cached->second.last_write_time == mtime && !metadata_within_grace(mtime)) {
+                publish(cached->second, name);
+                continue;
+            }
+        }
+
         // Reuse the bounded buffer across polls. Empty folders never need it.
         if (contents.empty())
             contents.resize(max_source_bytes_ + 1u);
+        ++last_content_reads_;
+
+        bool oversized = false;
+        std::string bytes;
 #if !defined(_WIN32)
         const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
@@ -121,15 +160,10 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
         ::close(fd);
         if (!read_ok)
             return std::nullopt;
-        if (total_read > max_source_bytes_) {
-            snapshot.oversized.insert(path.filename().u8string());
-            continue;
-        }
-        // Keep counting past the limit so the log can say how many scripts the folder has.
-        if (++loadable > max_scripts_)
-            continue;
-
-        sources.emplace(path.filename().u8string(), std::string(contents.data(), total_read));
+        if (total_read > max_source_bytes_)
+            oversized = true;
+        else
+            bytes.assign(contents.data(), total_read);
 #else
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open())
@@ -138,19 +172,34 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
         if (file.bad())
             return std::nullopt;
         if (!file.eof() || file.gcount() > static_cast<std::streamsize>(max_source_bytes_)) {
-            snapshot.oversized.insert(path.filename().u8string());
+            oversized = true;
+        } else {
+            bytes.assign(contents.data(), static_cast<std::size_t>(file.gcount()));
+        }
+#endif
+        CachedFile fresh;
+        if (have_meta) {
+            fresh.file_size = file_size;
+            fresh.last_write_time = mtime;
+            fresh.oversized = oversized;
+            if (!oversized)
+                fresh.content = std::move(bytes);
+            publish(std::move(fresh), name);
+            continue;
+        }
+        if (oversized) {
+            snapshot.oversized.insert(name);
             continue;
         }
         // Keep counting past the limit so the log can say how many scripts the folder has.
         if (++loadable > max_scripts_)
             continue;
-
-        sources.emplace(path.filename().u8string(),
-                        std::string(contents.data(), static_cast<std::size_t>(file.gcount())));
-#endif
+        sources.emplace(name, std::move(bytes));
     }
     if (error)
         return std::nullopt;
+    // Names absent from this scan were deleted. Swap drops them.
+    cache_ = std::move(next_cache);
     if (loadable > max_scripts_) {
         unavailable_ = Unavailable::too_many_scripts;
         scripts_found_ = loadable;
@@ -160,7 +209,8 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot()
     return snapshot;
 }
 
-const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds, bool include_unchanged)
+const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds, bool include_unchanged,
+                                                   bool force_reload)
 {
     if (std::isfinite(seconds) && seconds > 0)
         until_poll_ -= seconds;
@@ -168,7 +218,7 @@ const DirectoryWatch::Sources* DirectoryWatch::poll(double seconds, bool include
         return nullptr;
     until_poll_ = poll_seconds;
 
-    auto next = read_snapshot();
+    auto next = read_snapshot(force_reload);
     if (!next) {
         observed_.reset();
         pending_ = false;

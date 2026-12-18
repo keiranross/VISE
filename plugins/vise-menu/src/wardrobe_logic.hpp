@@ -412,6 +412,50 @@ inline void append_conflicting_other_metaped_categories(
     }
 }
 
+// Appends ONLY the target category's own MetaPed category hashes (never other conflicting
+// categories in the same body slot). Used when cancelling a live wardrobe hover preview so
+// e.g. exiting a Hoodie preview strips ONLY `hoodies` without wiping `tshirts`/`tanktops`.
+inline void append_own_metaped_categories_for_wardrobe_category(
+    uint16_t cat,
+    std::vector<uint32_t>& out) {
+    auto add_triplet = [&](uint32_t base_h, uint32_t alt_h, uint32_t proxy_h) {
+        auto push_unique = [&](uint32_t h) {
+            if (h == 0u) return;
+            for (const uint32_t e : out) {
+                if (e == h) return;
+            }
+            out.push_back(h);
+        };
+        push_unique(base_h);
+        push_unique(alt_h);
+        push_unique(proxy_h);
+    };
+    switch (cat) {
+        case 0u:
+            add_triplet(0xB7174333u, 0x2530336Du, 0x1D36A415u); // tshirts
+            add_triplet(0x3F50F104u, 0xCDC8E407u, 0xC18815D6u); // tanktops
+            break;
+        case 1u: add_triplet(0x1B3E549Cu, 0xD0C4E8D3u, 0xC4F25EB5u); break; // shirts
+        case 2u: add_triplet(0x690FFEE0u, 0x2CAA4535u, 0x332E92D8u); break; // sweatshirts
+        case 3u: add_triplet(0x70D4BE6Au, 0x0818A780u, 0x7C3C43E7u); break; // hoodies
+        case 6u:
+            add_triplet(0xA997270Cu, 0x05028601u, 0xF8B760F6u); // bras
+            add_triplet(0xB26E035Du, 0x156C4292u, 0x8BE5B104u); // lingerie
+            break;
+        case 7u: add_triplet(0x1FA32872u, 0x12E116B2u, 0xDBF778A1u); break; // swimsuit
+        case 8u: add_triplet(0xE067789Fu, 0xF6DA9DB6u, 0x98647411u); break; // dress
+        case 9u: add_triplet(0x596DBAB8u, 0xF6D4976Du, 0u); break;          // costume / cycling
+        case 10u: add_triplet(0x1D4C528Au, 0xC9A23663u, 0xAED56539u); break; // pants
+        case 11u: add_triplet(0x917311A8u, 0x49C12CE0u, 0xF5D208E9u); break; // shorts
+        case 12u: add_triplet(0xA0E3AB7Fu, 0xDAB87ACEu, 0xFC364CF7u); break; // skirts
+        case 13u:
+        case 14u: add_triplet(0x768BC00Au, 0x3E3E663Eu, 0xC78A7E1Bu); break; // undies/leggings
+        default:
+            append_metaped_categories_for_wardrobe_category(cat, out);
+            break;
+    }
+}
+
 // Updates a session-tracked live-dressed item list and constructs the deduplicated piece list
 // to pass to live MetaPed dressing (0x02772770 + 0x027993D0).
 template <typename WornItemRange, typename CategoryLookup>

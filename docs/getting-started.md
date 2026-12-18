@@ -85,7 +85,9 @@ If you prefer manual extraction or reversible staging from a local build:
 
 Launch the game normally. On Windows, the F4 menu renders in a click-through D3D11 window with a native DirectComposition surface. Its frames go directly to the compositor, bypassing the composition swapchain factory that AMD-NR, OptiScaler and ReShade can wrap. The `using a native DirectComposition surface` message in `vise.log` confirms this path. If native composition fails, the menu tries a compact HWND swapchain and logs the reason. Wine uses the HWND path when running the D3D11 backend.
 
-`enable_overlay` controls the core's separate DX12 overlay for plugin UI and HUD drawing. The F4 menu can use its D3D11 window with either setting.
+`enable_overlay` controls the core's separate DX12 overlay for plugin UI and HUD drawing. The F4 menu can use its D3D11 window with either setting. That window is created with `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` and stays hidden until the menu is opened, so Proton/Wine does not put an empty "VISE Menu Overlay" popup on the taskbar at launch. Under Wine/Proton, `enable_overlay = false` keeps the window hidden until you open the menu. `[vise]` `menu_window = hidden` does the same on every host.
+
+Scripts that use the UI kit share one Mods page. It opens with **F7** or **LB + RB**. Set `UI.mods_key` before the first `UI.register` to pick another key. The pad chord stays **LB + RB**.
 
 ### Controls (Keyboard, Xbox XInput & PlayStation DualSense SDL3)
 

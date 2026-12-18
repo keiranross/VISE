@@ -1,7 +1,10 @@
 #include "vicehook_pad.hpp"
 
+#include <vise/compat/vicehook_v010.h>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 
 namespace vise::compat {
@@ -35,8 +38,15 @@ void merge_pad(VhPad& combined, const VhPad& pad) noexcept
     combined.thumbRY = strongest(combined.thumbRY, pad.thumbRY);
 }
 
-bool read_xinput(VhPad& combined) noexcept
+bool pad_in_use(const VhPad& pad) noexcept
 {
+    return pad.buttons != 0 || pad.leftTrigger != 0 || pad.rightTrigger != 0 ||
+           pad.thumbLX != 0 || pad.thumbLY != 0 || pad.thumbRX != 0 || pad.thumbRY != 0;
+}
+
+bool read_xinput(VhPad& combined, bool& active) noexcept
+{
+    active = false;
     using Read = DWORD (WINAPI*)(DWORD, PadPacket*);
     constexpr const wchar_t* names[] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"};
     for (const wchar_t* name : names) {
@@ -50,6 +60,8 @@ bool read_xinput(VhPad& combined) noexcept
         for (DWORD index = 0; index < 4; ++index) {
             PadPacket packet{};
             if (state(index, &packet) == ERROR_SUCCESS) {
+                if (pad_in_use(packet.pad))
+                    active = true;
                 merge_pad(combined, packet.pad);
                 connected = true;
             }
@@ -60,14 +72,17 @@ bool read_xinput(VhPad& combined) noexcept
     return false;
 }
 
-bool read_sdl(VhPad& combined) noexcept
+bool read_sdl(VhPad& combined, bool& active, int& sdl_type) noexcept
 {
+    active = false;
+    sdl_type = 0;
     const HMODULE module = GetModuleHandleW(L"SDL3.dll");
     const auto enumerate = symbol<uint32_t* (*)(int*)>(module, "SDL_GetGamepads");
     const auto find = symbol<void* (*)(uint32_t)>(module, "SDL_GetGamepadFromID");
     const auto button = symbol<bool (*)(void*, int)>(module, "SDL_GetGamepadButton");
     const auto axis = symbol<int16_t (*)(void*, int)>(module, "SDL_GetGamepadAxis");
     const auto release = symbol<void (*)(void*)>(module, "SDL_free");
+    const auto type_of = symbol<int (*)(void*)>(module, "SDL_GetGamepadType");
     if (!enumerate || !find || !button || !axis || !release)
         return false;
     int count = 0;
@@ -98,6 +113,13 @@ bool read_sdl(VhPad& combined) noexcept
         pad.thumbRY = invert(axis(device, 3));
         pad.leftTrigger = trigger(axis(device, 4));
         pad.rightTrigger = trigger(axis(device, 5));
+        const int kind = type_of ? type_of(device) : 0;
+        if (pad_in_use(pad)) {
+            active = true;
+            sdl_type = kind;
+        } else if (!active) {
+            sdl_type = kind;
+        }
         merge_pad(combined, pad);
         connected = true;
     }
@@ -105,14 +127,27 @@ bool read_sdl(VhPad& combined) noexcept
     return connected;
 }
 
+std::atomic<int> g_pad_kind{0};
+
 } // namespace
 
 bool read_vicehook_pad(VhPad& pad) noexcept
 {
     pad = {};
-    const bool xinput = read_xinput(pad);
-    const bool sdl = read_sdl(pad);
+    bool xinput_active = false;
+    bool sdl_active = false;
+    int sdl_type = 0;
+    const bool xinput = read_xinput(pad, xinput_active);
+    const bool sdl = read_sdl(pad, sdl_active, sdl_type);
+    const int next = vh_pad_kind_observe(g_pad_kind.load(std::memory_order_relaxed),
+                                         xinput, xinput_active, sdl, sdl_active, sdl_type);
+    g_pad_kind.store(next, std::memory_order_relaxed);
     return xinput || sdl;
+}
+
+int vicehook_pad_kind() noexcept
+{
+    return g_pad_kind.load(std::memory_order_relaxed);
 }
 
 void block_vicehook_pad_navigation(bool block) noexcept

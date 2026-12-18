@@ -165,6 +165,16 @@ def _cmd_scripts(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_menu(args: argparse.Namespace) -> int:
+    client = _make_client(args)
+    data = client.menu_state()
+    if _as_json(args):
+        _print_json(data)
+    else:
+        print(vise_mcp.format_menu_state(data))
+    return 0 if data.get("ok", True) else 1
+
+
 def _cmd_reload(args: argparse.Namespace) -> int:
     client = _make_client(args)
     data = client.reload()
@@ -407,6 +417,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_scripts = sub.add_parser("scripts", parents=[_build_global_parent()], help="List active & watched Luau scripts")
     p_scripts.set_defaults(func=_cmd_scripts)
+
+    p_menu = sub.add_parser("menu", parents=[_build_global_parent()], help="Inspect live VISE Menu, HoverPreview, and ped outfit items")
+    p_menu.set_defaults(func=_cmd_menu)
 
     p_reload = sub.add_parser("reload", parents=[_build_global_parent()], help="Hot-reload watched Luau scripts")
     p_reload.set_defaults(func=_cmd_reload)

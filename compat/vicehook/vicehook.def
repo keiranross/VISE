@@ -79,3 +79,6 @@ EXPORTS
     getFlowActiveNodes @77
     createTextureFromPixels @78
     setTexturePixels @79
+    getPadKind @80
+    getMouseState @81
+    getHookFeature @82

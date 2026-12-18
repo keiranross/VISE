@@ -90,19 +90,20 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(wave["blocks"][0]["counts"][4] > 0, True)
         chans = [c for c in wave["blocks"][0]["channels"] if c["kind"] == 4]
         # Tracks are sorted ascending by bone JOAAT32 inside boneRotation.
-        specs = sorted(
-            (
-                (zcd_write.joaat("skel_r_clavicle"), 0.35, 0.0),
-                (zcd_write.joaat("skel_r_upperarm"), 1.10, 0.0),
-                (zcd_write.joaat("skel_r_forearm"), 1.20, 0.6),
-                (zcd_write.joaat("skel_r_hand"), 0.50, 1.2),
-            ),
+        wave_spec = next(c for c in zcd_write.smoke_clips() if c["name"] == "wave_test")
+        input_tracks = sorted(
+            ((zcd_write.joaat(t["bone"]), t["keyframes"]) for t in wave_spec["tracks"]),
             key=lambda x: x[0],
         )
-        self.assertEqual([t["bone"] for t in wave["tracks"]], [s[0] for s in specs])
+        expected_bones = sorted(
+            zcd_write.joaat(b)
+            for b in ("skel_r_clavicle", "skel_r_upperarm", "skel_r_forearm", "skel_r_hand")
+        )
+        self.assertEqual([t["bone"] for t in wave["tracks"]], expected_bones)
+        self.assertEqual([b for b, _ in input_tracks], expected_bones)
         expected = []
-        for _, amp, phase in specs:
-            series = [_canon(*k) for k in zcd_write.wave_rotation(amp, 60, phase)]
+        for _, keyframes in input_tracks:
+            series = [_canon(*k) for k in keyframes]
             for comp in range(3):
                 expected.append([s[comp] for s in series])
         self.assertEqual(len(chans), len(expected))

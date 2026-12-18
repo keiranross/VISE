@@ -269,8 +269,12 @@ uint32_t CompatOverlayState::register_texture(void* owner_module,
         const uint32_t id = next_texture_id_++;
         if (next_texture_id_ == 0u)
             next_texture_id_ = 1u;
-        textures_.push_back(TextureRecord{
-            id, owner_module, std::move(normalized), std::move(utf8), 0u, 0u});
+        TextureRecord record;
+        record.id = id;
+        record.owner_module = owner_module;
+        record.resolved_path = std::move(normalized);
+        record.resolved_utf8 = std::move(utf8);
+        textures_.push_back(std::move(record));
         return id;
     } catch (...) {
         return 0u;

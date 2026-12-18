@@ -290,9 +290,6 @@ void Trainer::apply_sandbox_toys_tick(vise::NativeHandle ped, double dt) {
         };
 
         if (affect != static_cast<int>(AffectFilter::VehiclesOnly)) {
-            for (const auto& entry : scarlett::find_nearby_peds(inv_, ped, me_pos, reach, 64u)) {
-                try_add(entry.handle);
-            }
             alignas(16) uint64_t buf[8]{};
             inv_.call<void>(natives::hash::GET_PED_NEARBY_PEDS, ped, buf, static_cast<int32_t>(-1));
             std::vector<vise::NativeHandle> native_peds;
@@ -300,18 +297,23 @@ void Trainer::apply_sandbox_toys_tick(vise::NativeHandle ped, double dt) {
                 for (const auto& h : native_peds) {
                     try_add(h);
                 }
+            } else {
+                for (const auto& entry : scarlett::find_nearby_peds(inv_, ped, me_pos, reach, 64u)) {
+                    try_add(entry.handle);
+                }
             }
         }
         if (affect != static_cast<int>(AffectFilter::PedsOnly)) {
-            for (const auto& v : scarlett::find_nearby_vehicles(inv_, me_pos, reach, player_veh, 64u)) {
-                try_add(v);
-            }
             alignas(16) uint64_t buf[8]{};
             inv_.call<void>(natives::hash::GET_PED_NEARBY_VEHICLES, ped, buf);
             std::vector<vise::NativeHandle> native_vehs;
             if (scarlett::scan_managed_entity_array(buf, native_vehs, 64u)) {
                 for (const auto& h : native_vehs) {
                     try_add(h);
+                }
+            } else {
+                for (const auto& v : scarlett::find_nearby_vehicles(inv_, me_pos, reach, player_veh, 64u)) {
+                    try_add(v);
                 }
             }
         }
@@ -1319,13 +1321,31 @@ MenuPage Trainer::build_sandbox_page(const std::string& menu_id) {
             };
 
             if (c.wave_affect != static_cast<int>(AffectFilter::VehiclesOnly)) {
-                for (const auto& entry : scarlett::find_nearby_peds(inv_, ped, center, c.wave_radius, 64u)) {
-                    try_push(entry.handle);
+                alignas(16) uint64_t buf[8]{};
+                inv_.call<void>(natives::hash::GET_PED_NEARBY_PEDS, ped, buf, static_cast<int32_t>(-1));
+                std::vector<vise::NativeHandle> native_peds;
+                if (scarlett::scan_managed_entity_array(buf, native_peds, 64u)) {
+                    for (const auto& h : native_peds) {
+                        try_push(h);
+                    }
+                } else {
+                    for (const auto& entry : scarlett::find_nearby_peds(inv_, ped, center, c.wave_radius, 64u)) {
+                        try_push(entry.handle);
+                    }
                 }
             }
             if (c.wave_affect != static_cast<int>(AffectFilter::PedsOnly)) {
-                for (const auto& v : scarlett::find_nearby_vehicles(inv_, center, c.wave_radius, player_veh, 64u)) {
-                    try_push(v);
+                alignas(16) uint64_t buf[8]{};
+                inv_.call<void>(natives::hash::GET_PED_NEARBY_VEHICLES, ped, buf);
+                std::vector<vise::NativeHandle> native_vehs;
+                if (scarlett::scan_managed_entity_array(buf, native_vehs, 64u)) {
+                    for (const auto& h : native_vehs) {
+                        try_push(h);
+                    }
+                } else {
+                    for (const auto& v : scarlett::find_nearby_vehicles(inv_, center, c.wave_radius, player_veh, 64u)) {
+                        try_push(v);
+                    }
                 }
             }
             if (c.wave_blast) {
@@ -1572,14 +1592,36 @@ MenuPage Trainer::build_sandbox_page(const std::string& menu_id) {
                     const auto ped = get_player_ped();
                     const auto player_veh = get_player_vehicle(ped);
                     if (live_entity(inv_, ped)) {
-                        for (const auto& entry : scarlett::find_nearby_peds(inv_, ped, c, sc.hole_radius, 64u)) {
-                            if (same_ent(entry.handle, ped) || is_tracked_bodyguard(entry.handle)) continue;
-                            const auto ep = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, entry.handle, true);
-                            push_entity(inv_, entry.handle, compute_push_away_impulse(ep, c, sc.hole_radius, 80.0f, 0.5f));
+                        auto blast_ent = [&](vise::NativeHandle e) {
+                            if (!live_entity(inv_, e) || same_ent(e, ped) ||
+                                (player_veh.valid() && same_ent(e, player_veh)) ||
+                                is_tracked_bodyguard(e)) {
+                                return;
+                            }
+                            const auto ep = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, e, true);
+                            if (finite_vec(ep) && dist3(ep, c) <= sc.hole_radius) {
+                                push_entity(inv_, e, compute_push_away_impulse(ep, c, sc.hole_radius, 80.0f, 0.5f));
+                            }
+                        };
+                        alignas(16) uint64_t ped_buf[8]{};
+                        inv_.call<void>(natives::hash::GET_PED_NEARBY_PEDS, ped, ped_buf, static_cast<int32_t>(-1));
+                        std::vector<vise::NativeHandle> native_peds;
+                        if (scarlett::scan_managed_entity_array(ped_buf, native_peds, 64u)) {
+                            for (const auto& h : native_peds) blast_ent(h);
+                        } else {
+                            for (const auto& entry : scarlett::find_nearby_peds(inv_, ped, c, sc.hole_radius, 64u)) {
+                                blast_ent(entry.handle);
+                            }
                         }
-                        for (const auto& v : scarlett::find_nearby_vehicles(inv_, c, sc.hole_radius, player_veh, 64u)) {
-                            const auto vp = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, v, true);
-                            push_entity(inv_, v, compute_push_away_impulse(vp, c, sc.hole_radius, 80.0f, 0.5f));
+                        alignas(16) uint64_t veh_buf[8]{};
+                        inv_.call<void>(natives::hash::GET_PED_NEARBY_VEHICLES, ped, veh_buf);
+                        std::vector<vise::NativeHandle> native_vehs;
+                        if (scarlett::scan_managed_entity_array(veh_buf, native_vehs, 64u)) {
+                            for (const auto& h : native_vehs) blast_ent(h);
+                        } else {
+                            for (const auto& v : scarlett::find_nearby_vehicles(inv_, c, sc.hole_radius, player_veh, 64u)) {
+                                blast_ent(v);
+                            }
                         }
                     }
                     char buf[64]{};

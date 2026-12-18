@@ -688,6 +688,55 @@ std::vector<CustomAnimAsset> list_custom_assets()
     return merged;
 }
 
+namespace {
+
+[[nodiscard]] bool ascii_iequals(std::string_view left, std::string_view right) noexcept
+{
+    if (left.size() != right.size())
+        return false;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        unsigned char a = static_cast<unsigned char>(left[i]);
+        unsigned char b = static_cast<unsigned char>(right[i]);
+        if (a >= 'A' && a <= 'Z')
+            a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b)
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+std::vector<CustomAnimAsset> list_network_defs()
+{
+    std::vector<CustomAnimAsset> all = list_custom_assets();
+    std::vector<CustomAnimAsset> defs;
+    defs.reserve(all.size());
+    for (auto& asset : all) {
+        if (asset.kind == kNetworkDefKind)
+            defs.push_back(std::move(asset));
+    }
+    return defs;
+}
+
+bool has_network_def(uint32_t hash, std::string_view name, bool match_name)
+{
+    try {
+        const std::vector<CustomAnimAsset> defs = list_network_defs();
+        for (const auto& asset : defs) {
+            if (asset.hash32 == hash)
+                return true;
+            if (match_name && ascii_iequals(asset.name, name))
+                return true;
+        }
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
 bool natives_ready(const vise::Host& host) noexcept
 {
     return static_cast<bool>(host) && host.has_natives();
@@ -791,6 +840,141 @@ bool native_is_playing(vise::Host& host, vise::NativeHandle entity, uint32_t dic
     if (!invoke_ok(host, kIsEntityPlayingAnim, call))
         return false;
     playing = call.return_bool();
+    return true;
+}
+
+bool native_send_signal(vise::Host& host, vise::NativeHandle ped, uint32_t signal) noexcept
+{
+    if (!natives_ready(host))
+        return false;
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_u32(signal))
+        return false;
+    return invoke_ok(host, kSendSignalToPed, call);
+}
+
+bool native_trigger_blackboard_event(vise::Host& host, vise::NativeHandle ped, uint32_t event_hash) noexcept
+{
+    if (!natives_ready(host))
+        return false;
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_u32(event_hash))
+        return false;
+    return invoke_ok(host, kPedBlackboardTriggerEvent, call);
+}
+
+bool native_set_blackboard_bool(vise::Host& host, vise::NativeHandle ped, uint32_t key, bool value,
+                                int32_t scope) noexcept
+{
+    if (!natives_ready(host))
+        return false;
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_u32(key) || !call.push_bool(value) || !call.push_i32(scope))
+        return false;
+    return invoke_ok(host, kSetPedBlackboardBool, call);
+}
+
+bool native_set_blackboard_float(vise::Host& host, vise::NativeHandle ped, uint32_t key, float value,
+                                 int32_t scope) noexcept
+{
+    if (!natives_ready(host) || !std::isfinite(value))
+        return false;
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_u32(key) || !call.push_f32(value) || !call.push_i32(scope))
+        return false;
+    return invoke_ok(host, kSetPedBlackboardFloat, call);
+}
+
+bool native_set_blackboard_int(vise::Host& host, vise::NativeHandle ped, uint32_t key, int32_t value,
+                               int32_t scope) noexcept
+{
+    if (!natives_ready(host))
+        return false;
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_u32(key) || !call.push_i32(value) || !call.push_i32(scope))
+        return false;
+    return invoke_ok(host, kSetPedBlackboardInt, call);
+}
+
+bool native_set_blackboard_hash(vise::Host& host, vise::NativeHandle ped, uint32_t key, uint32_t value,
+                                int32_t scope) noexcept
+{
+    if (!natives_ready(host))
+        return false;
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_u32(key) || !call.push_u32(value) || !call.push_i32(scope))
+        return false;
+    return invoke_ok(host, kSetPedBlackboardHash, call);
+}
+
+bool native_get_blackboard_bool(vise::Host& host, vise::NativeHandle ped, uint32_t key, bool& out) noexcept
+{
+    out = false;
+    if (!natives_ready(host))
+        return false;
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_u32(key))
+        return false;
+    if (!invoke_ok(host, kGetPedBlackboardBool, call))
+        return false;
+    out = call.return_bool();
+    return true;
+}
+
+bool native_get_blackboard_float(vise::Host& host, vise::NativeHandle ped, uint32_t key, float& out) noexcept
+{
+    out = 0.0f;
+    if (!natives_ready(host))
+        return false;
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_u32(key))
+        return false;
+    if (!invoke_ok(host, kGetPedBlackboardFloat, call))
+        return false;
+    out = call.return_f32();
+    return true;
+}
+
+bool native_get_blackboard_int(vise::Host& host, vise::NativeHandle ped, uint32_t key, int32_t& out) noexcept
+{
+    out = 0;
+    if (!natives_ready(host))
+        return false;
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_u32(key))
+        return false;
+    if (!invoke_ok(host, kGetPedBlackboardInt, call))
+        return false;
+    out = call.return_i32();
+    return true;
+}
+
+bool native_get_blackboard_hash(vise::Host& host, vise::NativeHandle ped, uint32_t key, uint32_t& out) noexcept
+{
+    out = 0u;
+    if (!natives_ready(host))
+        return false;
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_u32(key))
+        return false;
+    if (!invoke_ok(host, kGetPedBlackboardHash, call))
+        return false;
+    out = call.return_u32();
+    return true;
+}
+
+bool native_request_transition(vise::Host& host, vise::NativeHandle ped, uint32_t state, bool p3,
+                               bool& accepted) noexcept
+{
+    accepted = false;
+    if (!natives_ready(host))
+        return false;
+    vise::NativeCall call;
+    if (!call.push_handle(ped) || !call.push_u32(state) || !call.push_bool(p3))
+        return false;
+    if (!invoke_ok(host, kRequestTaskInteractionStateTransition, call))
+        return false;
+    accepted = call.return_bool();
     return true;
 }
 

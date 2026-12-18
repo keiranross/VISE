@@ -541,6 +541,7 @@ cmake --install build/sdk --prefix "C:/path/to/VISE-SDK"
 | **Asset Modders** | [Runtime VFS & Stream Modding Guide](docs/vfs-modding-guide.md) | `vise-vfs.asi` Layer 1 `mods/<mount>/` overrides & Layer 2 `mods/stream/` single-file streaming |
 | **Luau Scripters** | [Luau Modding Cookbook](docs/luau-cookbook.md) | Hot-reload recipes, safe `1.0.2.1` native calls, `menu_bridge` submenus, timers & packaging |
 | **Asset & Luau Modders** | [Custom Props](docs/custom-props.md) | `scripts/stream-prop` turns an OBJ into a prop model for `mods/stream/addon/`; `body_prop` wears it on a ped, pinned to the chest or any bone |
+| **Vehicle Modders** | [Vehicle Forge Add-ons](docs/vehicle-addons.md) | Install and spawn custom GLB/glTF vehicles from [Vehicle Forge](https://github.com/zexrox/vehicle-forge) through the startup VFS, `vise-vfs` probing, and the menu Add-on Vehicles page |
 | **Luau Scripters** | [Testing Your Mod](docs/mod-testing.md) | `vise-manage test` runs a mod's tests offline against a fake game; a ready-made GitHub check for mod repositories |
 | **C/C++ Plugin Devs** | [C/C++ SDK Quickstart](docs/sdk-quickstart.md) | C11/C++20 ABI `1.7`, `find_package(VISE)`, `vise-sdk-host`, `<vise_game.hpp>`, `vise_menu_ext_v1` & `register_hook` |
 | **RE & Debugging** | [Native Console](docs/native-console.md) & [Live Native Call Tracer](docs/native-tracer.md) | In-game `~` console across all 6,829 natives, memory `peek`, live `unnamed_only` native tracing & `.jsonl` dumps |
@@ -556,6 +557,7 @@ cmake --install build/sdk --prefix "C:/path/to/VISE-SDK"
 - [Installer, Diagnostics Doctor & Mod Manager CLI (`vise-manage`)](docs/installer-cli.md) — `install`, `doctor`, `diff`, `plugins`, `scripts`, `mods`, `toggle`, `mnk`, `new-mod`, `lookup`, `validate`, and `--json` automation schemas
 - [VISE Menu (`vise-menu.asi`)](plugins/vise-menu/README.md) — Controls, themes, menu tree, and build/test commands
 - [Loose-File VFS & Stream Override Loader (`vise-vfs.asi`)](plugins/vise-vfs/README.md) — Layer 1 `mods/<mount>/<path>` mount overrides + Layer 2 `mods/stream/` single-file streaming overrides & add-on assets (zero `.rpf` copying)
+- [Vehicle Forge Add-on Vehicles](docs/vehicle-addons.md) — Install and spawn custom GLB/glTF vehicles built with Vehicle Forge: startup VFS contract, `vise-vfs` add-on probing, the menu Add-on Vehicles page, and Luau discovery
 - [Luau Mod Starter Pack & Helper Library](scripts/examples/README.md) — [`scripts/lib/`](scripts/lib/) stdlib + all showcase `.luau` mods and hotkeys
 - [Native Game UI Reference (`vise_gameui_api_v1` / `vise.gameui`)](docs/ui/README.md) — Native HUD notices, prompts, pictures, alert pages, pause/settings rows, phone wallpaper/apps, and radio wheel integration
 - [Game Function Hooks (C ABI 1.6)](docs/hooks.md) — `register_hook` / `unregister_hook`: put a C/C++ detour in front of a game function by its image offset, with expected-byte checks and automatic removal
@@ -603,7 +605,9 @@ cmake --install build/sdk --prefix "C:/path/to/VISE-SDK"
 ## Credits & Legal
 
 - **reditec** ([SparkIV](https://github.com/reditec/SparkIV) & [OpenRage](https://github.com/reditec/openrage), MIT) — Foundational open-source GTA VI `1.0.2.1` native handler research and RVA tables combined with VISE x64 disassembly verification.
+- **zexrox** ([vise-forge](https://github.com/zexrox/vise-forge), MIT & [vehicle-forge](https://github.com/zexrox/vehicle-forge)) — Native add-on vehicle startup VFS, discovery, and spawning architecture upstreamed into VISE. See [Vehicle Forge add-on vehicles](docs/vehicle-addons.md).
 - **ragetools** ([vi-natives](https://github.com/ragetools/vi-natives) & [rage.tools](https://rage.tools/#/gta6/natives)) — Canonical GTA VI native naming alignment, namespaces, and confidence metadata synced across all 6,829 binary-verified `1.0.2.1` handlers.
+- **DeadlineEm** ([RAGE-Tools](https://github.com/Deadlineem/RAGE-Tools) & [ragetools.stt.to](https://ragetools.stt.to/)) — Created the original RAGE-Tools project and the early public GTA VI native listings alongside [`ragetools/vi-natives`](https://github.com/ragetools/vi-natives).
 - **ikt32** ([GTAVMenuBase](https://github.com/ikt32/GTAVMenuBase), MIT) — Classic GTA interaction menu layout proportions and UX inspiration for VISE's clean-room [`vise-menu.asi`](plugins/vise-menu/) renderer.
 - **ACDevkit** ([Kerosene](https://github.com/ACDevkit/Kerosene) & [ViceHook](https://github.com/ACDevkit/ViceHook), MIT) — TLS task-token async ped spawning patterns informing VISE's crash-free NPC Model Changer, plus Training & Fitness levels and Sandbox Toys ported to VISE Menu under MIT.
 - **joeplenty** ([menyoo-dx12](https://github.com/joeplenty/menyoo-dx12), MIT) — Live `g_ObjectPool` (`0x0ABBE2E8`) AABB human-scale prop filtering reference for the Object Spawner.

@@ -26,6 +26,7 @@
 #ifdef _WIN32
 int test_vicehook_091();
 int test_vicehook_010();
+int test_vicehook_p0();
 int test_vicehook_overlay_layer();
 #endif
 
@@ -892,7 +893,7 @@ void vh_natives_overlay_fiber()
     auto& c = g_vh_native_ctx;
 
     // 1. Metadata & nativeExists checks.
-    if (getGameVersion() != 1794606036u || getHookVersion() != 0x000A01u ||
+    if (getGameVersion() != 1794606036u || getHookVersion() != 0x000E00u ||
         getGameBase() != c.expected_base) {
         c.failure = "ViceHook metadata getters mismatch";
         WAIT(0);
@@ -1132,6 +1133,10 @@ int main(int argc, char** argv)
     }
     if (scenario == "all" || scenario == "vicehook_010") {
         if (int rc = test_vicehook_010(); rc != 0)
+            return rc;
+    }
+    if (scenario == "all" || scenario == "vicehook_p0") {
+        if (int rc = test_vicehook_p0(); rc != 0)
             return rc;
     }
     if (scenario == "all" || scenario == "vicehook_overlay_layer") {

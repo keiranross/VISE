@@ -11,6 +11,7 @@ namespace vise_menu {
 
 // GTA VI cancels FORCE_APPLY_* when RELEASE_OUTFIT_COLLECTION runs on the same tick.
 inline constexpr double kOutfitCollectionReleaseDelay = 2.0;
+inline constexpr double kWardrobeRestoreReapplyDelay = 0.35;
 inline constexpr std::size_t kMaxDeferredOutfitCollections = 8u;
 
 struct DeferredOutfitCollection {
@@ -77,6 +78,25 @@ public:
         int (*poll)(scarlett::AsyncEntityTask&, vise::NativeHandle&, bool&) noexcept;
     };
 
+    struct DebugState {
+        HoverPreviewKind kind = HoverPreviewKind::None;
+        uint64_t target_hash = 0u;
+        uint32_t target_variant = 0u;
+        const char* phase = "debounce";
+        bool activated = false;
+        uint32_t appearance_collection = 0xFFFFu;
+        bool appearance_changed = false;
+        bool release_after_restore = false;
+        bool restore_reapply_pending = false;
+        std::size_t previewed_categories_count = 0u;
+        std::size_t previewed_items_count = 0u;
+        std::size_t deferred_collections_count = 0u;
+        uint64_t preview_count = 0u;
+        uint64_t restore_count = 0u;
+        uint64_t strip_count = 0u;
+        uint64_t reapply_count = 0u;
+    };
+
     HoverPreview() noexcept;
     explicit HoverPreview(EntityTasks tasks) noexcept : tasks_(tasks) {}
 
@@ -85,18 +105,33 @@ public:
     void activate(const natives::Invoker& inv, HoverPreviewKind kind, vise::NativeHandle ped = {},
                   HoverPreviewTarget commit = {});
     void shutdown(const natives::Invoker& inv);
+    [[nodiscard]] DebugState debug_state() const noexcept;
 
 private:
     enum class Phase { Debounce, LoadingModel, Submitting, Creating, Visible, Finished };
+
+    struct PendingRestoreReapply {
+        bool active = false;
+        vise::NativeHandle owner{};
+        uint32_t collection = 0xFFFFu;
+        std::vector<uint32_t> restore_items{};
+        std::vector<uint32_t> strip_categories{};
+        std::vector<uint32_t> strip_items{};
+        double remaining_seconds = 0.0;
+    };
 
     static constexpr uint32_t kNoCollection = 0xFFFFu;
 
     void release_model(const natives::Invoker& inv);
     void delete_entity(const natives::Invoker& inv, HoverPreviewKind kind, vise::NativeHandle entity);
     void clear_entity(const natives::Invoker& inv);
+    void strip_previewed_wardrobe(const natives::Invoker& inv, vise::NativeHandle ped,
+                                  const std::vector<uint32_t>& categories,
+                                  const std::vector<uint32_t>& items);
     bool restore_appearance(const natives::Invoker& inv);
     void release_appearance(const natives::Invoker& inv);
     void defer_collection_release(const natives::Invoker& inv, uint32_t handle);
+    void poll_restore_reapply(const natives::Invoker& inv, double dt);
     void poll_deferred_collections(const natives::Invoker& inv, double dt);
     void flush_deferred_collections(const natives::Invoker& inv);
     void preview_appearance(const natives::Invoker& inv, vise::NativeHandle ped);
@@ -117,7 +152,17 @@ private:
     uint32_t appearance_ = kNoCollection;
     bool appearance_changed_ = false;
     bool release_appearance_after_restore_ = false;
+    std::vector<uint32_t> saved_outfit_items_{};
+    bool saved_outfit_items_captured_ = false;
+    std::vector<uint16_t> previewed_category_indices_{};
+    std::vector<uint32_t> previewed_categories_{};
+    std::vector<uint32_t> previewed_items_{};
+    PendingRestoreReapply pending_restore_reapply_{};
     std::vector<DeferredOutfitCollection> deferred_collections_{};
+    uint64_t preview_count_ = 0u;
+    uint64_t restore_count_ = 0u;
+    uint64_t strip_count_ = 0u;
+    uint64_t reapply_count_ = 0u;
 };
 
 } // namespace vise_menu
