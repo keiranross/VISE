@@ -5766,8 +5766,13 @@ private:
             }
 
             // VISE::_SET_ENTITY_CAN_BREAK: 1.0.2.1 only, the fragment code checked byte for byte.
-            if (matched_profile->build == "1.0.2.1" &&
-                !native_registry.contains(vise::core::frag_breaking_native_hash)) {
+            // After a fault it stays off until the game restarts, across core restarts too.
+            static std::atomic<bool> frag_breaking_faulted{false};
+            if (frag_breaking_faulted.load(std::memory_order_acquire)) {
+                log(VISE_LOG_WARN, std::string(vise::core::frag_breaking_native_name) +
+                                       " not offered: it faulted earlier in this game");
+            } else if (matched_profile->build == "1.0.2.1" &&
+                       !native_registry.contains(vise::core::frag_breaking_native_hash)) {
                 if (const char* refused = vise::core::resolve_frag_breaking(
                         static_cast<uintptr_t>(matched_base), frag_breaking_state.game)) {
                     log(VISE_LOG_WARN, std::string(vise::core::frag_breaking_native_name) +
@@ -5775,6 +5780,7 @@ private:
                 } else {
                     frag_breaking_state.on_fault = [](const void* target,
                                                       const vise::core::FaultReport& report) noexcept {
+                        frag_breaking_faulted.store(true, std::memory_order_release);
                         try {
                             log_runtime_fault(std::string(vise::core::frag_breaking_native_name) +
                                                   ": game call faulted; it is off until the game restarts",

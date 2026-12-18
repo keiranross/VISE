@@ -4,6 +4,7 @@
 
 #include <vise/frag_breaking.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -179,6 +180,103 @@ bool test_part_list_that_loops_ends()
     return true;
 }
 
+// A chain of `count` parts on the car, each with its own instance at `scale`.
+struct PartChain {
+    static constexpr std::size_t max = 256u;
+    FakeCache car{};
+    FakeCache caches[max]{};
+    FakeFrag frags[max]{};
+    void build(std::size_t count, float scale)
+    {
+        car = {};
+        set_ptr(g_frag.bytes, frag_cache_offset, &car);
+        set_ptr(car.bytes, cache_first_part_offset, count ? &caches[0] : nullptr);
+        for (std::size_t i = 0; i < count; ++i) {
+            caches[i] = {};
+            frags[i] = {};
+            set_scale(frags[i], scale);
+            set_ptr(caches[i].bytes, cache_instance_offset, &frags[i]);
+            set_ptr(caches[i].bytes, cache_next_part_offset, i + 1 < count ? &caches[i + 1] : nullptr);
+        }
+    }
+};
+
+bool test_zero_scale_comes_back_zero()
+{
+    FragBreakingNative native{};
+    reset(native);
+    set_scale(g_frag, 0.0f);
+    NativeCallContext off = call(kCar, 7u, false);
+    CHECK(frag_breaking_native(&native, off) == VISE_OK);
+    NativeCallContext again = call(kCar, 7u, false);
+    CHECK(frag_breaking_native(&native, again) == VISE_OK);
+    NativeCallContext on = call(kCar, 7u, true);
+    CHECK(frag_breaking_native(&native, on) == VISE_OK);
+    CHECK(scale_of(g_frag) == 0.0f);
+    return true;
+}
+
+// Parts at the usual scale (1) need no room to be remembered: a mod that keeps
+// every car the player drives together never runs out.
+bool test_usual_scale_needs_no_room()
+{
+    FragBreakingNative native{};
+    reset(native);
+    set_scale(g_frag, 1.0f);
+    static PartChain chain;
+    for (int car = 0; car < 4; ++car) {
+        chain.build(200u, 1.0f);
+        NativeCallContext off = call(kCar, 7u, false);
+        CHECK(frag_breaking_native(&native, off) == VISE_OK);
+        CHECK(off.return_i32() == 201);
+        CHECK(scale_of(chain.frags[199]) == 0.0f);
+    }
+    NativeCallContext on = call(kCar, 7u, true);
+    CHECK(frag_breaking_native(&native, on) == VISE_OK);
+    CHECK(scale_of(chain.frags[0]) == 1.0f && scale_of(g_frag) == 1.0f);
+    return true;
+}
+
+// More unusual scales than there is room to remember: the ones that don't fit
+// are left as they are, so every scale changed can be put back.
+bool test_full_table_leaves_the_rest_alone()
+{
+    FragBreakingNative native{};
+    reset(native);
+    set_scale(g_frag, 1.0f);
+    static PartChain chain;
+    const std::size_t parts = FragBreakingNative::saved_max + 1u;
+    chain.build(parts, 0.5f);
+    NativeCallContext off = call(kCar, 7u, false);
+    CHECK(frag_breaking_native(&native, off) == VISE_OK);
+    CHECK(off.return_i32() == static_cast<int32_t>(FragBreakingNative::saved_max) + 1);
+    CHECK(scale_of(chain.frags[parts - 1]) == 0.5f && chain.frags[parts - 1].bytes[0x1B8] == 0u);
+    NativeCallContext on = call(kCar, 7u, true);
+    CHECK(frag_breaking_native(&native, on) == VISE_OK);
+    for (std::size_t i = 0; i < parts; ++i)
+        CHECK(scale_of(chain.frags[i]) == 0.5f);
+    return true;
+}
+
+// The game frees an instance and makes a new one at the same address: the new
+// one's scale is remembered, not the old one's.
+bool test_reused_address_is_a_new_instance()
+{
+    FragBreakingNative native{};
+    reset(native);
+    set_scale(g_frag, 0.5f);
+    NativeCallContext off = call(kCar, 7u, false);
+    CHECK(frag_breaking_native(&native, off) == VISE_OK);
+    g_frag = {};
+    set_scale(g_frag, 0.25f);
+    NativeCallContext again = call(kCar, 7u, false);
+    CHECK(frag_breaking_native(&native, again) == VISE_OK);
+    NativeCallContext on = call(kCar, 7u, true);
+    CHECK(frag_breaking_native(&native, on) == VISE_OK);
+    CHECK(scale_of(g_frag) == 0.25f);
+    return true;
+}
+
 bool test_no_entity_or_no_frag()
 {
     FragBreakingNative native{};
@@ -235,6 +333,10 @@ int main()
         {"keeps_pieces_on_and_back", test_keeps_pieces_on_and_back},
         {"attached_parts_too", test_attached_parts_too},
         {"part_list_that_loops_ends", test_part_list_that_loops_ends},
+        {"zero_scale_comes_back_zero", test_zero_scale_comes_back_zero},
+        {"usual_scale_needs_no_room", test_usual_scale_needs_no_room},
+        {"full_table_leaves_the_rest_alone", test_full_table_leaves_the_rest_alone},
+        {"reused_address_is_a_new_instance", test_reused_address_is_a_new_instance},
         {"no_entity_or_no_frag", test_no_entity_or_no_frag},
         {"unresolved_game_is_unavailable", test_unresolved_game_is_unavailable},
         {"refuses_other_code", test_refuses_other_code},

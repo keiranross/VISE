@@ -69,14 +69,16 @@ unsigned char* pointer_at(const unsigned char* object, uint32_t offset) noexcept
     return *reinterpret_cast<unsigned char* const*>(object + offset);
 }
 
-void set_instance(FragBreakingNative& native, void* frag, bool can_break)
+// False when the instance was left as it was: its break scale is not the usual
+// one and there is no room left to remember it.
+bool set_instance(FragBreakingNative& native, void* frag, bool can_break)
 {
     const FragBreakingGame& game = native.game;
     const bool disabled = !can_break;
-    game.set_disable_breaking(frag, disabled);
-    game.set_disable_frag_damage(frag, disabled);
 
-    // The break scale: remembered when first set to 0, put back after.
+    // The break scale is remembered when this native first sets it to 0 and
+    // put back after; the usual 1 needs no room. An instance whose "disable
+    // breaking" switch is already on was set before: its 0 is not its own.
     FragBreakingNative::Saved* slot = nullptr;
     FragBreakingNative::Saved* free_slot = nullptr;
     for (auto& s : native.saved) {
@@ -86,17 +88,37 @@ void set_instance(FragBreakingNative& native, void* frag, bool can_break)
             free_slot = &s;
     }
     float* scale = break_scale(frag);
-    if (disabled) {
-        if (!slot && free_slot) {
-            free_slot->frag = frag;
-            free_slot->scale = *scale > 0.0f ? *scale : 1.0f;
+    const bool set_before =
+        (*(static_cast<const unsigned char*>(frag) + frag_switches_offset) & 0x10u) != 0u;
+    if (disabled && !set_before) {
+        // Turned on now: a slot still held for this address belonged to an
+        // instance the game has since freed.
+        if (slot) {
+            *slot = {};
+            free_slot = slot;
+            slot = nullptr;
         }
+        if (*scale != 1.0f) {
+            if (!free_slot)
+                return false;
+            free_slot->frag = frag;
+            free_slot->scale = *scale;
+        }
+    }
+    game.set_disable_breaking(frag, disabled);
+    game.set_disable_frag_damage(frag, disabled);
+    if (disabled) {
         *scale = 0.0f;
     } else {
-        *scale = slot ? slot->scale : 1.0f;
-        if (slot)
+        // An instance that was not turned off keeps its scale.
+        if (slot) {
+            *scale = slot->scale;
             *slot = {};
+        } else if (set_before) {
+            *scale = 1.0f;
+        }
     }
+    return true;
 }
 
 void set_thunk(void* user)
@@ -109,15 +131,15 @@ void set_thunk(void* user)
     void* frag = native.game.frag_instance(entity);
     if (!frag)
         return;
-    set_instance(native, frag, call.can_break);
-    call.applied = 1;
+    if (set_instance(native, frag, call.can_break))
+        call.applied = 1;
 
     const unsigned char* cache = pointer_at(static_cast<unsigned char*>(frag), frag_cache_offset);
     const unsigned char* part = cache ? pointer_at(cache, cache_first_part_offset) : nullptr;
     for (uint32_t i = 0u; part && i < frag_parts_max; ++i) {
         if (void* part_frag = pointer_at(part, cache_instance_offset)) {
-            set_instance(native, part_frag, call.can_break);
-            ++call.applied;
+            if (set_instance(native, part_frag, call.can_break))
+                ++call.applied;
         }
         part = pointer_at(part, cache_next_part_offset);
     }

@@ -8,7 +8,9 @@
 //   can_break  false: its pieces (a police car's light bar, for one) stay on;
 //              true: the game decides again, as before
 //   returns    how many fragment instances were set: the entity's own and one
-//              for each attached part that has its own; 0 when it has none
+//              for each attached part that has its own; 0 when it has none.
+//              An instance with an unusual break scale (not 1) is left alone
+//              when there is no room left to remember that scale.
 //
 // The game's own PHYSICS::SET_DISABLE_BREAKING, PHYSICS::SET_DISABLE_FRAG_DAMAGE
 // and OBJECT::_SET_OBJECT_FRAG_BREAK_SCALE do this for objects only: each
@@ -39,7 +41,9 @@ inline constexpr uint64_t frag_breaking_native_hash = 0x5649534546524731ull; // 
 inline constexpr const char* frag_breaking_native_name = "VISE::_SET_ENTITY_CAN_BREAK";
 inline constexpr uint32_t frag_breaking_native_args = 3u; // entity (2 cells), can_break
 
-// The fragment instance's break scale (float), as OBJECT::_SET_OBJECT_FRAG_BREAK_SCALE writes it.
+// The fragment instance's switch byte (bit 4: breaking disabled) and break
+// scale (float, as OBJECT::_SET_OBJECT_FRAG_BREAK_SCALE writes it).
+inline constexpr uint32_t frag_switches_offset = 0x1B8u;
 inline constexpr uint32_t frag_break_scale_offset = 0x1D4u;
 
 // The parts attached to the entity that have a fragment instance of their own
@@ -74,7 +78,8 @@ struct FragBreakingNative {
     void (*on_fault)(const void* target, const FaultReport& report) noexcept = nullptr;
     // Set after any fault: the native then refuses every call.
     std::atomic<bool> disabled{false};
-    // Break scales this native replaced, so can_break true can put them back.
+    // Unusual break scales (not 1) this native replaced, so can_break true can
+    // put them back; a scale not found here goes back to 1.
     struct Saved {
         void* frag = nullptr;
         float scale = 1.0f;
