@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **`VISE::_SET_ENTITY_CAN_BREAK` (keeping a vehicle's pieces on):** `"h,b->i32"` stops an entity's breakable pieces from breaking off, or lets them again, for any entity with a fragment instance, vehicles included, and for every part fitted to it that has one of its own, such as a police car's light bar. See [the cookbook](docs/luau-cookbook.md#keeping-a-vehicles-pieces-on).
 
+### Fixed
+
+- **`VISE::_CREATE_PED`, `_CREATE_OBJECT` and `_GIVE_ITEM_TO_PED` on hosts that rewrite the title's TLS loads (`core/`, #324):** since v0.8.0 the task token lookup read the script program only from the slot in the title's PE `_tls_index`. larp-loader as VODKA and Tequila ship it maps the title as a library, turns each `mov rax, gs:[0x58]` of the title into a call to a thunk that adds the index Windows gave it, and sets `_tls_index` to 0, so the lookup read the host's own block, found no task token and every request was refused with 0. The core now reads the slot from the title's rewritten load in `pin_task` when a spawn native is offered and uses it for the lookup; a title with unchanged loads keeps the PE index, and no other slot is tried.
+
 ## [0.8.0] - 2026-12-18
 
 Full release notes: [`docs/releases/v0.8.0.md`](docs/releases/v0.8.0.md).

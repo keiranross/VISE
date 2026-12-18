@@ -432,10 +432,17 @@ struct ReadTitleTlsContext {
 bool is_readable_addr(uintptr_t addr, std::size_t bytes) noexcept;
 bool has_readable_script_frame_stack(uintptr_t thread) noexcept;
 
-// Scarlett 1.0.2.1's PE TLS index also applies when the runner maps the title as a DLL.
+// The slot a host's rewrite of the title's TLS loads adds (see ped_spawn.hpp), read from the title's code when a
+// spawn native is offered; -1 while the loads are the title's own.
+std::atomic<int32_t> g_title_load_slot{-1};
+
+// Scarlett 1.0.2.1's PE TLS index also applies when the runner maps the title as a DLL and keeps that index. A host
+// that rewrote the title's TLS loads has zeroed it: there the rewritten loads' slot holds.
 // Callers run under the fault guard.
 int32_t title_tls_slot() noexcept
 {
+    if (const int32_t redirected = g_title_load_slot.load(std::memory_order_acquire); redirected >= 0)
+        return redirected;
     constexpr uintptr_t index_rva = 0x06E08B2Cu;
     const auto& bridge = g_script_bridge;
     if (bridge.image_base == 0u || index_rva + sizeof(uint32_t) > bridge.image_size ||
@@ -1722,6 +1729,26 @@ bool ped_task_finished(uintptr_t owner, uint32_t handle) noexcept
            status >= 5u;
 }
 
+// pin_task reads the collector owner after this load of the TLS array. Rewritten by the host, it names the slot of
+// the title's block, which the task token lookup then reads instead of the PE index the host zeroed.
+void note_title_tls_load(uint64_t pin_task) noexcept
+{
+    constexpr uint32_t owner_tls_load_offset = 0xDCu;
+    uint8_t load[vise::core::title_tls_load_size]{};
+    uintptr_t thunk = 0u;
+    const auto at = static_cast<uintptr_t>(pin_task) + owner_tls_load_offset;
+    if (!read_ped_field(static_cast<uintptr_t>(pin_task), owner_tls_load_offset, load) ||
+        vise::core::decode_title_tls_load(load, at, thunk) != 1)
+        return;
+    uint8_t code[vise::core::title_tls_thunk_size]{};
+    const int32_t slot = read_ped_field(thunk, 0u, code) ? vise::core::decode_title_tls_thunk(code) : -1;
+    if (slot < 0 || g_title_load_slot.exchange(slot, std::memory_order_acq_rel) == slot)
+        return;
+    char line[96];
+    std::snprintf(line, sizeof(line), "the host redirects the title's TLS loads: its thread block is TLS slot %d", slot);
+    log_runtime_message(VISE_LOG_INFO, line);
+}
+
 std::string offer_ped_spawn(const vise::core::LocatorResult& located,
                             uint64_t image_base,
                             uint32_t image_size,
@@ -1751,6 +1778,7 @@ std::string offer_ped_spawn(const vise::core::LocatorResult& located,
         return "STREAMING::REQUEST_MODEL is not executable game code";
     if (!is_exec_in_image_bounds(pin_task, image_base, image_size))
         return "the task pin helper is not executable game code";
+    note_title_tls_load(pin_task);
 
     state.game.create_ped = reinterpret_cast<void*>(create_ped);
     state.game.request_model = reinterpret_cast<void*>(request_model);
@@ -1802,6 +1830,7 @@ std::string offer_object_spawn(const vise::core::LocatorResult& located,
         return "STREAMING::REQUEST_MODEL is not executable game code";
     if (!is_exec_in_image_bounds(pin_task, image_base, image_size))
         return "the task pin helper is not executable game code";
+    note_title_tls_load(pin_task);
 
     state.game.create_object = reinterpret_cast<void*>(create_object);
     state.game.request_model = reinterpret_cast<void*>(request_model);
@@ -1843,6 +1872,7 @@ std::string offer_item_give(const vise::core::LocatorResult& located,
         return "task release helper is not executable game code";
     if (!is_exec_in_image_bounds(pin_task, image_base, image_size))
         return "the task pin helper is not executable game code";
+    note_title_tls_load(pin_task);
 
     state.collector = &ped_collector;
     state.finished = &ped_task_finished;

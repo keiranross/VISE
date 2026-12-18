@@ -92,5 +92,36 @@ int main()
     collect_ped_tasks(faulting);
     if (faulting.pending != 0u || !faulting.disabled)
         return 6;
+
+    // The title's TLS load, unchanged and as a host that maps the title as a library rewrites it.
+    uintptr_t thunk = 1u;
+    const uint8_t original[9]{0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00};
+    if (decode_title_tls_load(original, 0x1000u, thunk) != 0 || thunk != 0u)
+        return 7;
+    const uint8_t forward[9]{0xE8, 0x10, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00};
+    if (decode_title_tls_load(forward, 0x1000u, thunk) != 1 || thunk != 0x1015u)
+        return 8;
+    const uint8_t backward[9]{0xE8, 0xF0, 0xFF, 0xFF, 0xFF, 0x0F, 0x1F, 0x40, 0x00};
+    if (decode_title_tls_load(backward, 0x1000u, thunk) != 1 || thunk != 0x0FF5u)
+        return 9;
+    const uint8_t other[9]{0x65, 0x48, 0x8B, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00};
+    if (decode_title_tls_load(other, 0x1000u, thunk) != -1 || thunk != 0u ||
+        decode_title_tls_load(nullptr, 0u, thunk) != -1)
+        return 10;
+    uint8_t code[17]{0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x80,
+                     0x70, 0x00, 0x00, 0x00, 0xC3};
+    if (decode_title_tls_thunk(code) != 14)
+        return 11;
+    code[12] = 0x71; // not a multiple of 8
+    if (decode_title_tls_thunk(code) != -1)
+        return 12;
+    code[12] = 0x00;
+    code[13] = 0x04; // slot 128, past the array
+    if (decode_title_tls_thunk(code) != -1)
+        return 13;
+    code[13] = 0x00;
+    code[16] = 0x90; // no ret
+    if (decode_title_tls_thunk(code) != -1 || decode_title_tls_thunk(nullptr) != -1)
+        return 14;
     return 0;
 }

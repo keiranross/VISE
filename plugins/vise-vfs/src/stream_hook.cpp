@@ -77,6 +77,10 @@ constexpr uintptr_t kRvaSetObjectHandle             = 0x05561790u;
 constexpr uintptr_t kRvaSetResourceFlag             = 0x055AEC40u;
 constexpr uintptr_t kRvaMapTypesStore               = 0x07C21AC8u;
 constexpr uintptr_t kRvaMapTypesVtable              = 0x061D0ED0u;
+// The static initializer at 0x05BB1EA0 runs the constructor (0x05BB1EE0, which
+// stores the base vtable 0x061D0ED0) and then stores the final MapTypesStore
+// vtable 0x061CEEA0 over it, so the live store carries the latter.
+constexpr uintptr_t kRvaMapTypesVtableFinal         = 0x061CEEA0u;
 constexpr uintptr_t kRvaStreamingManagerPtr         = 0x0764B240u;
 constexpr uintptr_t kRvaGetModuleSlot               = 0x04DA24A0u;
 constexpr uintptr_t kRvaRequestPermanentMapTypes    = 0x01A24810u;
@@ -635,7 +639,8 @@ MapTypesRequestResult seh_request_map_types(uintptr_t base, GetStreamingModuleFn
         uint32_t base_index = 0u;
         uint32_t pool_id = 0u;
         if (mod_addr != base + kRvaMapTypesStore ||
-            !safe_read_ptr(mod_addr, vtable) || vtable != base + kRvaMapTypesVtable ||
+            !safe_read_ptr(mod_addr, vtable) ||
+            (vtable != base + kRvaMapTypesVtableFinal && vtable != base + kRvaMapTypesVtable) ||
             !safe_read_u32(mod_addr + kModOffBaseIndex, base_index) ||
             !safe_read_u32(mod_addr + kModOffPoolId, pool_id) || str_index < base_index) {
             return MapTypesRequestResult::Failed;
