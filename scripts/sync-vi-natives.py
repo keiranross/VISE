@@ -1169,7 +1169,7 @@ def build_luau_definitions(
             "    app_lock: (id: number, locked: boolean) -> (boolean, string?),",
             "    label_watch: (hash: number, on: boolean?) -> (boolean, string?),",
             "    label_show: (hash: number, shown: number) -> (boolean, string?),",
-            "    label_rows: (hash: number, on: boolean?) -> (boolean, string?),",
+            "    label_rows: (hash: number, on: boolean?, header: boolean?) -> (boolean, string?),",
             "    -- Takes the phone's Select events with this parameter from the game (a stock row",
             "    -- then does nothing) and counts them; on = false lets go. Game-wide: hold only while",
             "    -- your screen is up.",

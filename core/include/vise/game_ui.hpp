@@ -633,7 +633,8 @@ typedef struct vise_gameui_api_v1 {
      * back too. NOT_FOUND for a label not watched, NOT_SUPPORTED when the
      * bytes are no bools (a repeat request keeps the rows already forced),
      * INTERNAL when a write or notify failed, UNAVAILABLE off the game's
-     * script thread. */
+     * script thread. on = 2: the first row only, the section's field reads 0
+     * (its header hidden); a repeat request may switch between 1 and 2. */
     vise_status_t (VISE_CALL* phone_label_rows)(void* ctx, uint32_t hash, int32_t on);
     /* Replace the buttons while retaining the caller's page handle. */
     vise_status_t (VISE_CALL* page_update_buttons)(

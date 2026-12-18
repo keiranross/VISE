@@ -5597,6 +5597,26 @@ bool test_phone_label_watch_show_rows()
     CHECK(screen[0x48u] == 0u && screen[0x49u] == 1u);
     CHECK((fields_since(before) == std::vector<uint64_t>{at(0x48u)}));
 
+    // Row only (2): the section's byte reads 0, the row's 1; the script's 1 for
+    // the section is put back to 0; 1 switches the header back on; off restores.
+    screen[0x48u] = 1u;
+    screen[0x49u] = 0u;
+    before = g_fake.phone_fields.size();
+    CHECK(api->phone_label_rows(api->ctx, row_label, 2) == VISE_OK);
+    CHECK(screen[0x48u] == 0u && screen[0x49u] == 1u);
+    CHECK((fields_since(before) == std::vector<uint64_t>{at(0x48u), at(0x49u)}));
+    screen[0x48u] = 1u;
+    notify(at(0x48u));
+    CHECK(screen[0x48u] == 0u);
+    CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_OK);
+    CHECK(screen[0x48u] == 1u && screen[0x49u] == 1u);
+    CHECK(api->phone_label_rows(api->ctx, row_label, 2) == VISE_OK);
+    CHECK(screen[0x48u] == 0u);
+    CHECK(api->phone_label_rows(api->ctx, row_label, 0) == VISE_OK);
+    CHECK(screen[0x48u] == 1u && screen[0x49u] == 0u);
+    screen[0x48u] = 0u;
+    screen[0x49u] = 1u;
+
     // A notified byte is forced back only while both bytes are bools.
     CHECK(api->phone_label_rows(api->ctx, row_label, 1) == VISE_OK);
     screen[0x49u] = 2u;
