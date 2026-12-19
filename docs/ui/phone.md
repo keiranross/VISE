@@ -247,7 +247,8 @@ the phone's own fill window**.
   watched label of the first row sets the two bytes 8 and 7 bytes before the label to 1 (section and first row;
   the byte 6 before it would show the second row) and notifies (at once if the field is known, else when the
   screen builds), keeps the script's own values (0 or 1) when it writes them again, and puts them back on `false`
-  or when the watch ends. It forces only while the label still sits there and both bytes read 0 or 1 (else
+  or when the watch ends. `phone.label_rows(hash, true, false)` shows the first row without the section's header
+  (the section's byte reads 0 instead). It forces only while the label still sits there and both bytes read 0 or 1 (else
   `not_supported`; a repeat request keeps the rows already forced; a failed write or notify is `internal`). One label
   at a time: turning rows on for another label puts the first one's back. Use it only while a screen of yours is
   up.

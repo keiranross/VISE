@@ -5908,11 +5908,13 @@ std::array<PhoneLabelWatch, 8> g_label_watches{};
 // are set to 1 and notified (a count of 3 would show the second row too), the
 // script's own values are kept (also when it writes them again) and put back
 // when it is turned off. Written only while the label still sits there and the
-// bytes read 0 or 1. One label at a time.
+// bytes read 0 or 1. One label at a time. Mode 2 (row only) writes 0 to the
+// section's byte instead: the row shows without the section's header.
 struct PhoneRowForce {
     uint32_t hash = 0u; // armed for this watched label
     uint64_t at = 0u;   // the label's address the saved bytes belong to
     uint8_t saved[2]{};
+    uint8_t want[2]{1u, 1u}; // the values put (section, first row)
 };
 PhoneRowForce g_row_force;
 constexpr uint64_t phone_rows_back = 8u;
@@ -5973,11 +5975,19 @@ vise_status_t phone_rows_put(GameUiRuntime& runtime, uint64_t at, bool caller_ho
             g_row_force.at = at;
         }
     }
+    uint8_t want[phone_rows_count]{};
+    {
+        std::unique_lock<std::mutex> guard(g_label_mutex, std::defer_lock);
+        if (!caller_holds)
+            guard.lock();
+        for (uint64_t i = 0u; i < phone_rows_count; ++i)
+            want[i] = g_row_force.want[i];
+    }
     const uint64_t first = at - phone_rows_back;
     for (uint64_t i = 0u; i < phone_rows_count; ++i) {
-        if (current[i] == 1u)
+        if (current[i] == want[i])
             continue;
-        if (!phone_write(first + i, uint8_t{1u}) || !phone_notify_field(runtime, first + i))
+        if (!phone_write(first + i, want[i]) || !phone_notify_field(runtime, first + i))
             return VISE_ERR_INTERNAL;
     }
     return VISE_OK;
@@ -6035,13 +6045,15 @@ void phone_rows_notified(GameUiRuntime& runtime, uint64_t field) noexcept
         return;
     const uint64_t index = field - (at - phone_rows_back);
     const uint8_t value = current[index];
+    uint8_t want = 1u;
     {
         std::lock_guard<std::mutex> guard(g_label_mutex);
         if (g_row_force.at != at)
             return;
         g_row_force.saved[index] = value;
+        want = g_row_force.want[index];
     }
-    if (value == 0u && phone_label_still_at(at, hash, shown) && phone_write(field, uint8_t{1u}))
+    if (value != want && phone_label_still_at(at, hash, shown) && phone_write(field, want))
         (void)phone_notify_field(runtime, field);
 }
 
@@ -6100,6 +6112,7 @@ struct PhoneRowsCall {
     GameUiRuntime* runtime = nullptr;
     uint32_t hash = 0u;
     bool on = false;
+    bool row_only = false;
     vise_status_t status = VISE_ERR_INTERNAL;
 };
 
@@ -6234,6 +6247,7 @@ void phone_rows_thunk(void* user)
         force = {};
         force.hash = call.hash;
     }
+    force.want[0] = call.row_only ? uint8_t{0u} : uint8_t{1u};
     // Not found yet, or the object moved: put when the script writes the label
     // again (the next build of the screen).
     if (watch->value_at == 0u || !phone_label_still_at(watch->value_at, watch->hash, watch->shown))
@@ -6253,7 +6267,7 @@ vise_status_t VISE_CALL api_phone_label_rows(void* ctx, uint32_t hash, int32_t o
     if (!phone_live_writes_ok(*runtime))
         return VISE_ERR_UNAVAILABLE;
     std::lock_guard<std::mutex> guard(g_label_mutex);
-    PhoneRowsCall call{runtime, hash, on != 0};
+    PhoneRowsCall call{runtime, hash, on != 0, on == 2};
     if (invoke_guarded(phone_rows_thunk, &call).faulted) {
         g_row_force = {};
         disable_phone(*runtime, "game ui phone: a row write faulted");

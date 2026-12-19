@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Planned (`vise-menu` Vehicle Cannon follow-up):** preload selected cannon vehicle model ahead of firing and add configurable aim pitch/height & launch style controls.
 
+### Added
+
+- **Phone rows without their section header (`core/`, `plugins/luau/`):** `vise.gameui.phone.label_rows(hash, true, false)` (C `phone_label_rows(hash, 2)`) shows the first plug-in row while keeping its section header hidden, so a script's row sits right under the stock rows with no blank header gap. `label_rows(hash, true)` (header shown) is unchanged.
+
 ## [0.9.0] - 2026-12-19
 
 Full release notes: [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md).

@@ -10012,7 +10012,7 @@ int Script::gameui_phone_select_poll(lua_State* vm)
     return 1;
 }
 
-// vise.gameui.phone.label_rows(hash, on?) -> true | false, reason
+// vise.gameui.phone.label_rows(hash, on?, header?) -> true | false, reason
 int Script::gameui_phone_label_rows(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
@@ -10024,7 +10024,10 @@ int Script::gameui_phone_label_rows(lua_State* vm)
     uint32_t hash = 0u;
     if (!read_gameui_hash(vm, 1, hash))
         return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
-    const int on = lua_isnoneornil(vm, 2) ? 1 : lua_toboolean(vm, 2);
+    int on = lua_isnoneornil(vm, 2) ? 1 : lua_toboolean(vm, 2);
+    // A third argument false: the first row without the section's header.
+    if (on != 0 && !lua_isnoneornil(vm, 3) && !lua_toboolean(vm, 3))
+        on = 2;
     return push_gameui_ok(vm, bridge->phone_label_rows(bridge->ctx, hash, on));
 }
 
